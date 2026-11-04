@@ -57,6 +57,33 @@ def synthetic_report(candidates=2, missing=None, status="insufficient_informatio
         "agent": "Threat Intelligence Agent",
         "overall_assessment": status,
         "observed_telemetry": {"network_flow": {"destination_port": 443}},
+        "evidence_provenance": {
+            "network_flow": {
+                "category": "network_flow",
+                "availability": "observed",
+                "source": {
+                    "status": "observed",
+                    "value": "synthetic test input",
+                },
+                "source_host": {
+                    "status": "observed",
+                    "value": "10.0.0.1",
+                },
+                "destination_host": {
+                    "status": "unavailable",
+                    "value": None,
+                },
+                "alert_timestamp": {
+                    "status": "not_supplied",
+                    "value": None,
+                },
+                "time_window": {
+                    "status": "not_supplied",
+                    "start": None,
+                    "end": None,
+                },
+            }
+        },
         "missing_context": list(FOUR_GAPS) if missing is None else missing,
         "mitre_candidates": cands,
     }
@@ -76,6 +103,94 @@ def test_distance_and_label_not_in_decision():
     assert "retrieval_distance" not in keys and "distance" not in keys
     assert "label" not in keys
     print("PASS: Retrieval distance and label are absent from the decision")
+
+
+def test_provenance_is_preserved():
+    d = make_decision([synthetic_report()])
+    provenance = d["evidence_provenance"]["network_flow"]
+    assert provenance["source"]["value"] == "synthetic test input"
+    assert provenance["source_host"]["value"] == "10.0.0.1"
+    assert provenance["alert_timestamp"]["status"] == "not_supplied"
+    assert d["decision_status"] == "insufficient_information"
+    print("PASS: Evidence provenance is preserved without changing defaults")
+
+
+def test_conflicting_values_are_recorded():
+    first = synthetic_report(candidates=0)
+    second = synthetic_report(candidates=0)
+    first["agent"] = "Flow Agent"
+    second["agent"] = "Context Agent"
+    first["observed_telemetry"]["network_flow"]["destination_port"] = 443
+    second["observed_telemetry"]["network_flow"]["destination_port"] = 8443
+
+    decision = make_decision([first, second])
+    conflicts = decision["evidence_conflicts"]
+
+    assert len(conflicts) == 1
+    assert conflicts[0]["field"] == "network_flow.destination_port"
+    assert conflicts[0]["observations"] == [
+        {"agent": "Flow Agent", "value": 443},
+        {"agent": "Context Agent", "value": 8443},
+    ]
+    assert decision["decision_status"] == "insufficient_information"
+    assert decision["priority"] == "unassessed"
+    assert decision["confidence"] == "not_computed"
+    print("PASS: Conflicting observations are preserved")
+
+
+def test_matching_and_missing_values_are_not_conflicts():
+    first = synthetic_report(candidates=0)
+    second = synthetic_report(candidates=0)
+    first["observed_telemetry"]["network_flow"]["destination_port"] = " 443 "
+    second["observed_telemetry"]["network_flow"]["destination_port"] = 443
+    first["observed_telemetry"]["network_flow"]["optional"] = None
+    second["observed_telemetry"]["network_flow"]["optional"] = ""
+
+    decision = make_decision([first, second])
+
+    assert decision["evidence_conflicts"] == []
+    print("PASS: Matching, formatting-only, and missing values do not conflict")
+
+
+def test_multiple_conflicts_keep_explicit_and_unknown_agent_provenance():
+    first = synthetic_report(candidates=0)
+    second = synthetic_report(candidates=0)
+    third = synthetic_report(candidates=0)
+    first["agent"] = "Agent A"
+    second["agent"] = "Agent B"
+    third.pop("agent")
+    first["observed_telemetry"]["network_flow"]["destination_port"] = 443
+    second["observed_telemetry"]["network_flow"]["destination_port"] = 8443
+    third["observed_telemetry"]["network_flow"]["destination_port"] = 9443
+
+    decision = make_decision([first, second, third])
+    conflict = decision["evidence_conflicts"][0]
+
+    assert [item["value"] for item in conflict["observations"]] == [443, 8443, 9443]
+    assert "agent" not in conflict["observations"][2]
+    assert decision["decision_status"] == "insufficient_information"
+    assert decision["priority"] == "unassessed"
+    assert decision["confidence"] == "not_computed"
+    print("PASS: Multiple conflicts retain all observations without invented identity")
+
+
+def test_provenance_conflicts_are_reported_without_losing_provenance():
+    first = synthetic_report(candidates=0)
+    second = synthetic_report(candidates=0)
+    first["agent"] = "Agent A"
+    second["agent"] = "Agent B"
+    first["evidence_provenance"]["network_flow"]["source_host"]["value"] = "10.0.0.1"
+    second["evidence_provenance"]["network_flow"]["source_host"]["value"] = "10.0.0.2"
+
+    decision = make_decision([first, second])
+
+    assert decision["evidence_provenance"]["network_flow"]["source_host"]["value"] == "10.0.0.1"
+    assert any(
+        conflict["source"] == "evidence_provenance"
+        and conflict["field"] == "network_flow.source_host"
+        for conflict in decision["evidence_conflicts"]
+    )
+    print("PASS: Provenance conflicts are recorded and provenance is preserved")
 
 
 def test_gap_mapping():
@@ -173,6 +288,11 @@ def run_integration_tests():
 def main():
     test_conservative_defaults()
     test_distance_and_label_not_in_decision()
+    test_provenance_is_preserved()
+    test_conflicting_values_are_recorded()
+    test_matching_and_missing_values_are_not_conflicts()
+    test_multiple_conflicts_keep_explicit_and_unknown_agent_provenance()
+    test_provenance_conflicts_are_reported_without_losing_provenance()
     test_gap_mapping()
     test_unrecognized_status_is_downgraded()
     test_empty_and_malformed_inputs()

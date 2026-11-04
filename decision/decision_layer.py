@@ -10,6 +10,10 @@ agents provide no evidence that would justify one. Retrieval distance is not
 copied into the decision.
 """
 
+import math
+import re
+
+
 STATUS_INSUFFICIENT = "insufficient_information"
 KNOWN_STATUSES = {STATUS_INSUFFICIENT}
 PRIORITY_UNASSESSED = "unassessed"
@@ -87,6 +91,111 @@ def _gap_entry(category):
     return {"category": category, **info}
 
 
+def _missing(value):
+    if value is None:
+        return True
+    try:
+        if math.isnan(value):
+            return True
+    except (TypeError, ValueError):
+        pass
+    try:
+        comparison = value != value
+        try:
+            if bool(comparison):
+                return True
+        except (TypeError, ValueError):
+            pass
+    except (TypeError, ValueError):
+        pass
+    return isinstance(value, str) and not value.strip()
+
+
+def _comparison_value(value):
+    """Normalize presentation-only differences without changing raw values."""
+    if _missing(value):
+        return None
+    if isinstance(value, str):
+        normalized = " ".join(value.split()).casefold()
+        if re.fullmatch(r"[+-]?\d+", normalized):
+            return int(normalized)
+        if re.fullmatch(r"[+-]?(?:\d+\.\d*|\.\d+)", normalized):
+            return float(normalized)
+        return normalized
+    if isinstance(value, dict):
+        return tuple(
+            (key, _comparison_value(value[key]))
+            for key in sorted(value)
+        )
+    if isinstance(value, list):
+        return tuple(_comparison_value(item) for item in value)
+    return value
+
+
+def _iter_observations(value, path=()):
+    if isinstance(value, dict):
+        if "status" in value and "value" in value:
+            if value.get("status") == "observed" and not _missing(value["value"]):
+                yield path, value["value"]
+            return
+        for key, child in value.items():
+            if key in {"category", "availability", "status", "note"}:
+                continue
+            yield from _iter_observations(child, path + (str(key),))
+        return
+    if isinstance(value, list):
+        if value and not all(_missing(item) for item in value):
+            yield path, value
+        return
+    if not _missing(value):
+        yield path, value
+
+
+def _collect_report_observations(report):
+    sources = (
+        ("observed_telemetry", report.get("observed_telemetry")),
+        ("evidence_provenance", report.get("evidence_provenance")),
+    )
+    observations = []
+    for source, value in sources:
+        if not isinstance(value, dict):
+            continue
+        for path, observed_value in _iter_observations(value):
+            if path:
+                observations.append((source, ".".join(path), observed_value))
+    return observations
+
+
+def _find_conflicts(reports):
+    by_field = {}
+    for report in reports:
+        explicit_agent = report.get("agent") or report.get("agent_name")
+        for source, field, value in _collect_report_observations(report):
+            key = (source, field)
+            by_field.setdefault(key, []).append((explicit_agent, value))
+
+    conflicts = []
+    for (source, field), observations in by_field.items():
+        normalized = {
+            repr(_comparison_value(value))
+            for _, value in observations
+        }
+        if len(normalized) < 2:
+            continue
+        entries = []
+        for agent, value in observations:
+            entry = {"value": value}
+            if agent:
+                entry["agent"] = agent
+            entries.append(entry)
+        conflicts.append({
+            "source": source,
+            "field": field,
+            "observations": entries,
+        })
+    return conflicts
+
+
 def make_decision(agent_reports, alert_id=None):
     if isinstance(agent_reports, dict):
         agent_reports = [agent_reports]
@@ -98,6 +207,8 @@ def make_decision(agent_reports, alert_id=None):
 
     agents_consulted = []
     observed_facts = {}
+    evidence_provenance = {}
+    evidence_conflicts = _find_conflicts(reports)
     gap_categories = []
     candidates = []
 
@@ -124,6 +235,12 @@ def make_decision(agent_reports, alert_id=None):
             for category, data in observed.items():
                 if data:
                     observed_facts.setdefault(category, data)
+
+        provenance = report.get("evidence_provenance")
+        if isinstance(provenance, dict):
+            for category, data in provenance.items():
+                if data:
+                    evidence_provenance.setdefault(category, data)
 
         missing = report.get("missing_context")
         if isinstance(missing, (list, tuple)):
@@ -178,6 +295,15 @@ def make_decision(agent_reports, alert_id=None):
             "Use the linked ATT&CK detection guidance to decide which logs "
             "to review for each candidate."
         )
+    if evidence_conflicts:
+        limitations.append(
+            "Agent reports contain conflicting observations; the disagreement "
+            "is recorded for analyst review and does not establish maliciousness."
+        )
+        next_steps.append(
+            "Review the conflicting observations and their source evidence; "
+            "do not select an agent as correct without additional evidence."
+        )
     if not next_steps:
         next_steps.append(
             "No further steps could be derived from the available agent reports."
@@ -190,6 +316,8 @@ def make_decision(agent_reports, alert_id=None):
         "confidence": CONFIDENCE_NOT_COMPUTED,
         "agents_consulted": agents_consulted,
         "observed_facts": observed_facts,
+        "evidence_provenance": evidence_provenance,
+        "evidence_conflicts": evidence_conflicts,
         "retrieved_candidates": candidates,
         "evidence_gaps": evidence_gaps,
         "analyst_next_steps": next_steps,
@@ -220,6 +348,24 @@ def render_decision_text(decision):
             "an attack, or a specific ATT&CK technique."
         )
     add("")
+    if decision.get("evidence_provenance"):
+        add("Evidence provenance:")
+        for category, details in decision["evidence_provenance"].items():
+            availability = details.get("availability", "not_supplied")
+            add(f"  - {category}: {availability}")
+            source = details.get("source", {})
+            if source.get("status") == "observed":
+                add(f"      Source: {source.get('value')}")
+        add("")
+    if decision.get("evidence_conflicts"):
+        add("Conflicting agent observations:")
+        for conflict in decision["evidence_conflicts"]:
+            add(f"  - {conflict['source']}.{conflict['field']}")
+            for observation in conflict["observations"]:
+                agent = observation.get("agent")
+                label = f" ({agent})" if agent else ""
+                add(f"      {label}: {observation['value']!r}")
+        add("")
     if decision["retrieved_candidates"]:
         add("Possible ATT&CK techniques to check (found by text similarity, NOT confirmed):")
         for c in decision["retrieved_candidates"]:

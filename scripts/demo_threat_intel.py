@@ -2,6 +2,11 @@
 from pathlib import Path
 import json
 import argparse
+import sys
+
+PROJECT_DIR = Path(__file__).resolve().parent.parent
+if str(PROJECT_DIR) not in sys.path:
+    sys.path.insert(0, str(PROJECT_DIR))
 
 import numpy as np
 import pandas as pd
@@ -12,9 +17,7 @@ from retrieval_artifacts import (
     MODEL_NAME,
     build_or_reuse_index,
 )
-
-
-PROJECT_DIR = Path(__file__).resolve().parent.parent
+from decision.provenance import build_sample_provenance, copy_provenance
 
 MITRE_DOCS_PATH = SHARED_DOCS_PATH
 
@@ -93,9 +96,14 @@ def retrieve_mitre_evidence(query, documents, model, index, top_k=5):
     return results
 
 
-def create_soc_alert(row, alert_id):
+def create_soc_alert(row, alert_id, evidence_provenance=None):
     return {
         "alert_id": alert_id,
+        "evidence_provenance": (
+            build_sample_provenance(row)
+            if evidence_provenance is None
+            else copy_provenance(evidence_provenance)
+        ),
         "service": {
             "destination_port": row.get("Destination Port")
         },
@@ -362,6 +370,7 @@ def validate_mitre_evidence(alert, evidence, detection_evidence=None):
             category: details["present"]
             for category, details in inventory.items()
         },
+        "evidence_provenance": alert.get("evidence_provenance", {}),
         "missing_context": missing_context,
         "mitre_candidates": candidates,
     }
