@@ -2,6 +2,9 @@
 from pathlib import Path
 import json
 import argparse
+import csv
+from collections.abc import Mapping
+import numbers
 import sys
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
@@ -151,28 +154,62 @@ def create_soc_alert(row, alert_id, evidence_provenance=None):
 
 
 def build_retrieval_query(alert):
-    service = alert.get("service", {})
-    flow = alert.get("flow", {})
-    traffic = alert.get("traffic", {})
-    flags = alert.get("tcp_flags", {})
-    timing = alert.get("timing", {})
-    packet = alert.get("packet_characteristics", {})
+    if not isinstance(alert, Mapping):
+        raise TypeError("Alert must be a mapping.")
 
-    observations = [
-        f"Destination port: {service.get('destination_port')}",
-        f"Flow duration: {flow.get('duration')}",
-        f"Forward packets: {flow.get('forward_packets')}",
-        f"Backward packets: {flow.get('backward_packets')}",
-        f"Forward bytes: {flow.get('forward_bytes')}",
-        f"Backward bytes: {flow.get('backward_bytes')}",
-        f"Bytes per second: {traffic.get('bytes_per_second')}",
-        f"Packets per second: {traffic.get('packets_per_second')}",
-        f"TCP flags: {flags}",
-        f"Packet characteristics: {packet}",
-        f"Flow timing: {timing}",
+    def section(name):
+        value = alert.get(name, {})
+        if _is_missing(value):
+            return {}
+        if not isinstance(value, Mapping):
+            raise TypeError(f"Alert field '{name}' must be a mapping.")
+        return value
+
+    def clean_value(value):
+        if _is_missing(value):
+            return None
+        if isinstance(value, Mapping):
+            cleaned = {}
+            for key, item in value.items():
+                cleaned_item = clean_value(item)
+                if cleaned_item is not None and not _is_missing(cleaned_item):
+                    cleaned[key] = cleaned_item
+            return cleaned or None
+        if isinstance(value, (list, tuple)):
+            cleaned = []
+            for item in value:
+                cleaned_item = clean_value(item)
+                if cleaned_item is not None and not _is_missing(cleaned_item):
+                    cleaned.append(cleaned_item)
+            return cleaned or None
+        return value
+
+    service = section("service")
+    flow = section("flow")
+    traffic = section("traffic")
+    flags = section("tcp_flags")
+    timing = section("timing")
+    packet = section("packet_characteristics")
+
+    fields = [
+        ("Destination port", service.get("destination_port")),
+        ("Flow duration", flow.get("duration")),
+        ("Forward packets", flow.get("forward_packets")),
+        ("Backward packets", flow.get("backward_packets")),
+        ("Forward bytes", flow.get("forward_bytes")),
+        ("Backward bytes", flow.get("backward_bytes")),
+        ("Bytes per second", traffic.get("bytes_per_second")),
+        ("Packets per second", traffic.get("packets_per_second")),
+        ("TCP flags", flags),
+        ("Packet characteristics", packet),
+        ("Flow timing", timing),
     ]
-
-    observed_text = "\n".join(observations)
+    observations = [
+        f"{label}: {cleaned}"
+        for label, value in fields
+        if (cleaned := clean_value(value)) is not None
+    ]
+    observed_text = "\n".join(observations) or "No usable telemetry supplied."
 
     return f"""
 Retrieve MITRE ATT&CK reference documents for investigating this
@@ -192,7 +229,24 @@ Retrieved documents are candidates, not confirmed findings.
 """ 
 
 
+def _is_missing(value):
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return not value.strip()
+    if isinstance(value, (Mapping, list, tuple, set)):
+        return len(value) == 0
+    try:
+        missing = pd.isna(value)
+    except (TypeError, ValueError):
+        return False
+    return isinstance(missing, (bool, np.bool_)) and bool(missing)
+
+
 def inspect_alert_evidence(alert):
+    if not isinstance(alert, Mapping):
+        raise TypeError("Alert must be a mapping.")
+
     evidence_categories = {
         "network_flow": [
             "flow", "traffic", "service", "tcp_flags",
@@ -220,7 +274,7 @@ def inspect_alert_evidence(alert):
 
         for key in keys:
             value = alert.get(key)
-            if value is not None and value != {} and value != "":
+            if not _is_missing(value):
                 present.append(key)
 
         inventory[category] = {"present": present}
@@ -273,6 +327,26 @@ def get_investigation_hint(technique_id):
         "specific host, network, or other telemetry needed to test "
         "its behavior. Do not infer applicability from retrieval alone."
     )
+
+
+def _read_csv_headers(path):
+    try:
+        with path.open(newline="", encoding="utf-8-sig") as csv_file:
+            raw_headers = next(csv.reader(csv_file), None)
+    except (csv.Error, UnicodeDecodeError) as error:
+        raise ValueError(f"Processed sample CSV is malformed: {path}") from error
+    if not raw_headers:
+        raise ValueError("Processed sample CSV has no columns.")
+    headers = [name.strip() for name in raw_headers]
+    if any(not name for name in headers):
+        raise ValueError(
+            "Processed sample CSV has an empty or malformed column name."
+        )
+    if len(set(headers)) != len(headers):
+        raise ValueError(
+            "Processed sample CSV has duplicate columns after trimming whitespace."
+        )
+    return headers
 
 
 def load_detection_evidence():
@@ -377,22 +451,46 @@ def validate_mitre_evidence(alert, evidence, detection_evidence=None):
 
 
 def load_sample_alert(sample_number):
+    if (
+        isinstance(sample_number, bool)
+        or not isinstance(sample_number, numbers.Integral)
+        or sample_number < 1
+    ):
+        raise ValueError("Invalid sample number: must be a positive integer.")
+
     if not SAMPLE_DATA_PATH.exists():
         raise FileNotFoundError(
             f"Processed sample CSV not found: {SAMPLE_DATA_PATH}"
         )
 
-    # Read only the requested data row plus the header.
-    frame = pd.read_csv(
-        SAMPLE_DATA_PATH,
-        skiprows=range(1, sample_number + 1),
-        nrows=1,
-        low_memory=False
-    )
+    headers = _read_csv_headers(SAMPLE_DATA_PATH)
+    if "Destination Port" not in headers:
+        raise ValueError(
+            "Processed sample CSV is missing required column: Destination Port."
+        )
 
-    frame.columns = frame.columns.str.strip()
+    try:
+        rows_seen = 0
+        frame = None
+        with pd.read_csv(
+            SAMPLE_DATA_PATH,
+            chunksize=4096,
+            low_memory=False,
+            encoding="utf-8-sig",
+        ) as chunks:
+            for chunk in chunks:
+                chunk.columns = chunk.columns.str.strip()
+                next_row = sample_number - rows_seen
+                if next_row <= len(chunk):
+                    frame = chunk.iloc[[next_row - 1]]
+                    break
+                rows_seen += len(chunk)
+    except (pd.errors.EmptyDataError, pd.errors.ParserError, UnicodeDecodeError) as error:
+        raise ValueError(
+            f"Processed sample CSV is empty or malformed: {SAMPLE_DATA_PATH}"
+        ) from error
 
-    if frame.empty:
+    if frame is None:
         raise ValueError(
             f"No data row found for sample number {sample_number}."
         )

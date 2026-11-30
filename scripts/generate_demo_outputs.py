@@ -10,8 +10,11 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import numbers
 import sys
 from pathlib import Path
+
+import pandas as pd
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -55,11 +58,48 @@ def find_dataset(names, explicit=None):
 
 
 def read_label_after_inference(path, sample):
-    with path.open(newline="", encoding="utf-8-sig", errors="replace") as handle:
-        for index, row in enumerate(csv.DictReader(handle), start=1):
-            if index == sample:
-                return row.get("Label") or row.get(" Label")
-    return None
+    if (
+        isinstance(sample, bool)
+        or not isinstance(sample, numbers.Integral)
+        or sample < 1
+    ):
+        raise ValueError("Invalid sample number: must be a positive integer.")
+
+    try:
+        with path.open(
+            newline="", encoding="utf-8-sig", errors="replace"
+        ) as handle:
+            raw_headers = next(csv.reader(handle), None)
+            if not raw_headers:
+                raise ValueError(f"CSV has no header: {path}")
+            if any(not name.strip() for name in raw_headers):
+                raise ValueError(f"CSV has an empty or malformed header: {path}")
+            headers = [name.strip() for name in raw_headers]
+            if len(set(headers)) != len(headers):
+                raise ValueError(
+                    f"CSV has duplicate columns after trimming whitespace: {path}"
+                )
+            if "Label" not in headers:
+                raise ValueError(f"CSV is missing required column: Label.")
+
+        rows_seen = 0
+        with pd.read_csv(
+            path,
+            chunksize=4096,
+            low_memory=False,
+            encoding="utf-8-sig",
+            encoding_errors="replace",
+        ) as chunks:
+            for chunk in chunks:
+                chunk.columns = chunk.columns.str.strip()
+                next_row = sample - rows_seen
+                if next_row <= len(chunk):
+                    return chunk["Label"].iloc[next_row - 1]
+                rows_seen += len(chunk)
+    except (csv.Error, pd.errors.EmptyDataError, pd.errors.ParserError) as error:
+        raise ValueError(f"CSV is empty or malformed: {path}") from error
+
+    raise ValueError(f"No data row found for sample number {sample}.")
 
 
 def load_runtime():
