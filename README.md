@@ -1,9 +1,10 @@
 # TrustSOC
 
 TrustSOC is a prototype security-operations workflow for investigating
-network-flow alerts with MITRE ATT&CK reference material. It is intentionally
-conservative: retrieval produces investigation candidates, not an attack
-finding, risk score, confidence score, priority, or malicious/benign verdict.
+network-flow alerts with MITRE ATT&CK reference material. Retrieval produces
+investigation candidates, not attack findings. The current CLI does not compute
+a risk score, confidence, priority, or malicious/benign verdict; the standalone
+Risk Assessment Agent described below is not wired into that pipeline.
 
 ## Architecture
 
@@ -34,6 +35,20 @@ adapts the legacy Threat Intelligence report at the decision boundary, while
 existing dictionary format. Retrieved ATT&CK candidates remain references;
 the contract does not calculate risk, confidence, priority, or agent
 reliability.
+
+`agents/risk_assessment.py` provides a standalone, deterministic Risk
+Assessment Agent. It accepts explicit 1-5 severity, likelihood, and impact
+ratings from supported findings linked to observed or analyst-supplied
+evidence. Its ordinal product and priority bands are documented in the module;
+they are not calibrated probabilities. Missing or conflicting dimensions
+remain unassessed. The current CLI does not invoke this agent.
+
+`agents/context_analysis.py` provides a standalone Context Analysis Agent. It
+groups source-backed network, endpoint, identity, asset, software,
+vulnerability, and security-event evidence, while keeping inferred context
+separate and treating retrieved references as references rather than
+environment facts. Missing and unavailable context remains explicit. The
+current CLI does not invoke this agent.
 
 The NVD/CVE pilot corpus at
 `data/knowledge_base/nvd_cve/nvd_cve_documents_pilot.json` is reference data
