@@ -1,0 +1,896 @@
+"""Validated, dependency-free contracts for TrustSOC agent communication."""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from enum import Enum
+import json
+import math
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+
+class EvidenceKind(str, Enum):
+    OBSERVED = "observed"
+    RETRIEVED_REFERENCE = "retrieved_reference"
+    INFERRED = "inferred"
+    ANALYST_SUPPLIED = "analyst_supplied"
+
+
+class FindingStatus(str, Enum):
+    CANDIDATE = "candidate"
+    SUPPORTED = "supported"
+    REFUTED = "refuted"
+    INSUFFICIENT_INFORMATION = "insufficient_information"
+    CONFLICTED = "conflicted"
+
+
+class ReportStatus(str, Enum):
+    COMPLETED = "completed"
+    PARTIAL = "partial"
+    INSUFFICIENT_INFORMATION = "insufficient_information"
+    FAILED = "failed"
+
+
+TRUSTSOC_AGENT_IDS = frozenset({
+    "threat_intelligence",
+    "risk_assessment",
+    "context_analysis",
+    "decision_intelligence",
+})
+
+AGENT_DISPLAY_NAMES = {
+    "threat_intelligence": "Threat Intelligence Agent",
+    "risk_assessment": "Risk Assessment Agent",
+    "context_analysis": "Context Analysis Agent",
+    "decision_intelligence": "Decision Intelligence Agent",
+}
+
+_NETWORK_GROUPS = frozenset({
+    "service",
+    "flow",
+    "traffic",
+    "packet_characteristics",
+    "timing",
+    "tcp_flags",
+    "connection",
+})
+_EVIDENCE_CATEGORIES = {
+    **{group: "network_flow" for group in _NETWORK_GROUPS},
+    "process": "endpoint_telemetry",
+    "process_tree": "endpoint_telemetry",
+    "command_line": "endpoint_telemetry",
+    "endpoint_events": "endpoint_telemetry",
+    "user": "identity_telemetry",
+    "account": "identity_telemetry",
+    "authentication_events": "identity_telemetry",
+    "software": "asset_and_vulnerability_context",
+    "software_version": "asset_and_vulnerability_context",
+    "cve_id": "asset_and_vulnerability_context",
+    "affected_product": "asset_and_vulnerability_context",
+    "asset": "asset_and_vulnerability_context",
+    "event_type": "security_event_context",
+    "rule_name": "security_event_context",
+    "detection_reason": "security_event_context",
+    "source_alert": "security_event_context",
+}
+
+
+def _require_text(value: Any, field_name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field_name} must be a non-empty string.")
+    return value
+
+
+def _as_tuple(value: Any, field_name: str) -> tuple:
+    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+        raise TypeError(f"{field_name} must be a sequence.")
+    return tuple(value)
+
+
+def _string_tuple(value: Any, field_name: str) -> tuple[str, ...]:
+    result = _as_tuple(value, field_name)
+    for item in result:
+        _require_text(item, field_name)
+    return result
+
+
+def _enum_value(value: Any, enum_type: type[Enum], field_name: str):
+    try:
+        return value if isinstance(value, enum_type) else enum_type(value)
+    except (TypeError, ValueError) as error:
+        choices = ", ".join(member.value for member in enum_type)
+        raise ValueError(
+            f"{field_name} must be one of: {choices}."
+        ) from error
+
+
+def _json_copy(value: Any, field_name: str) -> Any:
+    try:
+        return json.loads(json.dumps(value, allow_nan=False))
+    except (TypeError, ValueError, OverflowError) as error:
+        raise TypeError(f"{field_name} must contain JSON-compatible data.") from error
+
+
+def _datetime(value: Any, field_name: str = "timestamp") -> datetime:
+    if not isinstance(value, datetime):
+        raise TypeError(f"{field_name} must be a datetime.")
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError(f"{field_name} must include a timezone.")
+    return value.astimezone(timezone.utc)
+
+
+def _parse_datetime(value: Any, field_name: str = "timestamp") -> datetime:
+    if isinstance(value, datetime):
+        return _datetime(value, field_name)
+    if isinstance(value, str):
+        try:
+            return _datetime(datetime.fromisoformat(value.replace("Z", "+00:00")), field_name)
+        except ValueError as error:
+            raise ValueError(f"{field_name} must be an ISO-8601 datetime.") from error
+    raise TypeError(f"{field_name} must be an ISO-8601 string or datetime.")
+
+
+def _is_missing(value: Any) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return not value.strip()
+    if isinstance(value, (Mapping, list, tuple, set)):
+        return len(value) == 0
+    try:
+        result = math.isnan(value)
+        return isinstance(result, bool) and result
+    except (TypeError, ValueError):
+        return False
+
+
+def _provenance_classification(
+    category_provenance: Any,
+    field_path: str,
+) -> tuple[EvidenceKind, str, Mapping[str, Any]] | None:
+    if not isinstance(category_provenance, Mapping):
+        return None
+    category_availability = category_provenance.get("availability")
+    if category_availability is not None and not isinstance(
+        category_availability, str
+    ):
+        return None
+    if category_availability is not None and category_availability not in {
+        "observed",
+        "inferred",
+    }:
+        return None
+
+    field_provenance = None
+    has_field_provenance = False
+    for container_name in ("field_provenance", "fields"):
+        container = category_provenance.get(container_name)
+        if not isinstance(container, Mapping):
+            continue
+        has_field_provenance = True
+        path_options = (field_path, field_path.split(".", 1)[-1])
+        field_provenance = next(
+            (container[path] for path in path_options if path in container),
+            None,
+        )
+        if field_provenance is not None:
+            break
+    if has_field_provenance and field_provenance is None:
+        return None
+    if field_provenance is not None and not isinstance(field_provenance, Mapping):
+        return None
+
+    field_provenance = field_provenance or {}
+    field_kind = (
+        field_provenance.get("kind")
+        or field_provenance.get("evidence_kind")
+        or field_provenance.get("availability")
+        or field_provenance.get("status")
+    )
+    category_kind = (
+        category_provenance.get("kind")
+        or category_provenance.get("evidence_kind")
+        or category_availability
+        or category_provenance.get("status")
+    )
+    declared_kind = field_kind or category_kind
+    if not isinstance(declared_kind, str) or declared_kind not in {
+        "observed",
+        "inferred",
+    }:
+        return None
+    if category_availability == "inferred" and declared_kind == "observed":
+        return None
+
+    source = field_provenance.get("source", category_provenance.get("source"))
+    if not isinstance(source, Mapping):
+        return None
+    source_status = source.get("status")
+    source_value = source.get("value")
+    if (
+        not isinstance(source_status, str)
+        or source_status not in {"observed", "inferred"}
+        or _is_missing(source_value)
+    ):
+        return None
+    if declared_kind == "observed" and source_status != "observed":
+        return None
+
+    kind = (
+        EvidenceKind.OBSERVED
+        if declared_kind == "observed"
+        else EvidenceKind.INFERRED
+    )
+    return kind, str(source_value), field_provenance
+
+
+def _flatten_alert_values(
+    alert: Mapping[str, Any],
+    *,
+    missing_information: list[str] | None = None,
+    limitations: list[str] | None = None,
+) -> tuple["EvidenceItem", ...]:
+    alert_id = alert.get("alert_id") or alert.get("investigation_id") or "unknown"
+    provenance_by_category = alert.get("evidence_provenance", {})
+    if not isinstance(provenance_by_category, Mapping):
+        provenance_by_category = {}
+    items = []
+
+    def visit(value: Any, group: str, path: tuple[str, ...]) -> None:
+        if _is_missing(value):
+            return
+        if isinstance(value, Mapping):
+            for key, child in value.items():
+                if str(key).casefold() == "label":
+                    continue
+                visit(child, group, path + (str(key),))
+            return
+        if isinstance(value, (list, tuple)):
+            normalized = [_json_safe(item) for item in value if not _is_missing(item)]
+            if not normalized:
+                return
+            evidence_value = normalized
+        else:
+            evidence_value = _json_safe(value)
+
+        category = _EVIDENCE_CATEGORIES.get(group)
+        if category is None:
+            return
+        field_path = ".".join(path)
+        category_provenance = provenance_by_category.get(category)
+        classification = _provenance_classification(
+            category_provenance, field_path
+        )
+        if classification is None:
+            if missing_information is not None and category not in missing_information:
+                missing_information.append(category)
+            if limitations is not None:
+                limitation = (
+                    f"{field_path} was excluded from evidence because its "
+                    "provenance does not establish an observed or inferred source."
+                )
+                if limitation not in limitations:
+                    limitations.append(limitation)
+            return
+
+        evidence_kind, source_value, field_provenance = classification
+        source_id = source_value
+        provenance = {
+            "alert_id": str(alert_id),
+            "category": category,
+            "field_path": field_path,
+        }
+        if isinstance(category_provenance, Mapping) and category_provenance:
+            provenance["category_provenance"] = _json_copy(
+                category_provenance, "alert evidence provenance"
+            )
+        if field_provenance:
+            provenance["field_provenance"] = _json_copy(
+                field_provenance, "field evidence provenance"
+            )
+        if evidence_kind is EvidenceKind.INFERRED and limitations is not None:
+            limitation = (
+                f"{field_path} is explicitly inferred and was not classified "
+                "as observed evidence."
+            )
+            if limitation not in limitations:
+                limitations.append(limitation)
+        items.append(EvidenceItem(
+            evidence_id=f"alert:{alert_id}:{field_path}",
+            kind=evidence_kind,
+            value=evidence_value,
+            source_id=source_id,
+            source_name=source_value,
+            provenance=provenance,
+            relevance=(
+                "Alert telemetry retained with its declared provenance; it "
+                "does not by itself establish malicious activity."
+            ),
+        ))
+
+    for group, value in alert.items():
+        if group in _EVIDENCE_CATEGORIES and isinstance(value, Mapping):
+            visit(value, group, (group,))
+    return tuple(items)
+
+
+def _json_safe(value: Any) -> Any:
+    """Convert common scalar wrappers to JSON values without stringifying data."""
+    if value is None or isinstance(value, (str, bool, int)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("Non-finite numbers are not valid evidence values.")
+        return value
+    if isinstance(value, Mapping):
+        return {str(key): _json_safe(child) for key, child in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(child) for child in value]
+    item = getattr(value, "item", None)
+    if callable(item):
+        return _json_safe(item())
+    isoformat = getattr(value, "isoformat", None)
+    if callable(isoformat):
+        return isoformat()
+    raise TypeError(f"Value of type {type(value).__name__} is not JSON-compatible.")
+
+
+@dataclass(frozen=True)
+class EvidenceItem:
+    evidence_id: str
+    kind: EvidenceKind | str
+    value: Any
+    source_id: str
+    source_name: str
+    provenance: Mapping[str, Any]
+    relevance: str
+
+    def __post_init__(self) -> None:
+        _require_text(self.evidence_id, "evidence_id")
+        object.__setattr__(
+            self, "kind", _enum_value(self.kind, EvidenceKind, "kind")
+        )
+        _require_text(self.source_id, "source_id")
+        _require_text(self.source_name, "source_name")
+        _require_text(self.relevance, "relevance")
+        if _is_missing(self.value):
+            raise ValueError("Evidence value must not be missing.")
+        if (
+            "mitre" in self.source_name.casefold()
+            and isinstance(self.value, Mapping)
+            and self.value.get("technique_id")
+            and self.kind is not EvidenceKind.RETRIEVED_REFERENCE
+        ):
+            raise ValueError(
+                "Retrieved MITRE ATT&CK techniques must be references, not observations."
+            )
+        if not isinstance(self.provenance, Mapping) or not self.provenance:
+            raise ValueError("provenance must be a non-empty mapping.")
+        object.__setattr__(
+            self, "provenance", _json_copy(dict(self.provenance), "provenance")
+        )
+        object.__setattr__(self, "value", _json_copy(self.value, "value"))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "evidence_id": self.evidence_id,
+            "kind": self.kind.value,
+            "value": deepcopy(self.value),
+            "source_id": self.source_id,
+            "source_name": self.source_name,
+            "provenance": deepcopy(dict(self.provenance)),
+            "relevance": self.relevance,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "EvidenceItem":
+        if not isinstance(data, Mapping):
+            raise TypeError("Evidence item data must be a mapping.")
+        required = {
+            "evidence_id", "kind", "value", "source_id", "source_name",
+            "provenance", "relevance",
+        }
+        missing = required - data.keys()
+        if missing:
+            raise ValueError(f"Evidence item is missing fields: {sorted(missing)}.")
+        return cls(**{key: data[key] for key in required})
+
+
+@dataclass(frozen=True)
+class AgentFinding:
+    finding_id: str
+    statement: str
+    status: FindingStatus | str
+    evidence_ids: tuple[str, ...] = ()
+    attributes: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        _require_text(self.finding_id, "finding_id")
+        _require_text(self.statement, "statement")
+        object.__setattr__(
+            self, "status", _enum_value(self.status, FindingStatus, "finding status")
+        )
+        evidence_ids = _string_tuple(self.evidence_ids, "evidence_ids")
+        if len(set(evidence_ids)) != len(evidence_ids):
+            raise ValueError("evidence_ids must be unique within a finding.")
+        object.__setattr__(self, "evidence_ids", evidence_ids)
+        if self.status in {
+            FindingStatus.CANDIDATE,
+            FindingStatus.SUPPORTED,
+            FindingStatus.REFUTED,
+        } and not evidence_ids:
+            raise ValueError(
+                f"Findings with status {self.status.value!r} require evidence."
+            )
+        if not isinstance(self.attributes, Mapping):
+            raise TypeError("finding attributes must be a mapping.")
+        object.__setattr__(
+            self, "attributes", _json_copy(dict(self.attributes), "attributes")
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "finding_id": self.finding_id,
+            "statement": self.statement,
+            "status": self.status.value,
+            "evidence_ids": list(self.evidence_ids),
+            "attributes": deepcopy(dict(self.attributes)),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "AgentFinding":
+        if not isinstance(data, Mapping):
+            raise TypeError("Finding data must be a mapping.")
+        return cls(
+            finding_id=data.get("finding_id"),
+            statement=data.get("statement"),
+            status=data.get("status"),
+            evidence_ids=data.get("evidence_ids", ()),
+            attributes=data.get("attributes", {}),
+        )
+
+
+@dataclass(frozen=True)
+class InvestigationContext:
+    investigation_id: str
+    evidence: tuple[EvidenceItem, ...] = ()
+    missing_information: tuple[str, ...] = ()
+    conflicts: tuple[str, ...] = ()
+    limitations: tuple[str, ...] = ()
+    alert_id: str | None = None
+    provenance: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        _require_text(self.investigation_id, "investigation_id")
+        if self.alert_id is not None:
+            _require_text(self.alert_id, "alert_id")
+        for name in ("evidence",):
+            items = _as_tuple(getattr(self, name), name)
+            if not all(isinstance(item, EvidenceItem) for item in items):
+                raise TypeError(f"{name} must contain EvidenceItem instances.")
+            if len({item.evidence_id for item in items}) != len(items):
+                raise ValueError(f"{name} evidence IDs must be unique.")
+            object.__setattr__(self, name, items)
+        for name in ("missing_information", "conflicts", "limitations"):
+            object.__setattr__(
+                self, name, _string_tuple(getattr(self, name), name)
+            )
+        if not isinstance(self.provenance, Mapping):
+            raise TypeError("context provenance must be a mapping.")
+        object.__setattr__(
+            self, "provenance", _json_copy(dict(self.provenance), "provenance")
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "investigation_id": self.investigation_id,
+            "alert_id": self.alert_id,
+            "evidence": [item.to_dict() for item in self.evidence],
+            "missing_information": list(self.missing_information),
+            "conflicts": list(self.conflicts),
+            "limitations": list(self.limitations),
+            "provenance": deepcopy(dict(self.provenance)),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "InvestigationContext":
+        if not isinstance(data, Mapping):
+            raise TypeError("Investigation context data must be a mapping.")
+        return cls(
+            investigation_id=data.get("investigation_id"),
+            alert_id=data.get("alert_id"),
+            evidence=tuple(
+                EvidenceItem.from_dict(item)
+                for item in data.get("evidence", ())
+            ),
+            missing_information=data.get("missing_information", ()),
+            conflicts=data.get("conflicts", ()),
+            limitations=data.get("limitations", ()),
+            provenance=data.get("provenance", {}),
+        )
+
+
+@dataclass(frozen=True)
+class AgentReport:
+    investigation_id: str
+    agent_id: str
+    agent_version: str
+    timestamp: datetime
+    status: ReportStatus | str
+    findings: tuple[AgentFinding, ...] = ()
+    evidence: tuple[EvidenceItem, ...] = ()
+    missing_information: tuple[str, ...] = ()
+    conflicts: tuple[str, ...] = ()
+    limitations: tuple[str, ...] = ()
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        _require_text(self.investigation_id, "investigation_id")
+        _require_text(self.agent_id, "agent_id")
+        if self.agent_id not in TRUSTSOC_AGENT_IDS:
+            raise ValueError(
+                f"Unknown agent_id {self.agent_id!r}. "
+                f"Expected one of: {', '.join(sorted(TRUSTSOC_AGENT_IDS))}."
+    )
+        _require_text(self.agent_version, "agent_version")
+        object.__setattr__(self, "timestamp", _datetime(self.timestamp))
+        object.__setattr__(
+            self, "status", _enum_value(self.status, ReportStatus, "report status")
+        )
+        findings = _as_tuple(self.findings, "findings")
+        evidence = _as_tuple(self.evidence, "evidence")
+        if not all(isinstance(item, AgentFinding) for item in findings):
+            raise TypeError("findings must contain AgentFinding instances.")
+        if not all(isinstance(item, EvidenceItem) for item in evidence):
+            raise TypeError("evidence must contain EvidenceItem instances.")
+        if len({item.finding_id for item in findings}) != len(findings):
+            raise ValueError("finding IDs must be unique within a report.")
+        evidence_by_id = {item.evidence_id: item for item in evidence}
+        if len(evidence_by_id) != len(evidence):
+            raise ValueError("evidence IDs must be unique within a report.")
+        for finding in findings:
+            unknown_ids = set(finding.evidence_ids) - evidence_by_id.keys()
+            if unknown_ids:
+                raise ValueError(
+                    f"Finding {finding.finding_id!r} references unknown evidence: "
+                    f"{sorted(unknown_ids)}."
+                )
+            linked = [evidence_by_id[item] for item in finding.evidence_ids]
+            if finding.status is FindingStatus.CANDIDATE and not any(
+                item.kind is EvidenceKind.RETRIEVED_REFERENCE for item in linked
+            ):
+                raise ValueError(
+                    "Candidate findings must reference retrieved_reference evidence."
+                )
+            if finding.status in {
+                FindingStatus.SUPPORTED,
+                FindingStatus.REFUTED,
+            } and any(
+                item.kind is EvidenceKind.RETRIEVED_REFERENCE for item in linked
+            ) and not any(
+                item.kind in {
+                    EvidenceKind.OBSERVED,
+                    EvidenceKind.ANALYST_SUPPLIED,
+                }
+                for item in linked
+            ):
+                raise ValueError(
+                    "Retrieved references alone cannot support or refute a finding."
+                )
+            if finding.status is FindingStatus.SUPPORTED and not any(
+                item.kind in {
+                    EvidenceKind.OBSERVED,
+                    EvidenceKind.ANALYST_SUPPLIED,
+                }
+                for item in linked
+            ):
+                raise ValueError(
+                    "Supported findings require observed or analyst-supplied evidence."
+                )
+        object.__setattr__(self, "findings", findings)
+        object.__setattr__(self, "evidence", evidence)
+        for name in ("missing_information", "conflicts", "limitations"):
+            object.__setattr__(
+                self, name, _string_tuple(getattr(self, name), name)
+            )
+        if not isinstance(self.metadata, Mapping):
+            raise TypeError("report metadata must be a mapping.")
+        object.__setattr__(
+            self, "metadata", _json_copy(dict(self.metadata), "metadata")
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "investigation_id": self.investigation_id,
+            "agent_id": self.agent_id,
+            "agent_version": self.agent_version,
+            "timestamp": self.timestamp.isoformat().replace("+00:00", "Z"),
+            "status": self.status.value,
+            "findings": [item.to_dict() for item in self.findings],
+            "evidence": [item.to_dict() for item in self.evidence],
+            "missing_information": list(self.missing_information),
+            "conflicts": list(self.conflicts),
+            "limitations": list(self.limitations),
+            "metadata": deepcopy(dict(self.metadata)),
+        }
+
+    def to_json(self, *, indent: int | None = 2) -> str:
+        return json.dumps(self.to_dict(), indent=indent, allow_nan=False)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "AgentReport":
+        if not isinstance(data, Mapping):
+            raise TypeError("Agent report data must be a mapping.")
+        required = {
+            "investigation_id", "agent_id", "agent_version", "timestamp",
+            "status",
+        }
+        missing = required - data.keys()
+        if missing:
+            raise ValueError(f"Agent report is missing fields: {sorted(missing)}.")
+        return cls(
+            investigation_id=data["investigation_id"],
+            agent_id=data["agent_id"],
+            agent_version=data["agent_version"],
+            timestamp=_parse_datetime(data["timestamp"]),
+            status=data["status"],
+            findings=tuple(
+                AgentFinding.from_dict(item)
+                for item in data.get("findings", ())
+            ),
+            evidence=tuple(
+                EvidenceItem.from_dict(item)
+                for item in data.get("evidence", ())
+            ),
+            missing_information=data.get("missing_information", ()),
+            conflicts=data.get("conflicts", ()),
+            limitations=data.get("limitations", ()),
+            metadata=data.get("metadata", {}),
+        )
+
+    @classmethod
+    def from_json(cls, serialized: str) -> "AgentReport":
+        try:
+            data = json.loads(serialized)
+        except (TypeError, json.JSONDecodeError) as error:
+            raise ValueError("Agent report JSON is invalid.") from error
+        return cls.from_dict(data)
+
+    def to_decision_input(
+        self, context: InvestigationContext | None = None
+    ) -> dict[str, Any]:
+        """Adapt the typed report to the decision layer's legacy input shape."""
+        if context is not None and not isinstance(context, InvestigationContext):
+            raise TypeError("context must be an InvestigationContext.")
+        observed_categories = {
+            item.provenance.get("category")
+            for item in self.evidence
+            if item.kind is EvidenceKind.OBSERVED
+        }
+        observed_telemetry: dict[str, Any] = {}
+        for finding in self.findings:
+            legacy_observed = finding.attributes.get("legacy_observed_telemetry")
+            if isinstance(legacy_observed, Mapping):
+                observed_telemetry.update({
+                    category: deepcopy(value)
+                    for category, value in legacy_observed.items()
+                    if category in observed_categories
+                })
+
+        if not observed_telemetry:
+            for item in self.evidence:
+                if item.kind is not EvidenceKind.OBSERVED:
+                    continue
+                category = item.provenance.get("category")
+                field_path = item.provenance.get("field_path")
+                if isinstance(category, str) and isinstance(field_path, str):
+                    observed_telemetry.setdefault(category, {})[field_path] = (
+                        deepcopy(item.value)
+                    )
+
+        candidates = [
+            deepcopy(item.value)
+            for item in self.evidence
+            if item.kind is EvidenceKind.RETRIEVED_REFERENCE
+            and isinstance(item.value, Mapping)
+        ]
+        return {
+            "alert_id": (
+                context.alert_id if context and context.alert_id
+                else self.investigation_id
+            ),
+            "agent": AGENT_DISPLAY_NAMES.get(self.agent_id, self.agent_id),
+            "overall_assessment": self.status.value,
+            "observed_telemetry": observed_telemetry,
+            "evidence_provenance": (
+                deepcopy(dict(context.provenance)) if context else {}
+            ),
+            "missing_context": list(self.missing_information),
+            "mitre_candidates": candidates,
+            "conflicts": list(self.conflicts),
+            "limitations": list(self.limitations),
+            "metadata": deepcopy(dict(self.metadata)),
+        }
+
+
+def investigation_context_from_alert(
+    alert: Mapping[str, Any],
+    missing_information: Sequence[str] = (),
+) -> InvestigationContext:
+    if not isinstance(alert, Mapping):
+        raise TypeError("Alert must be a mapping.")
+    investigation_id = (
+        alert.get("investigation_id")
+        or alert.get("alert_id")
+    )
+    if not investigation_id:
+        raise ValueError("Alert must include an investigation_id or alert_id.")
+    provenance = alert.get("evidence_provenance", {})
+    if not isinstance(provenance, Mapping):
+        raise TypeError("Alert evidence_provenance must be a mapping.")
+    excluded_information: list[str] = []
+    limitations: list[str] = []
+    evidence = _flatten_alert_values(
+        alert,
+        missing_information=excluded_information,
+        limitations=limitations,
+    )
+    context_missing = _string_tuple(missing_information, "missing_information")
+    combined_missing = tuple(dict.fromkeys((*context_missing, *excluded_information)))
+    return InvestigationContext(
+        investigation_id=str(investigation_id),
+        alert_id=str(alert.get("alert_id") or investigation_id),
+        evidence=evidence,
+        missing_information=combined_missing,
+        limitations=tuple(limitations),
+        provenance=provenance,
+    )
+
+
+def adapt_legacy_threat_intel_report(
+    report: Mapping[str, Any],
+    context: InvestigationContext,
+    *,
+    timestamp: datetime | None = None,
+) -> AgentReport:
+    """Validate a legacy ThreatIntelAgent report without changing retrieval."""
+    if not isinstance(report, Mapping):
+        raise TypeError("Threat Intelligence report must be a mapping.")
+    if not isinstance(context, InvestigationContext):
+        raise TypeError("context must be an InvestigationContext.")
+
+    evidence = list(context.evidence)
+    findings: list[AgentFinding] = []
+    context_evidence_ids = tuple(item.evidence_id for item in context.evidence)
+    observed_inventory = report.get("observed_telemetry", {})
+    if context_evidence_ids:
+        findings.append(AgentFinding(
+            finding_id="supplied-telemetry",
+            statement=(
+                "Supplied telemetry is retained for investigation; this "
+                "report does not determine whether activity is malicious."
+            ),
+            status=FindingStatus.INSUFFICIENT_INFORMATION,
+            evidence_ids=context_evidence_ids,
+            attributes={
+                "legacy_observed_telemetry": (
+                    deepcopy(dict(observed_inventory))
+                    if isinstance(observed_inventory, Mapping)
+                    else {}
+                )
+            },
+        ))
+
+    raw_candidates = report.get("mitre_candidates", [])
+    if raw_candidates is None:
+        raw_candidates = []
+    if not isinstance(raw_candidates, Sequence) or isinstance(
+        raw_candidates, (str, bytes)
+    ):
+        raise TypeError("mitre_candidates must be a sequence.")
+    for index, candidate in enumerate(raw_candidates):
+        if not isinstance(candidate, Mapping):
+            raise TypeError("Each MITRE candidate must be a mapping.")
+        candidate_value = _json_copy(dict(candidate), "MITRE candidate")
+        technique_id = str(candidate.get("technique_id") or f"candidate-{index}")
+        candidate_source = str(candidate.get("source") or "MITRE ATT&CK")
+        evidence_id = f"retrieved-reference:{index}:{technique_id}"
+        evidence.append(EvidenceItem(
+            evidence_id=evidence_id,
+            kind=EvidenceKind.RETRIEVED_REFERENCE,
+            value=candidate_value,
+            source_id=technique_id,
+            source_name=candidate_source,
+            provenance={
+                "investigation_id": context.investigation_id,
+                "alert_id": context.alert_id,
+                "retrieval_status": candidate.get(
+                    "retrieval_status", "candidate_retrieved"
+                ),
+                "retrieval_distance": candidate.get("retrieval_distance"),
+                "reference_type": "MITRE ATT&CK candidate",
+            },
+            relevance=(
+                str(candidate.get("reason") or
+                    "Retrieved by semantic similarity; reference only, not a confirmed observation.")
+            ),
+        ))
+        findings.append(AgentFinding(
+            finding_id=f"mitre-candidate-{index}",
+            statement=(
+                f"Retrieved ATT&CK candidate {technique_id}; it remains a "
+                "reference and is not confirmed as observed activity."
+            ),
+            status=FindingStatus.CANDIDATE,
+            evidence_ids=(evidence_id,),
+            attributes={"technique_id": technique_id},
+        ))
+
+    raw_status = report.get("overall_assessment")
+    try:
+        status = ReportStatus(raw_status)
+    except (TypeError, ValueError):
+        status = ReportStatus.INSUFFICIENT_INFORMATION
+    raw_limitations = _string_tuple(
+        report.get("limitations", ()), "limitations"
+    )
+    limitations = list(dict.fromkeys((*context.limitations, *raw_limitations)))
+    if raw_status != status.value:
+        limitations.append(
+            f"Legacy agent status {raw_status!r} was not recognized; "
+            "it was normalized to insufficient_information."
+        )
+
+    report_missing = _string_tuple(
+        report.get("missing_context", context.missing_information),
+        "missing_context",
+    )
+    missing_information = tuple(dict.fromkeys(
+        (*context.missing_information, *report_missing)
+    ))
+    conflicts = tuple(dict.fromkeys((
+        *context.conflicts,
+        *_string_tuple(report.get("conflicts", ()), "conflicts"),
+    )))
+    handled_fields = {
+        "agent",
+        "alert_id",
+        "overall_assessment",
+        "observed_telemetry",
+        "evidence_provenance",
+        "missing_context",
+        "mitre_candidates",
+        "conflicts",
+        "limitations",
+    }
+    metadata = {
+        "legacy_agent": report.get("agent"),
+        "legacy_alert_id": report.get("alert_id"),
+        "legacy_status": raw_status,
+        "legacy_observed_telemetry": (
+            deepcopy(dict(observed_inventory))
+            if isinstance(observed_inventory, Mapping)
+            else {}
+        ),
+    }
+    metadata.update({
+        str(key): _json_copy(value, f"legacy metadata {key}")
+        for key, value in report.items()
+        if key not in handled_fields
+    })
+    return AgentReport(
+        investigation_id=context.investigation_id,
+        agent_id="threat_intelligence",
+        agent_version="1",
+        timestamp=timestamp or datetime.now(timezone.utc),
+        status=status,
+        findings=tuple(findings),
+        evidence=tuple(evidence),
+        missing_information=missing_information,
+        conflicts=conflicts,
+        limitations=tuple(limitations),
+        metadata=metadata,
+    )

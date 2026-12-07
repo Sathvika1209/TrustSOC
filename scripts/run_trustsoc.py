@@ -11,13 +11,25 @@ PROJECT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_DIR))
 
 from agents.threat_intel import ThreatIntelAgent  # noqa: E402
+from decision.contracts import (  # noqa: E402
+    adapt_legacy_threat_intel_report,
+    investigation_context_from_alert,
+)
 from decision.decision_layer import make_decision, render_decision_text  # noqa: E402
 
 
 def run_pipeline(agent, sample_number, top_k=5, data_path=None):
     alert = agent.load_alert(sample_number, data_path)
     report = agent.analyze_alert(alert, top_k=top_k)
-    decision = make_decision([report], alert_id=alert.get("alert_id"))
+    context = investigation_context_from_alert(
+        alert, report.get("missing_context", ())
+    )
+    validated_report = adapt_legacy_threat_intel_report(report, context)
+    decision = make_decision(
+        [validated_report],
+        alert_id=alert.get("alert_id"),
+        context=context,
+    )
     return alert, report, decision
 
 

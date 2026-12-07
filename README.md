@@ -25,6 +25,16 @@ corpus, embedding model, and index once. `decision/decision_layer.py`
 aggregates agent reports and renders a structured or plain-text result.
 `scripts/run_trustsoc.py` is the end-to-end CLI.
 
+Agent handoffs use the validated, standard-library models in
+`decision/contracts.py`: `EvidenceItem`, `AgentFinding`, `AgentReport`, and
+`InvestigationContext`. Evidence kinds distinguish observations, retrieved
+references, inferences, and analyst-supplied information. The current CLI
+adapts the legacy Threat Intelligence report at the decision boundary, while
+`ThreatIntelAgent.analyze_alert()` and the CLI's returned report retain their
+existing dictionary format. Retrieved ATT&CK candidates remain references;
+the contract does not calculate risk, confidence, priority, or agent
+reliability.
+
 The NVD/CVE pilot corpus at
 `data/knowledge_base/nvd_cve/nvd_cve_documents_pilot.json` is reference data
 only. It is **not connected to the runtime retrieval pipeline, agent, or

@@ -13,6 +13,8 @@ copied into the decision.
 import math
 import re
 
+from decision.contracts import AgentReport, InvestigationContext
+
 
 STATUS_INSUFFICIENT = "insufficient_information"
 KNOWN_STATUSES = {STATUS_INSUFFICIENT}
@@ -196,10 +198,31 @@ def _find_conflicts(reports):
     return conflicts
 
 
-def make_decision(agent_reports, alert_id=None):
+def make_decision(
+    agent_reports,
+    alert_id=None,
+    context: InvestigationContext | None = None,
+):
+    if isinstance(agent_reports, AgentReport):
+        agent_reports = [agent_reports]
+
     if isinstance(agent_reports, dict):
         agent_reports = [agent_reports]
-    reports = [r for r in (agent_reports or []) if isinstance(r, dict)]
+
+    if agent_reports is None:
+        agent_reports = []
+
+    elif not isinstance(agent_reports, (list, tuple)):
+        raise TypeError(
+            "agent_reports must be an AgentReport, dict, list, tuple, or None."
+        )
+
+    reports = []
+    for report in agent_reports or []:
+        if isinstance(report, AgentReport):
+            reports.append(report.to_decision_input(context))
+        elif isinstance(report, dict):
+            reports.append(report)
 
     limitations = list(BASE_LIMITATIONS)
     if not reports:
@@ -226,6 +249,19 @@ def make_decision(agent_reports, alert_id=None):
         agents_consulted.append(
             {"agent": agent_name, "overall_assessment": status}
         )
+
+        for limitation in report.get("limitations", ()):
+            if isinstance(limitation, str) and limitation not in limitations:
+                limitations.append(limitation)
+        reported_conflicts = report.get("conflicts", ())
+        if isinstance(reported_conflicts, (list, tuple)):
+            for conflict in reported_conflicts:
+                if isinstance(conflict, str) and conflict.strip():
+                    conflict_limitation = (
+                        f"{agent_name} reported conflict: {conflict}"
+                    )
+                    if conflict_limitation not in limitations:
+                        limitations.append(conflict_limitation)
 
         if alert_id is None:
             alert_id = report.get("alert_id")
