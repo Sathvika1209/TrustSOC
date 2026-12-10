@@ -3,9 +3,17 @@ import importlib.util
 import subprocess
 import sys
 from pathlib import Path
+import pytest
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 DEMO_SCRIPT = PROJECT_DIR / "scripts" / "demo_threat_intel.py"
+
+SAMPLE_DATA_PATH = (
+    PROJECT_DIR
+    / "data"
+    / "processed"
+    / "Friday-WorkingHours-Morning.pcap_ISCX_recovered.csv"
+)
 
 # Import the demo module without running main().
 spec = importlib.util.spec_from_file_location(
@@ -61,6 +69,12 @@ def run_demo(sample_number):
     return result.stdout
 
 
+@pytest.mark.integration
+@pytest.mark.skipif(
+    not SAMPLE_DATA_PATH.exists(),
+    reason="CICIDS2017 processed sample dataset is not available",
+)
+@pytest.mark.parametrize("sample_number", (1, 100))
 def test_alert_output(sample_number):
     output = run_demo(sample_number)
 
@@ -75,6 +89,12 @@ def test_alert_output(sample_number):
     print(f"PASS: Sample {sample_number} output checks")
 
 
+@pytest.mark.integration
+@pytest.mark.skipif(
+    not SAMPLE_DATA_PATH.exists(),
+    reason="CICIDS2017 processed sample dataset is not available",
+)
+@pytest.mark.parametrize("sample_number", (1, 100))
 def test_conservative_assessment(sample_number):
     output = run_demo(sample_number)
 
