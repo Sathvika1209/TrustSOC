@@ -5,6 +5,7 @@ import argparse
 import csv
 from collections.abc import Mapping
 import numbers
+import os
 import sys
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
@@ -24,11 +25,31 @@ from decision.provenance import build_sample_provenance, copy_provenance
 
 MITRE_DOCS_PATH = SHARED_DOCS_PATH
 
-SAMPLE_DATA_PATH = (
+LEGACY_SAMPLE_DATA_PATH = (
+    PROJECT_DIR / "data" / "processed"
+    / "Friday-WorkingHours-Morning.pcap_ISCX_recovered.csv"
+)
+DEFAULT_NORMALIZED_SAMPLE_PATH = (
+    Path(os.environ.get(
+        "TRUSTSOC_PROCESSED_DATA_DIR",
+        PROJECT_DIR / "data" / "processed" / "cicids2017_phase1",
+    ))
+    / "Friday-WorkingHours-Morning.pcap_ISCX.normalized.csv"
+)
+ALTERNATE_NORMALIZED_SAMPLE_PATH = (
     PROJECT_DIR
     / "data"
     / "processed"
-    / "Friday-WorkingHours-Morning.pcap_ISCX_recovered.csv"
+    / "cicids2017"
+    / "Friday-WorkingHours-Morning.pcap_ISCX.normalized.csv"
+)
+_sample_path_candidates = [DEFAULT_NORMALIZED_SAMPLE_PATH]
+if "TRUSTSOC_PROCESSED_DATA_DIR" not in os.environ:
+    _sample_path_candidates.append(ALTERNATE_NORMALIZED_SAMPLE_PATH)
+_sample_path_candidates.append(LEGACY_SAMPLE_DATA_PATH)
+SAMPLE_DATA_PATH = next(
+    (path for path in _sample_path_candidates if path.exists()),
+    DEFAULT_NORMALIZED_SAMPLE_PATH,
 )
 
 DETECTION_EVIDENCE_PATH = (
@@ -100,7 +121,17 @@ def retrieve_mitre_evidence(query, documents, model, index, top_k=5):
 
 
 def create_soc_alert(row, alert_id, evidence_provenance=None):
-    return {
+    def replace_missing(value):
+        if isinstance(value, Mapping):
+            return {key: replace_missing(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [replace_missing(item) for item in value]
+        scalar = getattr(value, "item", None)
+        if callable(scalar):
+            value = scalar()
+        return None if _is_missing(value) else value
+
+    return replace_missing({
         "alert_id": alert_id,
         "evidence_provenance": (
             build_sample_provenance(row)
@@ -149,7 +180,7 @@ def create_soc_alert(row, alert_id, evidence_provenance=None):
             "active_mean": row.get("Active Mean"),
             "idle_mean": row.get("Idle Mean")
         }
-    }
+    })
 
 
 
@@ -444,7 +475,9 @@ def validate_mitre_evidence(alert, evidence, detection_evidence=None):
             category: details["present"]
             for category, details in inventory.items()
         },
-        "evidence_provenance": alert.get("evidence_provenance", {}),
+        "evidence_provenance": copy_provenance(
+            alert.get("evidence_provenance", {})
+        ),
         "missing_context": missing_context,
         "mitre_candidates": candidates,
     }

@@ -8,19 +8,13 @@ import pytest
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 DEMO_SCRIPT = PROJECT_DIR / "scripts" / "demo_threat_intel.py"
 
-SAMPLE_DATA_PATH = (
-    PROJECT_DIR
-    / "data"
-    / "processed"
-    / "Friday-WorkingHours-Morning.pcap_ISCX_recovered.csv"
-)
-
 # Import the demo module without running main().
 spec = importlib.util.spec_from_file_location(
     "demo_threat_intel", DEMO_SCRIPT
 )
 demo = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(demo)
+SAMPLE_DATA_PATH = demo.SAMPLE_DATA_PATH
 
 
 def test_alert_creation_excludes_label():

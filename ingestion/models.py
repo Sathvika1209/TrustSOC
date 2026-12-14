@@ -1,0 +1,588 @@
+"""Canonical, source-neutral SOC alert contract."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from copy import deepcopy
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from enum import Enum
+import ipaddress
+import json
+
+from typing import Any
+from uuid import uuid4
+
+
+class NormalizedSeverity(str, Enum):
+    CRITICAL = "critical"
+    HIGH = "high"
+    MEDIUM = "medium"
+    LOW = "low"
+    INFORMATIONAL = "informational"
+    UNKNOWN = "unknown"
+
+
+_SEVERITY_ALIASES = {
+    "emergency": NormalizedSeverity.CRITICAL,
+    "alert": NormalizedSeverity.CRITICAL,
+    "critical": NormalizedSeverity.CRITICAL,
+    "fatal": NormalizedSeverity.CRITICAL,
+    "error": NormalizedSeverity.HIGH,
+    "high": NormalizedSeverity.HIGH,
+    "warning": NormalizedSeverity.MEDIUM,
+    "warn": NormalizedSeverity.MEDIUM,
+    "medium": NormalizedSeverity.MEDIUM,
+    "notice": NormalizedSeverity.LOW,
+    "low": NormalizedSeverity.LOW,
+    "informational": NormalizedSeverity.INFORMATIONAL,
+    "info": NormalizedSeverity.INFORMATIONAL,
+    "debug": NormalizedSeverity.INFORMATIONAL,
+    "unknown": NormalizedSeverity.UNKNOWN,
+}
+
+_CICIDS_WORKFLOW_FIELDS = {
+    "Destination Port": ("service", "destination_port"),
+    "Flow Duration": ("flow", "duration"),
+    "Total Fwd Packets": ("flow", "forward_packets"),
+    "Total Backward Packets": ("flow", "backward_packets"),
+    "Total Length of Fwd Packets": ("flow", "forward_bytes"),
+    "Total Length of Bwd Packets": ("flow", "backward_bytes"),
+    "Flow Bytes/s": ("traffic", "bytes_per_second"),
+    "Flow Packets/s": ("traffic", "packets_per_second"),
+    "Fwd Packets/s": ("traffic", "forward_packets_per_second"),
+    "Bwd Packets/s": ("traffic", "backward_packets_per_second"),
+    "Fwd Packet Length Mean": ("packet_characteristics", "forward_length_mean"),
+    "Bwd Packet Length Mean": ("packet_characteristics", "backward_length_mean"),
+    "Packet Length Mean": ("packet_characteristics", "packet_length_mean"),
+    "Packet Length Std": ("packet_characteristics", "packet_length_std"),
+    "Flow IAT Mean": ("timing", "flow_iat_mean"),
+    "Flow IAT Std": ("timing", "flow_iat_std"),
+    "Flow IAT Max": ("timing", "flow_iat_max"),
+    "Flow IAT Min": ("timing", "flow_iat_min"),
+    "FIN Flag Count": ("tcp_flags", "fin"),
+    "SYN Flag Count": ("tcp_flags", "syn"),
+    "RST Flag Count": ("tcp_flags", "rst"),
+    "PSH Flag Count": ("tcp_flags", "psh"),
+    "ACK Flag Count": ("tcp_flags", "ack"),
+    "URG Flag Count": ("tcp_flags", "urg"),
+    "Init_Win_bytes_forward": ("connection", "init_window_forward"),
+    "Init_Win_bytes_backward": ("connection", "init_window_backward"),
+    "Active Mean": ("connection", "active_mean"),
+    "Idle Mean": ("connection", "idle_mean"),
+}
+
+
+def normalize_severity(value: Any) -> NormalizedSeverity | None:
+    if not isinstance(value, str):
+        return None
+    return _SEVERITY_ALIASES.get(value.strip().casefold())
+
+
+def _ground_truth_key(key: Any) -> bool:
+    normalized = "".join(
+        character for character in str(key).casefold() if character.isalnum()
+    )
+    if normalized in {
+        "label",
+        "labels",
+        "groundtruth",
+        "groundtruthlabel",
+        "targetlabel",
+        "attacklabel",
+        "class",
+        "classlabel",
+    } or "groundtruth" in normalized:
+        return True
+    return normalized.endswith("label") and normalized not in {
+        "severitylabel",
+        "risklabel",
+    }
+
+
+def remove_ground_truth(value: Any, path: str = "") -> tuple[Any, tuple[str, ...]]:
+    """Copy JSON-like data while excluding known ground-truth label keys."""
+    removed: list[str] = []
+    if isinstance(value, Mapping):
+        result = {}
+        for key, child in value.items():
+            child_path = f"{path}.{key}" if path else str(key)
+            if _ground_truth_key(key):
+                removed.append(child_path)
+                continue
+            clean_child, child_removed = remove_ground_truth(child, child_path)
+            result[str(key)] = clean_child
+            removed.extend(child_removed)
+        return result, tuple(removed)
+    if isinstance(value, (list, tuple)):
+        result = []
+        for index, child in enumerate(value):
+            clean_child, child_removed = remove_ground_truth(
+                child, f"{path}[{index}]"
+            )
+            result.append(clean_child)
+            removed.extend(child_removed)
+        return result, tuple(removed)
+    return deepcopy(value), ()
+
+
+def _json_value(value: Any, field_name: str) -> Any:
+    try:
+        return json.loads(json.dumps(value, allow_nan=False))
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError(f"{field_name} must contain finite JSON values.") from error
+
+
+def _mapping(value: Any, name: str) -> dict[str, Any]:
+    if not isinstance(value, Mapping):
+        raise TypeError(f"{name} must be a mapping.")
+    sanitized, _ = remove_ground_truth(value)
+    return _json_value(sanitized, name)
+
+
+def _timestamp(value: Any, name: str) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError as error:
+            raise ValueError(f"{name} must be an ISO-8601 timestamp.") from error
+    if not isinstance(value, datetime):
+        raise TypeError(f"{name} must be a datetime or ISO-8601 string.")
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError(f"{name} must include a timezone.")
+    return value.astimezone(timezone.utc)
+
+
+def _ip_address(value: Any, name: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a valid IP address or null.")
+    try:
+        return str(ipaddress.ip_address(value.strip()))
+    except ValueError as error:
+        raise ValueError(f"{name} must be a valid IP address.") from error
+
+
+def _port(value: Any, name: str) -> int | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be an integer from 0 through 65535.")
+    if isinstance(value, str):
+        if not value.strip().isdigit():
+            raise ValueError(f"{name} must be an integer from 0 through 65535.")
+        value = int(value.strip())
+    if not isinstance(value, int) or not 0 <= value <= 65535:
+        raise ValueError(f"{name} must be an integer from 0 through 65535.")
+    return value
+
+
+@dataclass(frozen=True)
+class NormalizationIssue:
+    code: str
+    field: str
+    message: str
+    severity: str = "warning"
+
+    def __post_init__(self) -> None:
+        if not self.code.strip() or not self.field.strip() or not self.message.strip():
+            raise ValueError("Normalization issues require code, field, and message.")
+        if self.severity not in {"warning", "error"}:
+            raise ValueError("Issue severity must be warning or error.")
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "code": self.code,
+            "field": self.field,
+            "message": self.message,
+            "severity": self.severity,
+        }
+
+
+@dataclass(frozen=True)
+class CanonicalSOCAlert:
+    """Validated event envelope; source-specific fields remain provenance-backed."""
+
+    ingestion_id: str = field(default_factory=lambda: str(uuid4()))
+    schema_version: str = "1.0"
+    event_id: str | None = None
+    source_system: str | None = None
+    source_type: str = "generic_siem_json"
+    event_timestamp: datetime | None = None
+    ingested_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    event_category: str | None = None
+    event_type: str | None = None
+    severity_original: Any = None
+    severity_normalized: NormalizedSeverity | str | None = None
+    source_ip: str | None = None
+    destination_ip: str | None = None
+    source_port: int | None = None
+    destination_port: int | None = None
+    protocol: str | None = None
+    host: Mapping[str, Any] = field(default_factory=dict)
+    endpoint: Mapping[str, Any] = field(default_factory=dict)
+    user: Mapping[str, Any] = field(default_factory=dict)
+    network_telemetry: Mapping[str, Any] = field(default_factory=dict)
+    endpoint_telemetry: Mapping[str, Any] = field(default_factory=dict)
+    detection_name: str | None = None
+    signature: str | None = None
+    rule_id: str | None = None
+    description: str | None = None
+    evidence_references: tuple[str, ...] = ()
+    raw_event: Mapping[str, Any] | str = field(default_factory=dict)
+    source_metadata: Mapping[str, Any] = field(default_factory=dict)
+    field_provenance: Mapping[str, Any] = field(default_factory=dict)
+    missing_fields: tuple[str, ...] = ()
+    unsupported_fields: tuple[str, ...] = ()
+    unknown_fields: tuple[str, ...] = ()
+    invalid_fields: tuple[str, ...] = ()
+    quality_warnings: tuple[NormalizationIssue, ...] = ()
+
+    def __post_init__(self) -> None:
+        for name in ("ingestion_id", "schema_version", "source_type"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{name} must be a non-empty string.")
+        if self.event_id is not None and (
+            not isinstance(self.event_id, str) or not self.event_id.strip()
+        ):
+            raise ValueError("event_id must be a non-empty string or null.")
+        if self.source_system is not None and (
+            not isinstance(self.source_system, str) or not self.source_system.strip()
+        ):
+            raise ValueError("source_system must be a non-empty string or null.")
+        if self.event_category is not None and not isinstance(self.event_category, str):
+            raise TypeError("event_category must be a string or null.")
+        if self.event_type is not None and not isinstance(self.event_type, str):
+            raise TypeError("event_type must be a string or null.")
+        object.__setattr__(
+            self, "event_timestamp", _timestamp(self.event_timestamp, "event_timestamp")
+        )
+        ingested = _timestamp(self.ingested_at, "ingested_at")
+        if ingested is None:
+            raise ValueError("ingested_at is required.")
+        object.__setattr__(self, "ingested_at", ingested)
+        object.__setattr__(self, "source_ip", _ip_address(self.source_ip, "source_ip"))
+        object.__setattr__(
+            self,
+            "destination_ip",
+            _ip_address(self.destination_ip, "destination_ip"),
+        )
+        object.__setattr__(self, "source_port", _port(self.source_port, "source_port"))
+        object.__setattr__(
+            self,
+            "destination_port",
+            _port(self.destination_port, "destination_port"),
+        )
+        if self.protocol is not None and not isinstance(self.protocol, str):
+            raise TypeError("protocol must be a string or null.")
+        if self.severity_normalized is not None:
+            try:
+                severity = (
+                    self.severity_normalized
+                    if isinstance(self.severity_normalized, NormalizedSeverity)
+                    else NormalizedSeverity(self.severity_normalized)
+                )
+            except (TypeError, ValueError) as error:
+                raise ValueError("severity_normalized is not recognized.") from error
+            object.__setattr__(self, "severity_normalized", severity)
+        if self.severity_original is not None:
+            object.__setattr__(
+                self, "severity_original", _json_value(self.severity_original, "severity_original")
+            )
+        for name in (
+            "host",
+            "endpoint",
+            "user",
+            "network_telemetry",
+            "endpoint_telemetry",
+            "source_metadata",
+            "field_provenance",
+        ):
+            object.__setattr__(self, name, _mapping(getattr(self, name), name))
+        if not isinstance(self.raw_event, (Mapping, str)):
+            raise TypeError("raw_event must be a mapping or string.")
+        clean_raw, _ = remove_ground_truth(self.raw_event)
+        object.__setattr__(self, "raw_event", _json_value(clean_raw, "raw_event"))
+        for name in (
+            "detection_name",
+            "signature",
+            "rule_id",
+            "description",
+        ):
+            value = getattr(self, name)
+            if value is not None and not isinstance(value, str):
+                raise TypeError(f"{name} must be a string or null.")
+        for name in (
+            "evidence_references",
+            "missing_fields",
+            "unsupported_fields",
+            "unknown_fields",
+            "invalid_fields",
+        ):
+            values = tuple(getattr(self, name))
+            if any(not isinstance(item, str) or not item.strip() for item in values):
+                raise ValueError(f"{name} must contain non-empty strings.")
+            object.__setattr__(self, name, tuple(dict.fromkeys(values)))
+        issues = tuple(self.quality_warnings)
+        if not all(isinstance(item, NormalizationIssue) for item in issues):
+            raise TypeError("quality_warnings must contain NormalizationIssue values.")
+        object.__setattr__(self, "quality_warnings", issues)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "ingestion_id": self.ingestion_id,
+            "event_id": self.event_id,
+            "source_system": self.source_system,
+            "source_type": self.source_type,
+            "event_timestamp": (
+                self.event_timestamp.isoformat().replace("+00:00", "Z")
+                if self.event_timestamp
+                else None
+            ),
+            "ingested_at": self.ingested_at.isoformat().replace("+00:00", "Z"),
+            "event_category": self.event_category,
+            "event_type": self.event_type,
+            "severity": {
+                "original": deepcopy(self.severity_original),
+                "normalized": (
+                    self.severity_normalized.value
+                    if isinstance(self.severity_normalized, NormalizedSeverity)
+                    else self.severity_normalized
+                ),
+            },
+            "source_ip": self.source_ip,
+            "destination_ip": self.destination_ip,
+            "source_port": self.source_port,
+            "destination_port": self.destination_port,
+            "protocol": self.protocol,
+            "host": deepcopy(dict(self.host)),
+            "endpoint": deepcopy(dict(self.endpoint)),
+            "user": deepcopy(dict(self.user)),
+            "network_telemetry": deepcopy(dict(self.network_telemetry)),
+            "endpoint_telemetry": deepcopy(dict(self.endpoint_telemetry)),
+            "detection_name": self.detection_name,
+            "signature": self.signature,
+            "rule_id": self.rule_id,
+            "description": self.description,
+            "evidence_references": list(self.evidence_references),
+            "raw_event": deepcopy(self.raw_event),
+            "source_metadata": deepcopy(dict(self.source_metadata)),
+            "field_provenance": deepcopy(dict(self.field_provenance)),
+            "data_quality": {
+                "missing_fields": list(self.missing_fields),
+                "unsupported_fields": list(self.unsupported_fields),
+                "unknown_fields": list(self.unknown_fields),
+                "invalid_fields": list(self.invalid_fields),
+                "warnings": [item.to_dict() for item in self.quality_warnings],
+            },
+        }
+
+    def to_workflow_alert(self) -> dict[str, Any]:
+        """Adapt the canonical envelope to the existing agent alert contract."""
+        from decision.provenance import scrub_label_keys
+
+        payload = (
+            deepcopy(dict(self.raw_event))
+            if isinstance(self.raw_event, Mapping)
+            else {}
+        )
+        alert: dict[str, Any] = {}
+        for key in (
+            "service",
+            "flow",
+            "traffic",
+            "packet_characteristics",
+            "timing",
+            "tcp_flags",
+            "connection",
+            "process",
+            "process_tree",
+            "command_line",
+            "endpoint_events",
+            "user",
+            "account",
+            "authentication_events",
+            "asset",
+            "software",
+            "software_version",
+            "cve_id",
+            "affected_product",
+            "event_type",
+            "rule_name",
+            "detection_reason",
+            "source_alert",
+            "security_event_context",
+        ):
+            value = payload.get(key)
+            if isinstance(value, Mapping):
+                alert[key] = deepcopy(dict(value))
+
+        service = alert.setdefault("service", {})
+        flow = alert.setdefault("flow", {})
+        if self.destination_port is not None:
+            service.setdefault("destination_port", self.destination_port)
+        if self.source_ip is not None:
+            flow.setdefault("source_ip", self.source_ip)
+        if self.destination_ip is not None:
+            flow.setdefault("destination_ip", self.destination_ip)
+        if self.source_port is not None:
+            flow.setdefault("source_port", self.source_port)
+        if self.protocol is not None:
+            flow.setdefault("protocol", self.protocol)
+        for field_name, value in self.network_telemetry.items():
+            flow.setdefault(field_name, value)
+            mapped = _CICIDS_WORKFLOW_FIELDS.get(field_name)
+            if mapped is not None:
+                group_name, alias = mapped
+                alert.setdefault(group_name, {}).setdefault(alias, value)
+        for field_name, value in self.endpoint_telemetry.items():
+            if field_name in {"process", "process_tree", "command_line", "endpoint_events"}:
+                existing = alert.setdefault(field_name, {})
+                if isinstance(value, Mapping):
+                    existing.update(deepcopy(dict(value)))
+                else:
+                    existing.setdefault("value", value)
+        if self.user:
+            alert.setdefault("user", {}).update(deepcopy(dict(self.user)))
+        if self.host:
+            alert.setdefault("asset", {}).update(deepcopy(dict(self.host)))
+        security_context = alert.setdefault("security_event_context", {})
+        for key, value in (
+            ("severity", self.severity_normalized.value if isinstance(self.severity_normalized, NormalizedSeverity) else self.severity_normalized),
+            ("event_category", self.event_category),
+            ("event_type", self.event_type),
+            ("detection_name", self.detection_name),
+            ("signature", self.signature),
+            ("rule_id", self.rule_id),
+            ("description", self.description),
+        ):
+            if value is not None:
+                security_context.setdefault(key, value)
+
+        source_id = self.event_id or self.ingestion_id
+        provenance: dict[str, Any] = {}
+        supplied_provenance = payload.get("evidence_provenance")
+        if isinstance(supplied_provenance, Mapping):
+            provenance.update(deepcopy(dict(supplied_provenance)))
+        categories = {
+            "network_flow": any(
+                key in alert for key in (
+                    "service", "flow", "traffic", "packet_characteristics",
+                    "timing", "tcp_flags", "connection",
+                )
+            ),
+            "endpoint_telemetry": any(
+                key in alert for key in (
+                    "process", "process_tree", "command_line", "endpoint_events",
+                )
+            ),
+            "identity_telemetry": any(
+                key in alert for key in (
+                    "user", "account", "authentication_events",
+                )
+            ),
+            "asset_and_vulnerability_context": any(
+                key in alert for key in (
+                    "asset", "software", "software_version", "cve_id",
+                    "affected_product",
+                )
+            ),
+            "security_event_context": bool(security_context) or any(
+                key in alert for key in (
+                    "event_type", "rule_name", "detection_reason", "source_alert",
+                )
+            ),
+        }
+        category_for_group = {
+            "service": "network_flow",
+            "flow": "network_flow",
+            "traffic": "network_flow",
+            "packet_characteristics": "network_flow",
+            "timing": "network_flow",
+            "tcp_flags": "network_flow",
+            "connection": "network_flow",
+            "process": "endpoint_telemetry",
+            "process_tree": "endpoint_telemetry",
+            "command_line": "endpoint_telemetry",
+            "endpoint_events": "endpoint_telemetry",
+            "user": "identity_telemetry",
+            "account": "identity_telemetry",
+            "authentication_events": "identity_telemetry",
+            "asset": "asset_and_vulnerability_context",
+            "software": "asset_and_vulnerability_context",
+            "software_version": "asset_and_vulnerability_context",
+            "cve_id": "asset_and_vulnerability_context",
+            "affected_product": "asset_and_vulnerability_context",
+            "security_event_context": "security_event_context",
+            "event_type": "security_event_context",
+            "rule_name": "security_event_context",
+            "detection_reason": "security_event_context",
+            "source_alert": "security_event_context",
+        }
+        grouped_fields: dict[str, dict[str, Any]] = {}
+        for group, value in alert.items():
+            category = category_for_group.get(group)
+            if category is None or not isinstance(value, Mapping):
+                continue
+            flattened = _flatten_values(value, group)
+            grouped_fields.setdefault(category, {}).update(flattened)
+        for category, available in categories.items():
+            if not available:
+                continue
+            current = provenance.get(category)
+            if not isinstance(current, Mapping):
+                current = {}
+            entry = dict(current)
+            entry.setdefault("category", category)
+            entry.setdefault("availability", "observed")
+            entry.setdefault(
+                "source",
+                {"status": "observed", "value": self.source_system or self.source_type},
+            )
+            fields = entry.get("fields")
+            if not isinstance(fields, Mapping):
+                fields = {}
+            merged_fields = dict(fields)
+            for path in grouped_fields.get(category, {}):
+                merged_fields.setdefault(path, {
+                    "status": "observed",
+                    "source": {"status": "observed", "value": source_id},
+                    "source_field": path,
+                    "transformation": "source field preserved",
+                })
+            entry["fields"] = merged_fields
+            provenance[category] = entry
+        provenance["canonical_event"] = self.to_dict()
+        alert.update({
+            "alert_id": self.event_id or self.ingestion_id,
+            "investigation_id": payload.get("investigation_id")
+            or self.event_id
+            or self.ingestion_id,
+            "source_type": self.source_type,
+            "source_system": self.source_system,
+            "event_timestamp": (
+                self.event_timestamp.isoformat().replace("+00:00", "Z")
+                if self.event_timestamp
+                else None
+            ),
+            "evidence_provenance": provenance,
+        })
+        return scrub_label_keys(alert)
+
+
+def _flatten_values(value: Any, prefix: str) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    if isinstance(value, Mapping):
+        for key, child in value.items():
+            result.update(_flatten_values(child, f"{prefix}.{key}"))
+    elif isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        if value:
+            result[prefix] = list(value)
+    elif value is not None:
+        result[prefix] = value
+    return result

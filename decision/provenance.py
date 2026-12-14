@@ -1,8 +1,91 @@
 """Dependency-free evidence provenance helpers."""
 
 from copy import deepcopy
+from collections.abc import Mapping
 import math
 
+
+NETWORK_TELEMETRY_FEATURES = (
+    "Destination Port",
+    "Flow Duration",
+    "Total Fwd Packets",
+    "Total Backward Packets",
+    "Total Length of Fwd Packets",
+    "Total Length of Bwd Packets",
+    "Fwd Packet Length Max",
+    "Fwd Packet Length Min",
+    "Fwd Packet Length Mean",
+    "Fwd Packet Length Std",
+    "Bwd Packet Length Max",
+    "Bwd Packet Length Min",
+    "Bwd Packet Length Mean",
+    "Bwd Packet Length Std",
+    "Flow Bytes/s",
+    "Flow Packets/s",
+    "Flow IAT Total",
+    "Flow IAT Mean",
+    "Flow IAT Std",
+    "Flow IAT Max",
+    "Flow IAT Min",
+    "Fwd IAT Total",
+    "Fwd IAT Mean",
+    "Fwd IAT Std",
+    "Fwd IAT Max",
+    "Fwd IAT Min",
+    "Bwd IAT Total",
+    "Bwd IAT Mean",
+    "Bwd IAT Std",
+    "Bwd IAT Max",
+    "Bwd IAT Min",
+    "Fwd PSH Flags",
+    "Bwd PSH Flags",
+    "Fwd URG Flags",
+    "Bwd URG Flags",
+    "Fwd Header Length",
+    "Bwd Header Length",
+    "Fwd Packets/s",
+    "Bwd Packets/s",
+    "Min Packet Length",
+    "Max Packet Length",
+    "Packet Length Mean",
+    "Packet Length Std",
+    "Packet Length Variance",
+    "FIN Flag Count",
+    "SYN Flag Count",
+    "RST Flag Count",
+    "PSH Flag Count",
+    "ACK Flag Count",
+    "URG Flag Count",
+    "CWE Flag Count",
+    "ECE Flag Count",
+    "Down/Up Ratio",
+    "Average Packet Size",
+    "Avg Fwd Segment Size",
+    "Avg Bwd Segment Size",
+    "Fwd Header Length.1",
+    "Fwd Avg Bytes/Bulk",
+    "Fwd Avg Packets/Bulk",
+    "Fwd Avg Bulk Rate",
+    "Bwd Avg Bytes/Bulk",
+    "Bwd Avg Packets/Bulk",
+    "Bwd Avg Bulk Rate",
+    "Subflow Fwd Packets",
+    "Subflow Fwd Bytes",
+    "Subflow Bwd Packets",
+    "Subflow Bwd Bytes",
+    "Init_Win_bytes_forward",
+    "Init_Win_bytes_backward",
+    "act_data_pkt_fwd",
+    "min_seg_size_forward",
+    "Active Mean",
+    "Active Std",
+    "Active Max",
+    "Active Min",
+    "Idle Mean",
+    "Idle Std",
+    "Idle Max",
+    "Idle Min",
+)
 
 PROVENANCE_FIELDS = (
     "source",
@@ -11,6 +94,47 @@ PROVENANCE_FIELDS = (
     "alert_timestamp",
     "time_window",
 )
+
+_NETWORK_FEATURE_BY_NORMALIZED_NAME = {
+    name.casefold(): name for name in NETWORK_TELEMETRY_FEATURES
+}
+
+
+def _is_label_key(key):
+    return "label" in str(key).strip().casefold()
+
+
+def scrub_label_keys(value):
+    """Recursively remove label-like mapping keys from untrusted data."""
+    if isinstance(value, Mapping):
+        return {
+            key: scrub_label_keys(item)
+            for key, item in value.items()
+            if not _is_label_key(key)
+        }
+    if isinstance(value, list):
+        return [scrub_label_keys(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(scrub_label_keys(item) for item in value)
+    return deepcopy(value)
+
+
+def network_telemetry_features(row):
+    """Return only named CICIDS network telemetry features from a row."""
+    if not isinstance(row, Mapping) and not callable(getattr(row, "items", None)):
+        raise TypeError("Network telemetry row must provide mapping items.")
+
+    features = {}
+    for key, value in row.items():
+        if not isinstance(key, str) or _is_label_key(key):
+            continue
+        canonical_name = _NETWORK_FEATURE_BY_NORMALIZED_NAME.get(
+            key.strip().casefold()
+        )
+        if canonical_name is not None:
+            features[canonical_name] = value
+    return features
+
 
 CATEGORIES = (
     "network_flow",
@@ -100,7 +224,7 @@ def build_sample_provenance(row):
 
 
 def copy_provenance(provenance):
-    """Copy caller-supplied provenance so reports cannot mutate the alert."""
-    if not isinstance(provenance, dict):
+    """Copy and sanitize caller provenance before retaining it."""
+    if not isinstance(provenance, Mapping):
         raise TypeError("Evidence provenance must be a mapping.")
-    return deepcopy(provenance)
+    return scrub_label_keys(provenance)

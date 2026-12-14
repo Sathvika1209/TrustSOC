@@ -121,6 +121,20 @@ def _validate_generation(
     documents,
     model_name,
 ):
+    return _validate_generation_with_metadata(
+        faiss_module,
+        generation,
+        documents,
+        model_name,
+    )[0]
+
+
+def _validate_generation_with_metadata(
+    faiss_module,
+    generation,
+    documents,
+    model_name,
+):
     index_path, metadata_path = _generation_paths(generation)
     if not index_path.exists() or not metadata_path.exists():
         raise ArtifactError(f"Generation is incomplete: {generation}")
@@ -130,7 +144,8 @@ def _validate_generation(
         raise ArtifactError("FAISS metadata must be a JSON object.")
     if metadata.get("generation") != generation:
         raise ArtifactError("FAISS metadata generation does not match its filename.")
-    return validate_index(index, documents, metadata, faiss_module, model_name)
+    validate_index(index, documents, metadata, faiss_module, model_name)
+    return index, metadata
 
 
 def _read_manifest():
@@ -160,9 +175,21 @@ def _read_manifest():
 
 def load_validated_index(faiss_module, documents, model_name=MODEL_NAME):
     """Load the active generation, then only its designated previous generation."""
+    index, _ = load_validated_index_with_metadata(
+        faiss_module, documents, model_name
+    )
+    return index
+
+
+def load_validated_index_with_metadata(
+    faiss_module,
+    documents,
+    model_name=MODEL_NAME,
+):
+    """Load a validated generation and return its exact metadata."""
     generation, previous_generation = _read_manifest()
     try:
-        return _validate_generation(
+        return _validate_generation_with_metadata(
             faiss_module, generation, documents, model_name
         )
     except ArtifactError as active_error:
@@ -172,7 +199,7 @@ def load_validated_index(faiss_module, documents, model_name=MODEL_NAME):
                 f"designated fallback exists: {active_error}"
             ) from active_error
         try:
-            index = _validate_generation(
+            index, metadata = _validate_generation_with_metadata(
                 faiss_module, previous_generation, documents, model_name
             )
         except ArtifactError as fallback_error:
@@ -185,7 +212,7 @@ def load_validated_index(faiss_module, documents, model_name=MODEL_NAME):
             f"Active FAISS generation {generation} is invalid; "
             f"using designated fallback {previous_generation}."
         )
-        return index
+        return index, metadata
 
 
 def _metadata(documents, dimension, model_name, generation):

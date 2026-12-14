@@ -30,17 +30,23 @@ def item(
     field_path="flow.forward_packets",
     value=7,
     source_id=None,
+    provenance_source_status=None,
 ):
+    source_id = source_id or f"source:{evidence_id}"
     return EvidenceItem(
         evidence_id=evidence_id,
         kind=kind,
         value=value,
-        source_id=source_id or f"source:{evidence_id}",
+        source_id=source_id,
         source_name="TrustSOC test source",
         provenance={
             "category": category,
             "field_path": field_path,
-            "source": {"id": source_id or f"source:{evidence_id}"},
+            "source": {
+                "id": source_id,
+                "status": provenance_source_status or kind.value,
+                "value": source_id,
+            },
         },
         relevance="Supplied context for the investigation.",
     )
@@ -195,6 +201,53 @@ class ContextAnalysisTests(unittest.TestCase):
             ).kind,
             EvidenceKind.ANALYST_SUPPLIED,
         )
+
+    def test_rejects_report_for_a_different_investigation(self):
+        context = InvestigationContext(investigation_id="ALERT-1")
+        report = upstream_report(
+            (item("upstream"),),
+            investigation_id="ALERT-OTHER",
+        )
+
+        with self.assertRaisesRegex(ValueError, "investigation_id"):
+            self.agent.analyze(context, (report,), timestamp=NOW)
+
+    def test_provenance_mismatch_is_not_observed_context(self):
+        mismatched = item(
+            "mismatched-observation",
+            provenance_source_status="inferred",
+        )
+        context = InvestigationContext(
+            investigation_id="ALERT-1",
+            evidence=(mismatched,),
+        )
+
+        report = self.agent.analyze(context, timestamp=NOW)
+        network_finding = next(
+            finding for finding in report.findings
+            if finding.finding_id == "context-network_flow-gap"
+        )
+        category = report.metadata["context_categories"]["network_flow"]
+
+        self.assertEqual(
+            network_finding.status,
+            FindingStatus.INSUFFICIENT_INFORMATION,
+        )
+        self.assertNotIn(mismatched.evidence_id, network_finding.evidence_ids)
+        self.assertIn(mismatched, report.evidence)
+        self.assertEqual(
+            next(
+                item for item in report.evidence
+                if item.evidence_id == mismatched.evidence_id
+            ).kind,
+            EvidenceKind.OBSERVED,
+        )
+        self.assertIn(mismatched.evidence_id, category["ineligible_evidence_ids"])
+        self.assertTrue(any(
+            mismatched.evidence_id in limitation
+            and "evidence_kind_provenance_mismatch" in limitation
+            for limitation in report.limitations
+        ))
 
     def test_inferred_context_is_unverified_and_not_supported(self):
         context = InvestigationContext(

@@ -26,6 +26,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any
 
+from agents.decision_intelligence import DecisionIntelligenceAgent
 from decision.contracts import (
     AgentFinding,
     AgentReport,
@@ -106,6 +107,13 @@ class RiskAssessmentAgent:
             raise TypeError("reports must be a sequence of AgentReport instances.")
         if not all(isinstance(report, AgentReport) for report in reports):
             raise TypeError("reports must contain AgentReport instances.")
+        if any(
+            report.investigation_id != context.investigation_id
+            for report in reports
+        ):
+            raise ValueError(
+                "All reports must match the context investigation_id."
+            )
 
         limitations = list(context.limitations)
         conflicts = list(context.conflicts)
@@ -130,6 +138,20 @@ class RiskAssessmentAgent:
             missing_information.extend(report.missing_information)
             conflicts.extend(report.conflicts)
             limitations.extend(report.limitations)
+
+        ineligible_evidence_ids: set[str] = set()
+        for evidence_id, item in evidence_by_id.items():
+            if item.kind not in _ELIGIBLE_EVIDENCE_KINDS:
+                continue
+            issue = DecisionIntelligenceAgent._evidence_support_issue(item)
+            if issue is None:
+                continue
+            ineligible_evidence_ids.add(evidence_id)
+            limitations.append(
+                f"Evidence {evidence_id!r} was preserved but excluded from "
+                f"risk ratings because its declared kind conflicts with or "
+                f"is not confirmed by provenance ({issue['code']})."
+            )
 
         if any(
             item.kind is EvidenceKind.INFERRED
@@ -192,6 +214,8 @@ class RiskAssessmentAgent:
                     for evidence_id in finding.evidence_ids
                     if source_evidence[evidence_id].kind
                     in _ELIGIBLE_EVIDENCE_KINDS
+                    and evidence_map[evidence_id]
+                    not in ineligible_evidence_ids
                 )
                 if not eligible_ids:
                     limitations.append(

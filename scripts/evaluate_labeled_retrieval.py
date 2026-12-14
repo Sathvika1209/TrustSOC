@@ -1,3 +1,6 @@
+"""Evaluate ATT&CK retrieval against provisional manual relevance judgments."""
+
+import argparse
 import json
 from pathlib import Path
 
@@ -7,126 +10,157 @@ from sentence_transformers import SentenceTransformer
 from retrieval_artifacts import (
     DOCS_PATH,
     MODEL_NAME,
-    load_validated_index,
+    corpus_fingerprint,
+    load_validated_index_with_metadata,
 )
+from retrieval_metrics import (
+    build_evaluation_report,
+    load_benchmark,
+    validate_benchmark,
+    write_report,
+)
+
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 BENCHMARK_PATH = PROJECT_DIR / "evaluation" / "retrieval_benchmark.json"
+DEFAULT_REPORT_PATH = PROJECT_DIR / "evaluation" / "retrieval_report.json"
 TOP_K = 5
 
 
-def main():
-    benchmark = json.loads(BENCHMARK_PATH.read_text(encoding="utf-8"))
-    documents = json.loads(DOCS_PATH.read_text(encoding="utf-8"))
-    index = load_validated_index(faiss, documents, MODEL_NAME)
+def _format_metric(value):
+    return f"{value:.3f}" if value is not None else "N/A"
 
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=(
+            "Evaluate ATT&CK retrieval against provisional manual relevance "
+            "judgments."
+        )
+    )
+    parser.add_argument(
+        "--top-k",
+        type=int,
+        default=TOP_K,
+        help=f"Number of ranked documents to evaluate (default: {TOP_K}).",
+    )
+    parser.add_argument(
+        "--report",
+        type=Path,
+        default=DEFAULT_REPORT_PATH,
+        help=(
+            "Structured JSON report destination "
+            f"(default: {DEFAULT_REPORT_PATH})."
+        ),
+    )
+    args = parser.parse_args()
+    if args.top_k < 1:
+        parser.error("--top-k must be at least 1.")
+
+    benchmark, benchmark_sha256 = load_benchmark(BENCHMARK_PATH)
+    documents = json.loads(DOCS_PATH.read_text(encoding="utf-8"))
+    validate_benchmark(benchmark, documents)
+
+    index, index_metadata = load_validated_index_with_metadata(
+        faiss, documents, MODEL_NAME
+    )
     model = SentenceTransformer(MODEL_NAME)
-    precision_values = []
-    recall_values = []
-    hit_values = []
-    coverage_values = []
+    ranked_results_by_case = {}
 
     for case in benchmark["cases"]:
-        relevant_ids = set(case["relevant_technique_ids"])
-        judgments = case.get("judgments", {})
-
-        if not relevant_ids:
-            raise ValueError(f"{case['case_id']} has no relevant labels.")
-
         embedding = model.encode([case["query"]], convert_to_numpy=True)
         embedding = np.asarray(embedding, dtype="float32")
         distances, indices = index.search(
-            embedding, min(TOP_K, len(documents))
+            embedding, min(args.top_k, len(documents))
         )
 
         retrieved = []
-        for distance, idx in zip(distances[0], indices[0]):
-            if idx < 0:
+        for distance, index_number in zip(distances[0], indices[0]):
+            if index_number < 0:
                 continue
-            doc = documents[int(idx)]
-            technique_id = doc.get("technique_id")
-            judgment = judgments.get(technique_id, {})
+            document = documents[int(index_number)]
             retrieved.append({
-                "technique_id": technique_id,
-                "name": doc.get("name", "Unknown"),
-                "distance": float(distance),
-                "label": judgment.get("label", "unreviewed"),
-                "rationale": judgment.get("rationale", "")
+                "technique_id": document["technique_id"],
+                "name": document.get("name", "Unknown"),
+                "faiss_squared_l2_distance": float(distance),
             })
+        ranked_results_by_case[case["case_id"]] = retrieved
 
-        relevant_retrieved = sum(
-            item["technique_id"] in relevant_ids for item in retrieved
+    report = build_evaluation_report(
+        benchmark,
+        benchmark_sha256,
+        ranked_results_by_case,
+        top_k=args.top_k,
+        corpus_fingerprint=corpus_fingerprint(documents),
+        corpus_document_count=len(documents),
+        model_metadata={"name": MODEL_NAME},
+        index_metadata=index_metadata,
+    )
+
+    for case in report["per_case"]:
+        metrics = case["metrics"]
+        print("\n" + "=" * 65)
+        print(f'{case["case_id"]}: {case["query"]}')
+        print(
+            "Expected relevant IDs:",
+            ", ".join(sorted(case["relevant_technique_ids"])),
         )
-        judged = [
-            item for item in retrieved
-            if item["label"] in {"relevant", "not_relevant"}
-        ]
-        uncertain = [
-            item for item in retrieved if item["label"] == "uncertain"
-        ]
-        unreviewed = [
-            item for item in retrieved if item["label"] == "unreviewed"
-        ]
-
-        judged_relevant = sum(
-            item["label"] == "relevant" for item in judged
-        )
-        judged_precision = judged_relevant / len(judged) if judged else None
-        recall = relevant_retrieved / len(relevant_ids)
-        hit = int(relevant_retrieved > 0)
-        coverage = len(judged) / TOP_K
-
-        if judged_precision is not None:
-            precision_values.append(judged_precision)
-        recall_values.append(recall)
-        hit_values.append(hit)
-        coverage_values.append(coverage)
-
-        print(f"\n{'=' * 65}")
-        print(f"{case['case_id']}: {case['query']}")
-        print("Expected relevant IDs:", ", ".join(sorted(relevant_ids)))
         print("Retrieved:")
-
-        for rank, item in enumerate(retrieved, start=1):
-            print(
-                f"  {rank}. {item['technique_id']} — {item['name']} "
-                f"| distance={item['distance']:.4f} "
-                f"| {item['label'].upper()}"
+        for item in case["retrieved_results"]:
+            distance = item["faiss_squared_l2_distance"]
+            distance_text = (
+                f" | squared-L2 distance={distance:.4f}"
+                if distance is not None
+                else ""
             )
-            if item["rationale"]:
-                print("     Rationale:", item["rationale"])
+            print(
+                f'  {item["rank"]}. {item["technique_id"]} — {item["name"]}'
+                f'{distance_text} | {item["judgment"].upper()}'
+            )
 
         print(
-            "Judged Precision@5:",
-            f"{judged_precision:.3f}" if judged_precision is not None
-            else "N/A (no judged results)"
+            f'Judged Precision@{args.top_k}: '
+            f'{_format_metric(metrics["precision_at_k"])}'
         )
-        print(f"Recall@5: {recall:.3f}")
-        print(f"Hit@5: {hit}")
-        print(f"Judged coverage@5: {coverage:.3f}")
-        print(f"Uncertain results: {len(uncertain)}")
-        print(f"Unreviewed results: {len(unreviewed)}")
+        print(f'Recall@{args.top_k}: {_format_metric(metrics["recall_at_k"])}')
+        print(f'Hit@{args.top_k}: {metrics["hit_at_k"]}')
+        print(
+            f'Judged coverage@{args.top_k}: '
+            f'{_format_metric(metrics["judged_coverage_at_k"])}'
+        )
+        print(
+            "Uncertain results:",
+            metrics["uncertain_result_count"],
+        )
+        print(
+            "Unreviewed results:",
+            metrics["unreviewed_result_count"],
+        )
 
-    count = len(benchmark["cases"])
-    if count == 0:
-        raise ValueError("Benchmark contains no cases.")
-
-    print(f"\n{'=' * 65}")
+    print("\n" + "=" * 65)
     print("MACRO-AVERAGED BENCHMARK")
-    print(f"Cases: {count}")
+    print("Cases:", len(report["per_case"]))
+    for metric_name, display_name in (
+        ("precision_at_k", "Mean judged Precision"),
+        ("recall_at_k", "Mean Recall"),
+        ("hit_at_k", "Mean Hit"),
+        ("judged_coverage_at_k", "Mean judged coverage"),
+    ):
+        aggregate = report["aggregate_metrics"][metric_name]
+        print(
+            f'{display_name}@{args.top_k}: '
+            f'{_format_metric(aggregate["mean"])} '
+            f'({aggregate["cases_contributing"]}/'
+            f'{aggregate["cases_total"]} cases)'
+        )
+
+    write_report(args.report, report)
+    print(f"\nStructured report written to: {args.report}")
     print(
-        "Mean judged Precision@5:",
-        f"{sum(precision_values) / len(precision_values):.3f}"
-        if precision_values else "N/A"
-    )
-    print(f"Mean Recall@5: {sum(recall_values) / count:.3f}")
-    print(f"Mean Hit@5: {sum(hit_values) / count:.3f}")
-    print(f"Mean judged coverage@5: {sum(coverage_values) / count:.3f}")
-    print(
-        "\nLimitations: labels are provisional and the benchmark is small. "
-        "Recall is measured against listed relevant IDs, "
-        "which may not be exhaustive. These metrics evaluate retrieval, "
-        "not attack detection or technique applicability."
+        "\nLimitations: labels are provisional manual retrieval-relevance "
+        "judgments. These metrics evaluate document retrieval only, not "
+        "attack detection, classification, or technique applicability. "
+        "FAISS squared-L2 distances are not confidence or risk."
     )
 
 

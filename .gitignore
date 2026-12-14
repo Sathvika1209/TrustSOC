@@ -19,8 +19,11 @@ env/
 # Dataset files
 data/raw/
 data/processed/
+data/trustsoc_feedback.sqlite3*
 *.pcap
 *.pcapng
+frontend/node_modules/
+frontend/dist/
 
 # Generated embedding indexes and model artifacts
 data/knowledge_base/mitre_attack/*.faiss
@@ -35,6 +38,9 @@ data/knowledge_base/mitre_attack/*.current.json
 
 # Logs
 *.log
+
+# Generated evaluation reports
+evaluation/retrieval_report.json
 
 # Original MITRE ATT&CK source and notebook checkpoints
 data/knowledge_base/mitre_attack/enterprise-attack.json

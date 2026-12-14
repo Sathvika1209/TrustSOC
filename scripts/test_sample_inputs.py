@@ -1,6 +1,9 @@
 """Regression tests for sample selection and alert input handling."""
 
 import csv
+from contextlib import redirect_stdout
+from io import StringIO
+import json
 import sys
 import tempfile
 import unittest
@@ -16,6 +19,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import demo_threat_intel as demo  # noqa: E402
 import generate_demo_outputs  # noqa: E402
+from decision.provenance import NETWORK_TELEMETRY_FEATURES  # noqa: E402
 
 
 class SampleInputTests(unittest.TestCase):
@@ -235,6 +239,82 @@ class SampleInputTests(unittest.TestCase):
         self.assertNotIn("Backward packets:", query)
         self.assertIn("Forward bytes: 0", query)
         self.assertIn("Packets per second: valid-rate", query)
+
+    def test_actual_notebook_alert_helper_whitelists_and_removes_labels(self):
+        row = pd.Series({
+            "Destination Port": 443,
+            "Flow Duration": 12,
+            "Total Fwd Packets": 3,
+            "Total Backward Packets": 1,
+            "Total Length of Fwd Packets": 200,
+            "Total Length of Bwd Packets": 30,
+            "Flow Bytes/s": 100,
+            "Flow Packets/s": 2,
+            "Fwd Packets/s": 1.5,
+            "Bwd Packets/s": 0.5,
+            "Fwd Packet Length Mean": 66.6,
+            "Bwd Packet Length Mean": 30,
+            "Packet Length Mean": 55,
+            "Packet Length Std": 10,
+            "Flow IAT Mean": 4,
+            "Flow IAT Std": 2,
+            "Flow IAT Max": 7,
+            "Flow IAT Min": 1,
+            "FIN Flag Count": 0,
+            "SYN Flag Count": 1,
+            "RST Flag Count": 0,
+            "PSH Flag Count": 1,
+            "ACK Flag Count": 1,
+            "URG Flag Count": 0,
+            "Init_Win_bytes_forward": 1000,
+            "Init_Win_bytes_backward": 500,
+            "Active Mean": 2,
+            "Idle Mean": 0,
+            "Label": "PRIVATE_LABEL_EXACT",
+            " Label ": "BENIGN",
+            "label": "PRIVATE_LABEL_LOWER",
+            "LABEL": "PRIVATE_LABEL_UPPER",
+            "unapproved field": "must not enter raw features",
+        })
+        notebook_path = (
+            ROOT / "notebooks" / "01_data_preprocessing_and_rag_setup.ipynb"
+        )
+        notebook = json.loads(notebook_path.read_text(encoding="utf-8"))
+        helper_cell = next(
+            cell for cell in notebook["cells"]
+            if cell.get("id") == "750c362b-746b-4492-824a-f71d22fe6665"
+        )
+        namespace = {
+            "PROJECT_ROOT": ROOT,
+            "X_final": pd.DataFrame([row]),
+        }
+        source = "".join(helper_cell["source"])
+        with redirect_stdout(StringIO()):
+            exec(compile(source, f"{notebook_path}:cell129", "exec"), namespace)
+
+        alert = namespace["sample_alert"]
+        query = demo.build_retrieval_query(alert)
+        serialized = json.dumps(alert, default=str).casefold()
+
+        self.assertEqual(alert["service"]["destination_port"], 443)
+        self.assertEqual(alert["flow"]["duration"], 12)
+        self.assertIn("Destination Port", alert["raw_features"])
+        self.assertEqual(alert["raw_features"]["Destination Port"], 443)
+        self.assertTrue(
+            set(alert["raw_features"]).issubset(NETWORK_TELEMETRY_FEATURES)
+        )
+        self.assertNotIn("unapproved field", alert["raw_features"])
+        self.assertNotIn("unapproved field", serialized)
+        self.assertNotIn("label", serialized)
+        for secret in (
+            "PRIVATE_LABEL_EXACT",
+            "BENIGN",
+            "PRIVATE_LABEL_LOWER",
+            "PRIVATE_LABEL_UPPER",
+        ):
+            with self.subTest(secret=secret):
+                self.assertNotIn(secret.casefold(), serialized)
+                self.assertNotIn(secret.casefold(), query.casefold())
 
 
 if __name__ == "__main__":

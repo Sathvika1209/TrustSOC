@@ -23,19 +23,38 @@ from decision.contracts import (  # noqa: E402
 NOW = datetime(2026, 12, 7, 9, 0, tzinfo=timezone.utc)
 
 
-def evidence(evidence_id, kind=EvidenceKind.OBSERVED, value=443):
+def evidence(
+    evidence_id,
+    kind=EvidenceKind.OBSERVED,
+    value=443,
+    provenance_source_status=None,
+):
+    source_status = provenance_source_status or kind.value
     return EvidenceItem(
         evidence_id=evidence_id,
         kind=kind,
         value=value,
         source_id=f"source:{evidence_id}",
         source_name="Analyst supplied assessment input",
-        provenance={"category": "security_event_context"},
+        provenance={
+            "category": "security_event_context",
+            "field_path": "event_type",
+            "source": {
+                "status": source_status,
+                "value": f"source:{evidence_id}",
+            },
+        },
         relevance="Source-backed evidence used to justify the rating input.",
     )
 
 
-def rating_report(dimensions, evidence_items, *, status=FindingStatus.SUPPORTED):
+def rating_report(
+    dimensions,
+    evidence_items,
+    *,
+    status=FindingStatus.SUPPORTED,
+    investigation_id="ALERT-1",
+):
     ids = tuple(item.evidence_id for item in evidence_items)
     if status is FindingStatus.CANDIDATE:
         evidence_items = tuple(
@@ -47,7 +66,7 @@ def rating_report(dimensions, evidence_items, *, status=FindingStatus.SUPPORTED)
             for item in evidence_items
         )
     return AgentReport(
-        investigation_id="ALERT-1",
+        investigation_id=investigation_id,
         agent_id="threat_intelligence",
         agent_version="1.0.0",
         timestamp=NOW,
@@ -121,6 +140,49 @@ class RiskAssessmentTests(unittest.TestCase):
         self.assertFalse(any(
             finding.finding_id == "risk-overall"
             for finding in result.findings
+        ))
+
+    def test_rejects_report_for_a_different_investigation(self):
+        report = rating_report(
+            {"severity": 5},
+            (evidence("wrong-investigation"),),
+            investigation_id="ALERT-OTHER",
+        )
+
+        with self.assertRaisesRegex(ValueError, "investigation_id"):
+            self.agent.assess(self.context, (report,), timestamp=NOW)
+
+    def test_provenance_mismatch_excludes_rating_and_is_preserved(self):
+        mismatched = evidence(
+            "mismatched-observation",
+            provenance_source_status="inferred",
+        )
+        report = rating_report(
+            {"severity": 5, "likelihood": 5, "impact": 5},
+            (mismatched,),
+        )
+
+        result = self.agent.assess(self.context, (report,), timestamp=NOW)
+        assessment = result.metadata["risk_assessment"]
+
+        self.assertEqual(assessment["priority"], "unassessed")
+        self.assertIsNone(assessment["risk_index"])
+        self.assertTrue(all(
+            dimension["status"] == "unassessed"
+            for dimension in assessment["dimensions"].values()
+        ))
+        self.assertIn(mismatched, result.evidence)
+        self.assertEqual(
+            next(
+                item for item in result.evidence
+                if item.evidence_id == mismatched.evidence_id
+            ).kind,
+            EvidenceKind.OBSERVED,
+        )
+        self.assertTrue(any(
+            mismatched.evidence_id in limitation
+            and "evidence_kind_provenance_mismatch" in limitation
+            for limitation in result.limitations
         ))
 
     def test_analyst_supplied_evidence_can_support_explicit_ratings(self):

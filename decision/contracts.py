@@ -11,6 +11,8 @@ import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from decision.provenance import copy_provenance, scrub_label_keys
+
 
 class EvidenceKind(str, Enum):
     OBSERVED = "observed"
@@ -234,7 +236,9 @@ def _flatten_alert_values(
     limitations: list[str] | None = None,
 ) -> tuple["EvidenceItem", ...]:
     alert_id = alert.get("alert_id") or alert.get("investigation_id") or "unknown"
-    provenance_by_category = alert.get("evidence_provenance", {})
+    provenance_by_category = copy_provenance(
+        alert.get("evidence_provenance", {})
+    )
     if not isinstance(provenance_by_category, Mapping):
         provenance_by_category = {}
     items = []
@@ -369,10 +373,20 @@ class EvidenceItem:
             )
         if not isinstance(self.provenance, Mapping) or not self.provenance:
             raise ValueError("provenance must be a non-empty mapping.")
+        sanitized_provenance = scrub_label_keys(self.provenance)
+        if not sanitized_provenance:
+            raise ValueError("provenance must contain non-label metadata.")
         object.__setattr__(
-            self, "provenance", _json_copy(dict(self.provenance), "provenance")
+            self,
+            "provenance",
+            _json_copy(sanitized_provenance, "provenance"),
         )
-        object.__setattr__(self, "value", _json_copy(self.value, "value"))
+        sanitized_value = scrub_label_keys(self.value)
+        if _is_missing(sanitized_value):
+            raise ValueError("Evidence value must not contain only label data.")
+        object.__setattr__(
+            self, "value", _json_copy(sanitized_value, "value")
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -428,7 +442,9 @@ class AgentFinding:
         if not isinstance(self.attributes, Mapping):
             raise TypeError("finding attributes must be a mapping.")
         object.__setattr__(
-            self, "attributes", _json_copy(dict(self.attributes), "attributes")
+            self,
+            "attributes",
+            _json_copy(scrub_label_keys(self.attributes), "attributes"),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -481,7 +497,9 @@ class InvestigationContext:
         if not isinstance(self.provenance, Mapping):
             raise TypeError("context provenance must be a mapping.")
         object.__setattr__(
-            self, "provenance", _json_copy(dict(self.provenance), "provenance")
+            self,
+            "provenance",
+            _json_copy(scrub_label_keys(self.provenance), "provenance"),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -599,7 +617,9 @@ class AgentReport:
         if not isinstance(self.metadata, Mapping):
             raise TypeError("report metadata must be a mapping.")
         object.__setattr__(
-            self, "metadata", _json_copy(dict(self.metadata), "metadata")
+            self,
+            "metadata",
+            _json_copy(scrub_label_keys(self.metadata), "metadata"),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -728,13 +748,13 @@ def investigation_context_from_alert(
     )
     if not investigation_id:
         raise ValueError("Alert must include an investigation_id or alert_id.")
-    provenance = alert.get("evidence_provenance", {})
-    if not isinstance(provenance, Mapping):
-        raise TypeError("Alert evidence_provenance must be a mapping.")
+    provenance = copy_provenance(alert.get("evidence_provenance", {}))
+    sanitized_alert = dict(alert)
+    sanitized_alert["evidence_provenance"] = provenance
     excluded_information: list[str] = []
     limitations: list[str] = []
     evidence = _flatten_alert_values(
-        alert,
+        sanitized_alert,
         missing_information=excluded_information,
         limitations=limitations,
     )

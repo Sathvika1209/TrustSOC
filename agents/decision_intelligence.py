@@ -3,7 +3,9 @@
 Threat claims are considered only when a supported or refuted finding is
 explicitly tagged with ``attributes["decision_target"] == "threat_activity"``.
 This convention is not currently emitted by the specialist agents, so their
-existing reports cannot produce a malicious/benign verdict.
+existing reports cannot produce a malicious/benign verdict. Eligible claims
+receive bounded reliability weights; weighted preferences never resolve
+conflicts or change evidence confidence.
 """
 
 from __future__ import annotations
@@ -38,6 +40,9 @@ _ELIGIBLE_EVIDENCE_KINDS = {
     EvidenceKind.ANALYST_SUPPLIED,
 }
 _RISK_DIMENSIONS = ("severity", "likelihood", "impact")
+_NEUTRAL_RELIABILITY_INDEX = 50.0
+_MIN_RELIABILITY_WEIGHT = 0.4
+_MAX_RELIABILITY_WEIGHT = 1.6
 _PRIORITY_BANDS = (
     (19, "low"),
     (49, "moderate"),
@@ -49,6 +54,7 @@ _PRIORITY_BANDS = (
 class ReliabilityTier(str, Enum):
     UNRATED = "unrated"
     LIMITED = "limited"
+    MODERATE = "moderate"
     ESTABLISHED = "established"
 
 
@@ -61,6 +67,7 @@ class AgentReliabilityProfile:
     basis: str
     sample_count: int
     profile_version: str
+    reliability_index: float | None = None
 
     def __post_init__(self) -> None:
         if self.agent_id not in _SPECIALIST_AGENT_IDS:
@@ -75,7 +82,7 @@ class AgentReliabilityProfile:
             )
         except (TypeError, ValueError) as error:
             raise ValueError(
-                "tier must be unrated, limited, or established."
+                "tier must be unrated, limited, moderate, or established."
             ) from error
         object.__setattr__(self, "tier", tier)
         if not isinstance(self.basis, str) or not self.basis.strip():
@@ -88,12 +95,38 @@ class AgentReliabilityProfile:
             raise ValueError("sample_count must be a non-negative integer.")
         if not isinstance(self.profile_version, str) or not self.profile_version.strip():
             raise ValueError("profile_version must be a non-empty string.")
-        if tier is ReliabilityTier.UNRATED and self.sample_count != 0:
-            raise ValueError("unrated profiles must have sample_count 0.")
-        if tier is not ReliabilityTier.UNRATED and self.sample_count == 0:
+        if tier is ReliabilityTier.UNRATED and self.sample_count >= 5:
             raise ValueError(
-                "rated profiles must have a positive sample_count."
+                "profiles with five or more eligible events must be rated."
             )
+        if tier is not ReliabilityTier.UNRATED and self.sample_count < 5:
+            raise ValueError(
+                "rated profiles require at least five eligible events."
+            )
+        if self.reliability_index is not None:
+            if (
+                isinstance(self.reliability_index, bool)
+                or not isinstance(self.reliability_index, (int, float))
+                or not 20 <= self.reliability_index <= 80
+            ):
+                raise ValueError(
+                    "reliability_index must be between 20 and 80."
+                )
+            if tier is ReliabilityTier.UNRATED:
+                raise ValueError("unrated profiles must not have an index.")
+            if (
+                tier is ReliabilityTier.LIMITED
+                and self.reliability_index > 35
+            ) or (
+                tier is ReliabilityTier.MODERATE
+                and not 35 < self.reliability_index < 65
+            ) or (
+                tier is ReliabilityTier.ESTABLISHED
+                and self.reliability_index < 65
+            ):
+                raise ValueError(
+                    "reliability_index does not match the declared tier."
+                )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -102,6 +135,7 @@ class AgentReliabilityProfile:
             "basis": self.basis,
             "sample_count": self.sample_count,
             "profile_version": self.profile_version,
+            "reliability_index": self.reliability_index,
         }
 
 
@@ -135,7 +169,7 @@ def _priority_for(risk_index: int) -> str:
 
 
 class DecisionIntelligenceAgent:
-    """Synthesize specialist evidence without voting or probability scoring."""
+    """Synthesize specialist evidence with explainable trust-weighted claims."""
 
     agent_id = "decision_intelligence"
     agent_version = AGENT_VERSION
@@ -276,7 +310,7 @@ class DecisionIntelligenceAgent:
                     "but its findings were not used."
                 )
 
-        threat_claims, claim_limitations = self._collect_threat_claims(
+        threat_claims, claim_limitations, excluded_claims = self._collect_threat_claims(
             reports_by_agent,
             report_evidence_maps,
             evidence_by_id,
@@ -285,9 +319,13 @@ class DecisionIntelligenceAgent:
         limitations.extend(claim_limitations)
         claim_disagreements = self._find_claim_disagreements(threat_claims)
         for disagreement in claim_disagreements:
+            claim_description = (
+                f"claim {disagreement['claim_id']!r}"
+                if disagreement["claim_id"] is not None
+                else f"subject {disagreement['claim_subject']!r}"
+            )
             conflicts.append(
-                f"Conflicting specialist statuses for threat claim "
-                f"{disagreement['claim_id']!r}."
+                f"Conflicting specialist statuses for threat {claim_description}."
             )
         risk_assessment, risk_limitations = self._validated_risk_assessment(
             reports_by_agent.get("risk_assessment"),
@@ -297,6 +335,11 @@ class DecisionIntelligenceAgent:
         )
         limitations.extend(risk_limitations)
 
+        conflicted_evidence_ids = {
+            observation["evidence_id"]
+            for conflict in structured_conflicts
+            for observation in conflict["observations"]
+        }
         reliability_summary = {
             agent_id: (
                 profiles[agent_id].to_dict()
@@ -307,9 +350,22 @@ class DecisionIntelligenceAgent:
                     "basis": "No explicit reliability profile was supplied.",
                     "sample_count": 0,
                     "profile_version": None,
+                    "reliability_index": None,
                 }
             )
             for agent_id in _SPECIALIST_AGENT_IDS
+        }
+        trust_weighted_consensus = self._trust_weighted_consensus(
+            threat_claims,
+            excluded_claims,
+            reliability_summary,
+            conflicted_evidence_ids,
+        )
+        contributing_agents = {
+            agent_id
+            for agent_id, contribution
+            in trust_weighted_consensus["agent_contributions"].items()
+            if contribution["eligible_claim_count"] > 0
         }
         confidence = self._confidence_assessment(
             threat_claims,
@@ -317,7 +373,6 @@ class DecisionIntelligenceAgent:
             evidence_quality,
             missing_information,
             conflicts,
-            profiles,
         )
 
         priority = risk_assessment["priority"]
@@ -334,13 +389,18 @@ class DecisionIntelligenceAgent:
             review_reasons.append("low_confidence_requires_analyst_review")
         if priority in {"high", "critical"}:
             review_reasons.append("high_or_critical_investigation_priority")
-        if any(
-            reliability_summary[claim["agent_id"]]["tier"]
-            in {ReliabilityTier.UNRATED.value, ReliabilityTier.LIMITED.value}
-            for claim in threat_claims
-        ):
+        limited_reliability_agents = [
+            agent_id
+            for agent_id in _SPECIALIST_AGENT_IDS
+            if (
+                agent_id in contributing_agents
+                and reliability_summary[agent_id]["tier"]
+                == ReliabilityTier.LIMITED.value
+            )
+        ]
+        if limited_reliability_agents:
             review_reasons.append(
-                "supporting_agent_reliability_is_unrated_or_limited"
+                "supporting_agent_reliability_is_limited"
             )
         review_reasons = list(_unique(review_reasons))
         human_review_required = bool(review_reasons)
@@ -418,10 +478,14 @@ class DecisionIntelligenceAgent:
                     "human_review": {
                         "required": human_review_required,
                         "reasons": review_reasons,
+                        "limited_reliability_agents": (
+                            limited_reliability_agents
+                        ),
                     },
                     "evidence_quality": evidence_quality,
                     "structured_conflicts": structured_conflicts,
                     "claim_disagreements": claim_disagreements,
+                    "trust_weighted_consensus": trust_weighted_consensus,
                     "input_reports": input_report_summaries,
                     "missing_specialist_reports": missing_agents,
                     "agent_reliability": reliability_summary,
@@ -650,9 +714,10 @@ class DecisionIntelligenceAgent:
         report_evidence_maps: Mapping[str, Mapping[str, str]],
         evidence_by_id: Mapping[str, EvidenceItem],
         eligible_evidence_ids: set[str],
-    ) -> tuple[list[dict[str, Any]], list[str]]:
+    ) -> tuple[list[dict[str, Any]], list[str], list[dict[str, Any]]]:
         claims = []
         limitations = []
+        excluded_claims = []
         for agent_id in _SPECIALIST_AGENT_IDS:
             report = reports_by_agent.get(agent_id)
             if report is None or report.status is ReportStatus.FAILED:
@@ -664,22 +729,42 @@ class DecisionIntelligenceAgent:
             for finding in report.findings:
                 if finding.attributes.get("decision_target") != "threat_activity":
                     continue
+                linked_ids = [
+                    evidence_map[evidence_id]
+                    for evidence_id in finding.evidence_ids
+                ]
                 if finding.status not in {
                     FindingStatus.SUPPORTED,
                     FindingStatus.REFUTED,
                 }:
+                    excluded_claims.append({
+                        "agent_id": agent_id,
+                        "finding_id": finding.finding_id,
+                        "status": finding.status.value,
+                        "evidence_ids": linked_ids,
+                        "reason": "finding_status_not_supported_or_refuted",
+                    })
                     limitations.append(
                         f"Threat claim {agent_id}:{finding.finding_id} was "
                         "not used because its finding status is not supported "
                         "or refuted."
                     )
                     continue
-                linked_ids = [
-                    evidence_map[evidence_id]
-                    for evidence_id in finding.evidence_ids
-                    if evidence_map[evidence_id] in eligible_evidence_ids
+                eligible_linked_ids = [
+                    evidence_id
+                    for evidence_id in linked_ids
+                    if evidence_id in eligible_evidence_ids
                 ]
-                if not linked_ids:
+                if not eligible_linked_ids:
+                    excluded_claims.append({
+                        "agent_id": agent_id,
+                        "finding_id": finding.finding_id,
+                        "status": finding.status.value,
+                        "evidence_ids": linked_ids,
+                        "reason": (
+                            "no_linked_observed_or_analyst_supplied_evidence"
+                        ),
+                    })
                     limitations.append(
                         f"Threat claim {agent_id}:{finding.finding_id} was "
                         "not used because it has no linked observed or "
@@ -690,44 +775,357 @@ class DecisionIntelligenceAgent:
                     "agent_id": agent_id,
                     "finding_id": finding.finding_id,
                     "claim_id": finding.attributes.get("claim_id"),
+                    "claim_subject": DecisionIntelligenceAgent._normalized_claim_subject(
+                        finding.statement
+                    ),
                     "status": finding.status.value,
                     "statement": finding.statement,
-                    "evidence_ids": list(_unique(linked_ids)),
+                    "evidence_ids": list(_unique(eligible_linked_ids)),
                     "attributes": dict(finding.attributes),
                 })
-        return claims, limitations
+        return claims, limitations, excluded_claims
+
+    @staticmethod
+    def _trust_weighted_consensus(
+        claims: Sequence[Mapping[str, Any]],
+        excluded_claims: Sequence[Mapping[str, Any]],
+        reliability_summary: Mapping[str, Mapping[str, Any]],
+        conflicted_evidence_ids: set[str],
+    ) -> dict[str, Any]:
+        weights: dict[str, float] = {}
+        agent_contributions = {}
+        for agent_id in _SPECIALIST_AGENT_IDS:
+            profile = reliability_summary[agent_id]
+            reliability_index = profile["reliability_index"]
+            if (
+                profile["tier"] == ReliabilityTier.UNRATED.value
+                or reliability_index is None
+            ):
+                weight = 1.0
+                explanation = (
+                    "Neutral weight 1.0: reliability is unrated or has no "
+                    "numeric index."
+                )
+            else:
+                weight = min(
+                    _MAX_RELIABILITY_WEIGHT,
+                    max(
+                        _MIN_RELIABILITY_WEIGHT,
+                        float(reliability_index)
+                        / _NEUTRAL_RELIABILITY_INDEX,
+                    ),
+                )
+                explanation = (
+                    f"Reliability index {reliability_index:g} divided by "
+                    f"neutral index {_NEUTRAL_RELIABILITY_INDEX:g}, bounded "
+                    f"to [{_MIN_RELIABILITY_WEIGHT:g}, "
+                    f"{_MAX_RELIABILITY_WEIGHT:g}]."
+                )
+            weight = round(weight, 4)
+            weights[agent_id] = weight
+            agent_contributions[agent_id] = {
+                "reliability_tier": profile["tier"],
+                "reliability_index": reliability_index,
+                "weight": weight,
+                "weight_explanation": explanation,
+                "eligible_claim_count": 0,
+                "weighted_support": 0.0,
+                "weighted_refute": 0.0,
+                "eligible_claims": [],
+                "excluded_claims": [],
+            }
+
+        for claim in excluded_claims:
+            agent_contributions[claim["agent_id"]]["excluded_claims"].append({
+                **dict(claim),
+                "weight": weights[claim["agent_id"]],
+                "used_in_consensus": False,
+            })
+
+        claim_groups: list[list[Mapping[str, Any]]] = []
+        for claim in claims:
+            matching_groups = [
+                index
+                for index, group in enumerate(claim_groups)
+                if any(
+                    DecisionIntelligenceAgent._claims_comparable(claim, other)
+                    for other in group
+                )
+            ]
+            if not matching_groups:
+                claim_groups.append([claim])
+                continue
+            first_index = matching_groups[0]
+            claim_groups[first_index].append(claim)
+            for index in reversed(matching_groups[1:]):
+                claim_groups[first_index].extend(claim_groups.pop(index))
+
+        consensus_claims = []
+        for group in claim_groups:
+            weighted_support = 0.0
+            weighted_refute = 0.0
+            included_statuses = set()
+            all_statuses = {claim["status"] for claim in group}
+            claim_contributions = []
+            claims_by_agent: dict[str, list[Mapping[str, Any]]] = {}
+            for claim in group:
+                claims_by_agent.setdefault(claim["agent_id"], []).append(claim)
+
+            for agent_id, agent_claims in claims_by_agent.items():
+                weight = weights[agent_id]
+                agent_statuses = {claim["status"] for claim in agent_claims}
+                if len(agent_statuses) > 1:
+                    for claim in agent_claims:
+                        excluded = {
+                            "agent_id": agent_id,
+                            "finding_id": claim["finding_id"],
+                            "status": claim["status"],
+                            "evidence_ids": list(claim["evidence_ids"]),
+                            "weight": weight,
+                            "used_in_consensus": False,
+                            "reason": "agent_internal_disagreement",
+                        }
+                        agent_contributions[agent_id]["excluded_claims"].append(
+                            excluded
+                        )
+                        claim_contributions.append({
+                            **excluded,
+                            "exclusion_reason": (
+                                "one agent supplied opposing statuses for "
+                                "the same comparable claim"
+                            ),
+                        })
+                    continue
+
+                status = next(iter(agent_statuses))
+                usable_claims = []
+                for claim in agent_claims:
+                    if conflicted_evidence_ids.intersection(
+                        claim["evidence_ids"]
+                    ):
+                        excluded = {
+                            "agent_id": agent_id,
+                            "finding_id": claim["finding_id"],
+                            "status": claim["status"],
+                            "evidence_ids": list(claim["evidence_ids"]),
+                            "weight": weight,
+                            "used_in_consensus": False,
+                            "reason": "conflicted_evidence",
+                        }
+                        agent_contributions[agent_id]["excluded_claims"].append(
+                            excluded
+                        )
+                        claim_contributions.append({
+                            **excluded,
+                            "exclusion_reason": (
+                                "claim cites evidence with unresolved direct "
+                                "conflicts"
+                            ),
+                        })
+                    else:
+                        usable_claims.append(claim)
+
+                if not usable_claims:
+                    continue
+
+                evidence_ids = list(_unique(tuple(
+                    evidence_id
+                    for claim in usable_claims
+                    for evidence_id in claim["evidence_ids"]
+                )))
+                finding_ids = [
+                    claim["finding_id"] for claim in usable_claims
+                ]
+                signed_weight = (
+                    weight
+                    if status == FindingStatus.SUPPORTED.value
+                    else -weight
+                )
+                contribution = {
+                    "agent_id": agent_id,
+                    "finding_ids": finding_ids,
+                    "status": status,
+                    "evidence_ids": evidence_ids,
+                    "weight": weight,
+                    "weighted_contribution": round(signed_weight, 4),
+                    "used_in_consensus": True,
+                }
+                claim_contributions.append(contribution)
+                included_statuses.add(status)
+                if status == FindingStatus.SUPPORTED.value:
+                    weighted_support += weight
+                    agent_contributions[agent_id]["weighted_support"] += weight
+                else:
+                    weighted_refute += weight
+                    agent_contributions[agent_id]["weighted_refute"] += weight
+                agent_contributions[agent_id]["eligible_claim_count"] += 1
+                agent_contributions[agent_id]["eligible_claims"].append(
+                    contribution
+                )
+
+            total_weight = weighted_support + weighted_refute
+            weighted_balance = (
+                (weighted_support - weighted_refute) / total_weight
+                if total_weight
+                else None
+            )
+            if weighted_balance is None:
+                preference = "not_assessed"
+            elif weighted_balance > 0:
+                preference = "support"
+            elif weighted_balance < 0:
+                preference = "refute"
+            else:
+                preference = "balanced"
+
+            has_conflicting_positions = (
+                FindingStatus.SUPPORTED.value in all_statuses
+                and FindingStatus.REFUTED.value in all_statuses
+            )
+            if has_conflicting_positions:
+                consensus_status = "unresolved_conflict"
+            elif not included_statuses:
+                consensus_status = "no_eligible_claims"
+            elif FindingStatus.SUPPORTED.value in included_statuses:
+                consensus_status = "support_only"
+            else:
+                consensus_status = "refute_only"
+
+            first_claim = group[0]
+            same_claim_id = (
+                isinstance(first_claim.get("claim_id"), str)
+                and bool(first_claim["claim_id"].strip())
+                and all(
+                    claim.get("claim_id") == first_claim["claim_id"]
+                    for claim in group
+                )
+            )
+            consensus_claims.append({
+                "claim_id": first_claim["claim_id"] if same_claim_id else None,
+                "claim_subject": first_claim["statement"],
+                "consensus_status": consensus_status,
+                "weighted_preference": preference,
+                "weighted_balance": (
+                    round(weighted_balance, 6)
+                    if weighted_balance is not None
+                    else None
+                ),
+                "support_weight": round(weighted_support, 4),
+                "refute_weight": round(weighted_refute, 4),
+                "total_weight": round(total_weight, 4),
+                "claims": claim_contributions,
+                "explanation": (
+                    "Opposing specialist claims remain unresolved; the "
+                    "weighted preference is explanatory only and does not "
+                    "select a winning claim."
+                    if has_conflicting_positions
+                    else (
+                        "Only provenance-eligible claims contribute, with "
+                        "one contribution per agent per comparable claim. "
+                        "The weighted balance is a directional summary, not "
+                        "a probability or evidence-confidence score."
+                    )
+                ),
+            })
+
+        for contribution in agent_contributions.values():
+            contribution["weighted_support"] = round(
+                contribution["weighted_support"], 4
+            )
+            contribution["weighted_refute"] = round(
+                contribution["weighted_refute"], 4
+            )
+        return {
+            "method": (
+                "(weighted supported claims - weighted refuted claims) / "
+                "total eligible claim weight"
+            ),
+            "weight_policy": {
+                "rated_weight_formula": (
+                    "clamp(reliability_index / 50, 0.4, 1.6)"
+                ),
+                "unrated_weight": 1.0,
+                "minimum_weight": _MIN_RELIABILITY_WEIGHT,
+                "maximum_weight": _MAX_RELIABILITY_WEIGHT,
+                "one_contribution_per_agent_per_comparable_claim": True,
+                "evidence_confidence_is_independent": True,
+                "conflicts_are_automatically_resolved": False,
+            },
+            "agent_contributions": agent_contributions,
+            "claims": consensus_claims,
+        }
+
+    @staticmethod
+    def _normalized_claim_subject(statement: str) -> str:
+        return " ".join(statement.split()).casefold()
+
+    @staticmethod
+    def _claims_comparable(
+        left: Mapping[str, Any],
+        right: Mapping[str, Any],
+    ) -> bool:
+        left_id = left.get("claim_id")
+        right_id = right.get("claim_id")
+        same_id = (
+            isinstance(left_id, str)
+            and bool(left_id.strip())
+            and left_id == right_id
+        )
+        left_subject = left.get("claim_subject")
+        right_subject = right.get("claim_subject")
+        same_subject = (
+            isinstance(left_subject, str)
+            and bool(left_subject)
+            and left_subject == right_subject
+        )
+        return same_id or same_subject
 
     @staticmethod
     def _find_claim_disagreements(
         claims: Sequence[Mapping[str, Any]],
     ) -> list[dict[str, Any]]:
-        by_claim_id: dict[str, list[Mapping[str, Any]]] = {}
-        for claim in claims:
-            claim_id = claim.get("claim_id")
-            if isinstance(claim_id, str) and claim_id.strip():
-                by_claim_id.setdefault(claim_id, []).append(claim)
         disagreements = []
-        for claim_id, related_claims in by_claim_id.items():
-            statuses = {claim["status"] for claim in related_claims}
-            if len(statuses) < 2:
-                continue
-            disagreements.append({
-                "claim_id": claim_id,
-                "claims": [
-                    {
-                        "agent_id": claim["agent_id"],
-                        "finding_id": claim["finding_id"],
-                        "status": claim["status"],
-                        "evidence_ids": list(claim["evidence_ids"]),
-                    }
-                    for claim in related_claims
-                ],
-                "evidence_ids": list(_unique(tuple(
-                    evidence_id
-                    for claim in related_claims
-                    for evidence_id in claim["evidence_ids"]
-                ))),
-            })
+        for index, left in enumerate(claims):
+            for right in claims[index + 1:]:
+                if (
+                    left["status"] == right["status"]
+                    or not DecisionIntelligenceAgent._claims_comparable(
+                        left, right
+                    )
+                ):
+                    continue
+                same_id = (
+                    isinstance(left.get("claim_id"), str)
+                    and bool(left["claim_id"].strip())
+                    and left["claim_id"] == right.get("claim_id")
+                )
+                same_subject = (
+                    left["claim_subject"] == right["claim_subject"]
+                )
+                disagreements.append({
+                    "claim_id": left["claim_id"] if same_id else None,
+                    "claim_subject": (
+                        left["statement"] if same_subject else None
+                    ),
+                    "claims": [
+                        {
+                            "agent_id": claim["agent_id"],
+                            "finding_id": claim["finding_id"],
+                            "claim_id": claim["claim_id"],
+                            "statement": claim["statement"],
+                            "status": claim["status"],
+                            "evidence_ids": list(claim["evidence_ids"]),
+                        }
+                        for claim in (left, right)
+                    ],
+                    "claim_refs": [
+                        [claim["agent_id"], claim["finding_id"]]
+                        for claim in (left, right)
+                    ],
+                    "evidence_ids": list(_unique(tuple(
+                        left["evidence_ids"] + right["evidence_ids"]
+                    ))),
+                })
         return disagreements
 
     @staticmethod
@@ -737,18 +1135,50 @@ class DecisionIntelligenceAgent:
         evidence_quality: Mapping[str, Any],
         missing_information: Sequence[str],
         conflicts: Sequence[str],
-        profiles: Mapping[str, AgentReliabilityProfile],
     ) -> dict[str, Any]:
+        supported_claims = [
+            claim
+            for claim in claims
+            if claim["status"] == FindingStatus.SUPPORTED.value
+        ]
+        corroborated_claims: dict[tuple[str, str], Mapping[str, Any]] = {}
+        for index, left in enumerate(supported_claims):
+            left_sources = {
+                evidence_by_id[evidence_id].source_id
+                for evidence_id in left["evidence_ids"]
+            }
+            for right in supported_claims[index + 1:]:
+                right_sources = {
+                    evidence_by_id[evidence_id].source_id
+                    for evidence_id in right["evidence_ids"]
+                }
+                if (
+                    left["agent_id"] != right["agent_id"]
+                    and left_sources.isdisjoint(right_sources)
+                    and DecisionIntelligenceAgent._claims_comparable(
+                        left, right
+                    )
+                ):
+                    corroborated_claims[
+                        (left["agent_id"], left["finding_id"])
+                    ] = left
+                    corroborated_claims[
+                        (right["agent_id"], right["finding_id"])
+                    ] = right
+        confidence_claims = list(corroborated_claims.values())
+        evidence_claims = confidence_claims or supported_claims
         claim_evidence_ids = _unique(tuple(
             evidence_id
-            for claim in claims
+            for claim in evidence_claims
             for evidence_id in claim["evidence_ids"]
         ))
         source_ids = {
             evidence_by_id[evidence_id].source_id
             for evidence_id in claim_evidence_ids
         }
-        supporting_agents = {claim["agent_id"] for claim in claims}
+        supporting_agents = {
+            claim["agent_id"] for claim in evidence_claims
+        }
         provenance_complete = all(
             evidence_quality["provenance_by_evidence_id"].get(
                 evidence_id, {}
@@ -756,11 +1186,11 @@ class DecisionIntelligenceAgent:
             for evidence_id in claim_evidence_ids
         )
         basis = []
-        if not claims:
+        if not supported_claims:
             level = "insufficient_evidence"
             basis.append(
-                "No supported or refuted threat_activity claim with eligible "
-                "evidence was supplied."
+                "No supported threat_activity claim with eligible evidence "
+                "was supplied."
             )
         elif conflicts or missing_information:
             level = "insufficient_evidence"
@@ -771,42 +1201,24 @@ class DecisionIntelligenceAgent:
         elif not provenance_complete:
             level = "low"
             basis.append("At least one supporting evidence item has partial provenance.")
-        elif len(source_ids) < 2 or len(supporting_agents) < 2:
+        elif (
+            not confidence_claims
+            or len(source_ids) < 2
+            or len(supporting_agents) < 2
+        ):
             level = "low"
             basis.append(
-                "The claim lacks corroboration from multiple evidence sources "
-                "and specialist agents."
+                "No comparable supported claim has corroboration from "
+                "independent evidence sources and specialist agents."
             )
         else:
-            tiers = {
-                profiles[agent_id].tier
-                if agent_id in profiles
-                else ReliabilityTier.UNRATED
-                for agent_id in supporting_agents
-            }
-            if ReliabilityTier.LIMITED in tiers:
-                level = "low"
-                basis.append(
-                    "At least one supporting agent has a limited reliability profile."
-                )
-            elif tiers == {ReliabilityTier.ESTABLISHED}:
-                level = "high"
-                basis.append(
-                    "Independent direct sources corroborate the claim, "
-                    "provenance is complete, no material gaps/conflicts remain, "
-                    "and all supporting agents have established profiles."
-                )
-            else:
-                level = "moderate"
-                basis.append(
-                    "Independent direct sources corroborate the claim with "
-                    "complete provenance and no material gaps/conflicts."
-                )
-                if ReliabilityTier.UNRATED in tiers:
-                    basis.append(
-                        "At least one supporting agent is unrated; high "
-                        "confidence is therefore not assigned."
-                    )
+            level = "high"
+            basis.append(
+                "Independent direct sources corroborate the claim, provenance "
+                "is complete, and no material gaps or conflicts remain. "
+                "Agent reliability is reported separately and does not affect "
+                "this evidence-confidence assessment."
+            )
         return {
             "target": "explicit threat_activity claim",
             "level": level,
@@ -1124,16 +1536,22 @@ class DecisionIntelligenceAgent:
                 },
             ))
         for index, disagreement in enumerate(claim_disagreements):
+            claim_description = (
+                f"claim {disagreement['claim_id']!r}"
+                if disagreement["claim_id"] is not None
+                else f"subject {disagreement['claim_subject']!r}"
+            )
             findings.append(AgentFinding(
                 finding_id=f"decision-claim-conflict-{index}",
                 statement=(
-                    f"Specialists disagreed on threat claim "
-                    f"{disagreement['claim_id']!r}; neither status was selected."
+                    f"Specialists disagreed on threat {claim_description}; "
+                    "neither status was selected."
                 ),
                 status=FindingStatus.CONFLICTED,
                 evidence_ids=tuple(disagreement["evidence_ids"]),
                 attributes={
                     "claim_id": disagreement["claim_id"],
+                    "claim_subject": disagreement["claim_subject"],
                     "claims": list(disagreement["claims"]),
                 },
             ))
@@ -1242,7 +1660,7 @@ class DecisionIntelligenceAgent:
         if not reports_by_agent:
             return ReportStatus.INSUFFICIENT_INFORMATION
         if (
-            len(reports_by_agent) == len(_SPECIALIST_AGENT_IDS)
+            set(reports_by_agent) == set(_SPECIALIST_AGENT_IDS)
             and all(
                 report.status is ReportStatus.COMPLETED
                 for report in reports_by_agent.values()

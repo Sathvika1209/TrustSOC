@@ -14,6 +14,7 @@ import math
 import re
 
 from decision.contracts import AgentReport, InvestigationContext
+from decision.provenance import copy_provenance
 
 
 STATUS_INSUFFICIENT = "insufficient_information"
@@ -160,6 +161,8 @@ def _collect_report_observations(report):
     )
     observations = []
     for source, value in sources:
+        if source == "evidence_provenance" and isinstance(value, dict):
+            value = copy_provenance(value)
         if not isinstance(value, dict):
             continue
         for path, observed_value in _iter_observations(value):
@@ -274,6 +277,7 @@ def make_decision(
 
         provenance = report.get("evidence_provenance")
         if isinstance(provenance, dict):
+            provenance = copy_provenance(provenance)
             for category, data in provenance.items():
                 if data:
                     evidence_provenance.setdefault(category, data)

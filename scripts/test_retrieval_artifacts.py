@@ -7,6 +7,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
 import retrieval_artifacts as artifacts
 
 
@@ -150,6 +154,37 @@ class RetrievalArtifactTests(unittest.TestCase):
         model = Model(self.rows)
         self.build(model=model)
         self.assertEqual(model.calls, 0)
+
+    def test_validated_index_with_metadata_reports_loaded_generation(self):
+        self.build()
+        index, metadata = artifacts.load_validated_index_with_metadata(
+            FakeFaiss, self.documents
+        )
+
+        self.assertEqual(index.ntotal, len(self.documents))
+        self.assertEqual(metadata["generation"], self.active_generation())
+        self.assertEqual(
+            metadata["corpus_fingerprint"],
+            artifacts.corpus_fingerprint(self.documents),
+        )
+
+    def test_validated_index_metadata_identifies_designated_fallback(self):
+        self.build()
+        fallback_generation = self.active_generation()
+        active_generation = "b" * 32
+        self.duplicate_active_generation(active_generation)
+        self.set_manifest(active_generation, fallback_generation)
+        (self.root / f"mitre_attack.{active_generation}.faiss").write_text(
+            "not-json",
+            encoding="utf-8",
+        )
+
+        index, metadata = artifacts.load_validated_index_with_metadata(
+            FakeFaiss, self.documents
+        )
+
+        self.assertEqual(index.ntotal, len(self.documents))
+        self.assertEqual(metadata["generation"], fallback_generation)
 
     def test_stale_corpus_rebuilds(self):
         self.build()

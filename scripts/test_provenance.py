@@ -5,7 +5,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from decision.provenance import build_sample_provenance, copy_provenance
+from decision.provenance import (
+    build_sample_provenance,
+    copy_provenance,
+    scrub_label_keys,
+)
 
 
 class ProvenanceTests(unittest.TestCase):
@@ -54,6 +58,42 @@ class ProvenanceTests(unittest.TestCase):
         copied["network_flow"]["source"]["value"] = "changed"
 
         self.assertEqual(original["network_flow"]["source"]["value"], "test source")
+
+    def test_label_keys_are_recursively_removed_from_provenance(self):
+        provenance = {
+            " Label ": "BENIGN",
+            "source": {"status": "observed", "value": "sensor-1"},
+            "network_flow": {
+                "source_host": {"status": "observed", "value": "192.0.2.10"},
+                "fields": [
+                    {
+                        "LABEL": "ATTACK",
+                        "ground_truth_label": "PRIVATE_LABEL_FIELD",
+                        "host": "sensor-2",
+                    },
+                    {"label": "MALWARE", "timestamp": "2026-12-08T06:00:00Z"},
+                ],
+            },
+        }
+
+        copied = copy_provenance(provenance)
+        serialized = str(copied).casefold()
+
+        self.assertNotIn("benign", serialized)
+        self.assertNotIn("attack", serialized)
+        self.assertNotIn("private_label_field", serialized)
+        self.assertNotIn("malware", serialized)
+        self.assertNotIn("label", serialized)
+        self.assertEqual(copied["source"]["value"], "sensor-1")
+        self.assertEqual(
+            copied["network_flow"]["source_host"]["value"], "192.0.2.10"
+        )
+        self.assertEqual(
+            scrub_label_keys(
+                [{" Label ": "BENIGN", "timestamp": "2026-12-08"}]
+            ),
+            [{"timestamp": "2026-12-08"}],
+        )
 
 
 if __name__ == "__main__":

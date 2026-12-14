@@ -520,6 +520,77 @@ class AgentContractTests(unittest.TestCase):
         self.assertEqual(decision["confidence"], "not_computed")
         self.assertNotIn("retrieval_distance", json.dumps(decision))
 
+    def test_label_like_provenance_is_removed_from_context_evidence_and_reports(self):
+        alert = {
+            "alert_id": "ALERT-LABEL-ISOLATION",
+            "service": {"destination_port": 443},
+            "evidence_provenance": {
+                "Label": "PRIVATE_GROUND_TRUTH_01",
+                "network_flow": {
+                    "availability": "observed",
+                    "source": {
+                        "status": "observed",
+                        "value": "offline/sample network-flow input",
+                        "label": "PRIVATE_SOURCE_LABEL",
+                    },
+                    "fields": [
+                        {
+                            "host": "sensor-a",
+                            " LABEL ": "PRIVATE_NESTED_LABEL",
+                        }
+                    ],
+                    "source_host": {
+                        "status": "observed",
+                        "value": "192.0.2.10",
+                    },
+                },
+            },
+        }
+
+        context = investigation_context_from_alert(alert)
+        report = adapt_legacy_threat_intel_report(
+            {
+                "alert_id": alert["alert_id"],
+                "agent": "Threat Intelligence Agent",
+                "overall_assessment": "insufficient_information",
+                "observed_telemetry": {"network_flow": ["service"]},
+                "evidence_provenance": {
+                    "label": "PRIVATE_REPORT_LABEL",
+                },
+                "Label": "PRIVATE_METADATA_LABEL",
+                "extra": [{" Label ": "PRIVATE_EXTRA_LABEL"}],
+            },
+            context,
+            timestamp=NOW,
+        )
+        decision = make_decision([report], context=context)
+        serialized = json.dumps({
+            "context": context.to_dict(),
+            "report": report.to_dict(),
+            "decision": decision,
+        }).casefold()
+
+        self.assertEqual(
+            context.provenance["network_flow"]["source"]["value"],
+            "offline/sample network-flow input",
+        )
+        self.assertEqual(
+            context.provenance["network_flow"]["source_host"]["value"],
+            "192.0.2.10",
+        )
+        self.assertTrue(context.evidence)
+        for secret in (
+            "PRIVATE_GROUND_TRUTH_01",
+            "PRIVATE_SOURCE_LABEL",
+            "PRIVATE_NESTED_LABEL",
+            "PRIVATE_REPORT_LABEL",
+            "PRIVATE_METADATA_LABEL",
+            "PRIVATE_EXTRA_LABEL",
+        ):
+            with self.subTest(secret=secret):
+                self.assertNotIn(secret.casefold(), serialized)
+        self.assertNotIn('"label"', serialized)
+
     def test_multiple_candidates_keep_unique_evidence_and_finding_links(self):
         candidates = [
             {

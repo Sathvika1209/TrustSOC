@@ -124,16 +124,23 @@ def complete_specialist_set():
     return threat_report, risk_report, context_report
 
 
-def threat_claim(agent_id, finding_id, evidence_id, status, claim_id="claim-1"):
+def threat_claim(
+    agent_id,
+    finding_id,
+    evidence_id,
+    status,
+    claim_id="claim-1",
+    statement="A synthetic threat-activity claim for testing.",
+):
+    attributes = {"decision_target": "threat_activity"}
+    if claim_id is not None:
+        attributes["claim_id"] = claim_id
     return AgentFinding(
         finding_id=finding_id,
-        statement="A synthetic threat-activity claim for testing.",
+        statement=statement,
         status=status,
         evidence_ids=(evidence_id,),
-        attributes={
-            "decision_target": "threat_activity",
-            "claim_id": claim_id,
-        },
+        attributes=attributes,
     )
 
 
@@ -196,6 +203,59 @@ class DecisionIntelligenceTests(unittest.TestCase):
     def setUp(self):
         self.agent = DecisionIntelligenceAgent()
         self.context = InvestigationContext(investigation_id="ALERT-1")
+
+    def decide_claim_pair(
+        self,
+        first_status,
+        second_status,
+        *,
+        first_id="claim-1",
+        second_id="claim-1",
+        first_statement="The same synthetic threat activity occurred.",
+        second_statement="The same synthetic threat activity occurred.",
+    ):
+        first = evidence(
+            "claim-evidence-1",
+            443,
+            field_path="flow.destination_port",
+            source_id="claim-source-1",
+        )
+        second = evidence(
+            "claim-evidence-2",
+            "process started",
+            field_path="process.command_line",
+            source_id="claim-source-2",
+        )
+        reports = (
+            make_report(
+                "threat_intelligence",
+                evidence_items=(first,),
+                findings=(threat_claim(
+                    "threat_intelligence",
+                    "threat-claim-1",
+                    first.evidence_id,
+                    first_status,
+                    claim_id=first_id,
+                    statement=first_statement,
+                ),),
+                status=ReportStatus.COMPLETED,
+            ),
+            make_report("risk_assessment", status=ReportStatus.COMPLETED),
+            make_report(
+                "context_analysis",
+                evidence_items=(second,),
+                findings=(threat_claim(
+                    "context_analysis",
+                    "threat-claim-2",
+                    second.evidence_id,
+                    second_status,
+                    claim_id=second_id,
+                    statement=second_statement,
+                ),),
+                status=ReportStatus.COMPLETED,
+            ),
+        )
+        return self.agent.decide(self.context, reports, timestamp=NOW)
 
     def test_accepts_all_specialist_reports_and_returns_valid_agent_report(self):
         reports = complete_specialist_set()
@@ -354,7 +414,7 @@ class DecisionIntelligenceTests(unittest.TestCase):
             "insufficient_evidence",
         )
 
-    def test_conflicts_are_preserved_without_voting_or_averaging(self):
+    def test_conflicted_evidence_is_preserved_and_excluded_from_consensus(self):
         first = evidence(
             "port-a",
             443,
@@ -419,8 +479,361 @@ class DecisionIntelligenceTests(unittest.TestCase):
             finding.finding_id.startswith("decision-claim-conflict-")
             for finding in result.findings
         ))
+        weighted_claim = decision["trust_weighted_consensus"]["claims"][0]
+        self.assertEqual(
+            weighted_claim["consensus_status"],
+            "unresolved_conflict",
+        )
+        self.assertEqual(weighted_claim["weighted_preference"], "not_assessed")
+        self.assertIsNone(weighted_claim["weighted_balance"])
+        self.assertEqual(weighted_claim["total_weight"], 0.0)
+        self.assertTrue(all(
+            not claim["used_in_consensus"]
+            for claim in weighted_claim["claims"]
+        ))
 
-    def test_reliability_profiles_remain_separate_and_affect_explanation(self):
+    def test_unrated_agents_receive_neutral_weight(self):
+        result = self.decide_claim_pair(
+            FindingStatus.SUPPORTED,
+            FindingStatus.SUPPORTED,
+        )
+        decision = result.metadata["decision"]
+        consensus = decision["trust_weighted_consensus"]
+
+        self.assertEqual(consensus["weight_policy"]["unrated_weight"], 1.0)
+        self.assertEqual(
+            consensus["agent_contributions"]["threat_intelligence"]["weight"],
+            1.0,
+        )
+        self.assertEqual(
+            consensus["agent_contributions"]["context_analysis"]["weight"],
+            1.0,
+        )
+        self.assertEqual(consensus["claims"][0]["weighted_balance"], 1.0)
+        self.assertEqual(
+            consensus["claims"][0]["consensus_status"],
+            "support_only",
+        )
+
+    def test_duplicate_findings_do_not_multiply_one_agents_claim_weight(self):
+        first = evidence(
+            "duplicate-claim-evidence-1",
+            443,
+            field_path="flow.destination_port",
+            source_id="duplicate-source-1",
+        )
+        second = evidence(
+            "duplicate-claim-evidence-2",
+            100,
+            field_path="flow.packet_count",
+            source_id="duplicate-source-2",
+        )
+        report = make_report(
+            "threat_intelligence",
+            evidence_items=(first, second),
+            findings=(
+                threat_claim(
+                    "threat_intelligence",
+                    "duplicate-claim-1",
+                    first.evidence_id,
+                    FindingStatus.SUPPORTED,
+                ),
+                threat_claim(
+                    "threat_intelligence",
+                    "duplicate-claim-2",
+                    second.evidence_id,
+                    FindingStatus.SUPPORTED,
+                ),
+            ),
+            status=ReportStatus.COMPLETED,
+        )
+        reports = (
+            report,
+            make_report("risk_assessment", status=ReportStatus.COMPLETED),
+            make_report("context_analysis", status=ReportStatus.COMPLETED),
+        )
+
+        result = self.agent.decide(self.context, reports, timestamp=NOW)
+        decision = result.metadata["decision"]
+        consensus = decision["trust_weighted_consensus"]
+        contribution = consensus["agent_contributions"]["threat_intelligence"]
+
+        self.assertTrue(
+            consensus["weight_policy"]
+            ["one_contribution_per_agent_per_comparable_claim"]
+        )
+        self.assertEqual(consensus["claims"][0]["support_weight"], 1.0)
+        self.assertEqual(contribution["eligible_claim_count"], 1)
+        self.assertEqual(
+            contribution["eligible_claims"][0]["finding_ids"],
+            ["duplicate-claim-1", "duplicate-claim-2"],
+        )
+
+    def test_reliability_changes_weighted_preference_but_not_conflict_status(self):
+        first = evidence(
+            "trust-weighted-support",
+            "suspicious event",
+            category="security_event_context",
+            field_path="event_type",
+            source_id="trust-source-support",
+        )
+        second = evidence(
+            "trust-weighted-refute",
+            "suspicious event",
+            category="security_event_context",
+            field_path="event_type",
+            source_id="trust-source-refute",
+        )
+        reports = (
+            make_report(
+                "threat_intelligence",
+                evidence_items=(first,),
+                findings=(threat_claim(
+                    "threat_intelligence",
+                    "trust-support",
+                    first.evidence_id,
+                    FindingStatus.SUPPORTED,
+                ),),
+                status=ReportStatus.COMPLETED,
+            ),
+            make_report("risk_assessment", status=ReportStatus.COMPLETED),
+            make_report(
+                "context_analysis",
+                evidence_items=(second,),
+                findings=(threat_claim(
+                    "context_analysis",
+                    "trust-refute",
+                    second.evidence_id,
+                    FindingStatus.REFUTED,
+                ),),
+                status=ReportStatus.COMPLETED,
+            ),
+        )
+        established = AgentReliabilityProfile(
+            agent_id="threat_intelligence",
+            tier=ReliabilityTier.ESTABLISHED,
+            basis="Sufficient eligible feedback; index 80.",
+            sample_count=10,
+            profile_version="profile-1",
+            reliability_index=80,
+        )
+        limited_context = AgentReliabilityProfile(
+            agent_id="context_analysis",
+            tier=ReliabilityTier.LIMITED,
+            basis="Sufficient eligible feedback; index 20.",
+            sample_count=10,
+            profile_version="profile-1",
+            reliability_index=20,
+        )
+        limited_threat = AgentReliabilityProfile(
+            agent_id="threat_intelligence",
+            tier=ReliabilityTier.LIMITED,
+            basis="Sufficient eligible feedback; index 20.",
+            sample_count=10,
+            profile_version="profile-1",
+            reliability_index=20,
+        )
+        established_context = AgentReliabilityProfile(
+            agent_id="context_analysis",
+            tier=ReliabilityTier.ESTABLISHED,
+            basis="Sufficient eligible feedback; index 80.",
+            sample_count=10,
+            profile_version="profile-1",
+            reliability_index=80,
+        )
+
+        support_preferred = self.agent.decide(
+            self.context,
+            reports,
+            {
+                "threat_intelligence": established,
+                "context_analysis": limited_context,
+            },
+            NOW,
+        )
+        refute_preferred = self.agent.decide(
+            self.context,
+            reports,
+            {
+                "threat_intelligence": limited_threat,
+                "context_analysis": established_context,
+            },
+            NOW,
+        )
+        support_decision = support_preferred.metadata["decision"]
+        refute_decision = refute_preferred.metadata["decision"]
+        support_consensus = support_decision["trust_weighted_consensus"]["claims"][0]
+        refute_consensus = refute_decision["trust_weighted_consensus"]["claims"][0]
+
+        self.assertEqual(support_consensus["weighted_preference"], "support")
+        self.assertEqual(support_consensus["weighted_balance"], 0.6)
+        self.assertEqual(support_consensus["consensus_status"], "unresolved_conflict")
+        self.assertEqual(refute_consensus["weighted_preference"], "refute")
+        self.assertEqual(refute_consensus["weighted_balance"], -0.6)
+        self.assertEqual(refute_consensus["consensus_status"], "unresolved_conflict")
+        self.assertEqual(support_decision["decision_status"], "evidence_conflicted")
+        self.assertTrue(support_decision["human_review"]["required"])
+        self.assertEqual(
+            support_decision["trust_weighted_consensus"]
+            ["agent_contributions"]["threat_intelligence"]["weighted_support"],
+            1.6,
+        )
+        self.assertEqual(
+            support_decision["trust_weighted_consensus"]
+            ["agent_contributions"]["context_analysis"]["weighted_refute"],
+            0.4,
+        )
+        self.assertEqual(
+            support_decision["confidence_assessment"],
+            refute_decision["confidence_assessment"],
+        )
+
+    def test_high_reliability_cannot_make_unsupported_claim_eligible(self):
+        mismatched = EvidenceItem(
+            "high-trust-inferred",
+            kind=EvidenceKind.OBSERVED,
+            value="unverified event",
+            source_id="source:high-trust-inferred",
+            source_name="test telemetry",
+            provenance={
+                "category": "security_event_context",
+                "field_path": "event_type",
+                "source": {
+                    "status": EvidenceKind.INFERRED.value,
+                    "value": "source:high-trust-inferred",
+                },
+            },
+            relevance="Synthetic mismatched-provenance evidence.",
+        )
+        reports = (
+            make_report(
+                "threat_intelligence",
+                evidence_items=(mismatched,),
+                findings=(threat_claim(
+                    "threat_intelligence",
+                    "unsupported-threat-claim",
+                    mismatched.evidence_id,
+                    FindingStatus.SUPPORTED,
+                ),),
+                status=ReportStatus.COMPLETED,
+            ),
+            make_report("risk_assessment", status=ReportStatus.COMPLETED),
+            make_report("context_analysis", status=ReportStatus.COMPLETED),
+        )
+        profile = AgentReliabilityProfile(
+            agent_id="threat_intelligence",
+            tier=ReliabilityTier.ESTABLISHED,
+            basis="Sufficient eligible feedback; index 80.",
+            sample_count=10,
+            profile_version="profile-1",
+            reliability_index=80,
+        )
+
+        result = self.agent.decide(
+            self.context,
+            reports,
+            {"threat_intelligence": profile},
+            NOW,
+        )
+        decision = result.metadata["decision"]
+        contribution = decision["trust_weighted_consensus"][
+            "agent_contributions"
+        ]["threat_intelligence"]
+
+        self.assertEqual(contribution["weight"], 1.6)
+        self.assertEqual(contribution["eligible_claim_count"], 0)
+        self.assertEqual(contribution["weighted_support"], 0.0)
+        self.assertEqual(
+            contribution["excluded_claims"][0]["reason"],
+            "no_linked_observed_or_analyst_supplied_evidence",
+        )
+        self.assertEqual(
+            decision["confidence_assessment"]["level"],
+            "insufficient_evidence",
+        )
+        self.assertTrue(decision["human_review"]["required"])
+
+    def test_opposing_claims_with_matching_ids_are_conflicted(self):
+        result = self.decide_claim_pair(
+            FindingStatus.SUPPORTED,
+            FindingStatus.REFUTED,
+            first_id="shared-claim",
+            second_id="shared-claim",
+        )
+        decision = result.metadata["decision"]
+
+        self.assertEqual(decision["decision_status"], "evidence_conflicted")
+        self.assertEqual(len(decision["claim_disagreements"]), 1)
+        self.assertEqual(
+            decision["claim_disagreements"][0]["claim_id"],
+            "shared-claim",
+        )
+        self.assertEqual(
+            decision["confidence_assessment"]["level"],
+            "insufficient_evidence",
+        )
+
+    def test_opposing_claims_with_different_ids_and_same_subject_conflict(self):
+        result = self.decide_claim_pair(
+            FindingStatus.SUPPORTED,
+            FindingStatus.REFUTED,
+            first_id="claim-one",
+            second_id="claim-two",
+        )
+        decision = result.metadata["decision"]
+
+        self.assertEqual(decision["decision_status"], "evidence_conflicted")
+        self.assertEqual(len(decision["claim_disagreements"]), 1)
+        self.assertIsNone(decision["claim_disagreements"][0]["claim_id"])
+        self.assertEqual(
+            decision["claim_disagreements"][0]["claim_subject"],
+            "The same synthetic threat activity occurred.",
+        )
+
+    def test_unidentified_claims_with_different_subjects_remain_uncertain(self):
+        result = self.decide_claim_pair(
+            FindingStatus.SUPPORTED,
+            FindingStatus.REFUTED,
+            first_id=None,
+            second_id=None,
+            first_statement="A connection used an unusual destination port.",
+            second_statement="A process launched from a temporary directory.",
+        )
+        decision = result.metadata["decision"]
+
+        self.assertEqual(decision["claim_disagreements"], [])
+        self.assertNotEqual(decision["decision_status"], "evidence_conflicted")
+        self.assertEqual(decision["confidence_assessment"]["level"], "low")
+
+    def test_refuted_claims_do_not_increase_confidence(self):
+        result = self.decide_claim_pair(
+            FindingStatus.REFUTED,
+            FindingStatus.REFUTED,
+            first_id="refuted-one",
+            second_id="refuted-two",
+        )
+        confidence = result.metadata["decision"]["confidence_assessment"]
+
+        self.assertEqual(confidence["level"], "insufficient_evidence")
+        self.assertEqual(confidence["supporting_agents"], [])
+        self.assertEqual(confidence["evidence_ids"], [])
+
+    def test_comparable_non_conflicting_supported_claims_retain_high_confidence(self):
+        result = self.decide_claim_pair(
+            FindingStatus.SUPPORTED,
+            FindingStatus.SUPPORTED,
+            first_id="claim-one",
+            second_id="claim-two",
+        )
+        decision = result.metadata["decision"]
+
+        self.assertEqual(decision["claim_disagreements"], [])
+        self.assertEqual(
+            decision["confidence_assessment"]["level"],
+            "high",
+        )
+
+    def test_reliability_profiles_do_not_change_confidence_or_priority(self):
         first = evidence(
             "claim-a",
             "suspicious event",
@@ -460,43 +873,57 @@ class DecisionIntelligenceTests(unittest.TestCase):
                 status=ReportStatus.COMPLETED,
             ),
         )
-        profiles = {
-            "threat_intelligence": AgentReliabilityProfile(
-                agent_id="threat_intelligence",
-                tier=ReliabilityTier.LIMITED,
-                basis="Small number of analyst-reviewed examples.",
-                sample_count=3,
-                profile_version="profile-1",
-            ),
-            "context_analysis": AgentReliabilityProfile(
-                agent_id="context_analysis",
-                tier=ReliabilityTier.ESTABLISHED,
-                basis="Repeated agreement with independent analyst review.",
-                sample_count=20,
-                profile_version="profile-2",
-            ),
-        }
-
-        result = self.agent.decide(
-            self.context, reports, profiles, NOW
+        unrated_result = self.agent.decide(
+            self.context, reports, timestamp=NOW
         )
-        decision = result.metadata["decision"]
+        limited_profile = AgentReliabilityProfile(
+            agent_id="threat_intelligence",
+            tier=ReliabilityTier.LIMITED,
+            basis="Five eligible analyst observations; bounded index is 35.",
+            sample_count=5,
+            profile_version="profile-1",
+            reliability_index=35,
+        )
+        limited_result = self.agent.decide(
+            self.context,
+            reports,
+            {"threat_intelligence": limited_profile},
+            NOW,
+        )
+        unrated_decision = unrated_result.metadata["decision"]
+        limited_decision = limited_result.metadata["decision"]
 
         self.assertEqual(
-            decision["confidence_assessment"]["level"],
-            "low",
+            unrated_decision["agent_reliability"]["threat_intelligence"]["tier"],
+            "unrated",
         )
         self.assertEqual(
-            decision["agent_reliability"]["threat_intelligence"]["tier"],
+            limited_decision["agent_reliability"]["threat_intelligence"]["tier"],
             "limited",
         )
         self.assertEqual(
-            decision["investigation_priority"]["priority"],
-            "unassessed",
+            unrated_decision["confidence_assessment"]["level"],
+            "high",
+        )
+        self.assertEqual(
+            limited_decision["confidence_assessment"]["level"],
+            unrated_decision["confidence_assessment"]["level"],
+        )
+        self.assertEqual(
+            limited_decision["confidence_assessment"],
+            unrated_decision["confidence_assessment"],
+        )
+        self.assertEqual(
+            limited_decision["investigation_priority"],
+            unrated_decision["investigation_priority"],
+        )
+        self.assertNotIn(
+            "supporting_agent_reliability_is_limited",
+            unrated_decision["human_review"]["reasons"],
         )
         self.assertIn(
-            "supporting_agent_reliability_is_unrated_or_limited",
-            decision["human_review"]["reasons"],
+            "supporting_agent_reliability_is_limited",
+            limited_decision["human_review"]["reasons"],
         )
 
     def test_only_complete_unconflicted_risk_ordinal_is_reused(self):

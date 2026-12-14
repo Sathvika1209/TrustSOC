@@ -7,6 +7,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any
 
+from agents.decision_intelligence import DecisionIntelligenceAgent
 from decision.contracts import (
     AgentFinding,
     AgentReport,
@@ -141,6 +142,29 @@ class ContextAnalysisAgent:
             conflicts.extend(report.conflicts)
             limitations.extend(report.limitations)
 
+        ineligible_evidence_ids: set[str] = set()
+        ineligible_by_category: dict[str, list[str]] = {}
+        for evidence_id, item in evidence_by_id.items():
+            if item.kind not in {
+                EvidenceKind.OBSERVED,
+                EvidenceKind.ANALYST_SUPPLIED,
+            }:
+                continue
+            issue = DecisionIntelligenceAgent._evidence_support_issue(item)
+            if issue is None:
+                continue
+            ineligible_evidence_ids.add(evidence_id)
+            category = _category_for(item)
+            if category is not None:
+                ineligible_by_category.setdefault(category, []).append(
+                    evidence_id
+                )
+            limitations.append(
+                f"Evidence {evidence_id!r} was preserved but excluded from "
+                f"factual context because its declared kind conflicts with "
+                f"or is not confirmed by provenance ({issue['code']})."
+            )
+
         grouped: dict[str, dict[str, list[str]]] = {
             category: {
                 kind.value: [] for kind in EvidenceKind
@@ -150,13 +174,16 @@ class ContextAnalysisAgent:
         item_by_output_id = evidence_by_id
         for original_id, output_id in context_evidence_map.items():
             item = item_by_output_id[output_id]
-            self._add_to_group(grouped, item, output_id)
+            self._add_to_group(
+                grouped, item, output_id, ineligible_evidence_ids
+            )
         for report, evidence_map in zip(reports, report_evidence_maps):
             for item in report.evidence:
                 self._add_to_group(
                     grouped,
                     item,
                     evidence_map[item.evidence_id],
+                    ineligible_evidence_ids,
                 )
 
         availability = self._provenance_availability(context.provenance)
@@ -182,6 +209,9 @@ class ContextAnalysisAgent:
                 "analyst_supplied_evidence_ids": list(_unique(analyst_ids)),
                 "inferred_evidence_ids": list(_unique(inferred_ids)),
                 "retrieved_reference_ids": list(_unique(reference_ids)),
+                "ineligible_evidence_ids": list(_unique(
+                    ineligible_by_category.get(category, ())
+                )),
                 "evidence_ids": list(all_ids),
                 "availability": availability.get(category),
             }
@@ -237,7 +267,15 @@ class ContextAnalysisAgent:
                     category, "unclassified context"
                 )
                 missing_information.append(gap_name)
-                if category_availability in {
+                category_ineligible_ids = detail["ineligible_evidence_ids"]
+                if category_ineligible_ids:
+                    detail["state"] = "evidence_excluded"
+                    statement = (
+                        f"Supplied {category} evidence was excluded because "
+                        "its declared kind was not confirmed by provenance; "
+                        "the context remains unassessed."
+                    )
+                elif category_availability in {
                     "unavailable",
                     "not_supplied",
                 }:
@@ -367,7 +405,10 @@ class ContextAnalysisAgent:
         grouped: dict[str, dict[str, list[str]]],
         evidence: EvidenceItem,
         evidence_id: str,
+        ineligible_evidence_ids: set[str],
     ) -> None:
+        if evidence_id in ineligible_evidence_ids:
+            return
         if evidence.kind is EvidenceKind.RETRIEVED_REFERENCE:
             return
         category = _category_for(evidence)
