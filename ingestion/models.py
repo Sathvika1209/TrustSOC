@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from enum import Enum
 import ipaddress
 import json
+import math
 
 from typing import Any
 from uuid import uuid4
@@ -70,6 +71,10 @@ _CICIDS_WORKFLOW_FIELDS = {
     "Init_Win_bytes_backward": ("connection", "init_window_backward"),
     "Active Mean": ("connection", "active_mean"),
     "Idle Mean": ("connection", "idle_mean"),
+}
+_WORKFLOW_TO_NETWORK_FIELD = {
+    f"{group}.{alias}": source_key
+    for source_key, (group, alias) in _CICIDS_WORKFLOW_FIELDS.items()
 }
 
 
@@ -404,6 +409,7 @@ class CanonicalSOCAlert:
             "process_tree",
             "command_line",
             "endpoint_events",
+            "endpoint",
             "user",
             "account",
             "authentication_events",
@@ -440,6 +446,10 @@ class CanonicalSOCAlert:
             if mapped is not None:
                 group_name, alias = mapped
                 alert.setdefault(group_name, {}).setdefault(alias, value)
+        if not _has_observed_value(alert.get("service")):
+            alert.pop("service", None)
+        if not _has_observed_value(alert.get("flow")):
+            alert.pop("flow", None)
         for field_name, value in self.endpoint_telemetry.items():
             if field_name in {"process", "process_tree", "command_line", "endpoint_events"}:
                 existing = alert.setdefault(field_name, {})
@@ -447,6 +457,10 @@ class CanonicalSOCAlert:
                     existing.update(deepcopy(dict(value)))
                 else:
                     existing.setdefault("value", value)
+            elif value is not None:
+                alert.setdefault("endpoint_events", {})[field_name] = deepcopy(value)
+        if self.endpoint:
+            alert.setdefault("endpoint", {}).update(deepcopy(dict(self.endpoint)))
         if self.user:
             alert.setdefault("user", {}).update(deepcopy(dict(self.user)))
         if self.host:
@@ -463,41 +477,10 @@ class CanonicalSOCAlert:
         ):
             if value is not None:
                 security_context.setdefault(key, value)
-
-        source_id = self.event_id or self.ingestion_id
-        provenance: dict[str, Any] = {}
-        supplied_provenance = payload.get("evidence_provenance")
-        if isinstance(supplied_provenance, Mapping):
-            provenance.update(deepcopy(dict(supplied_provenance)))
-        categories = {
-            "network_flow": any(
-                key in alert for key in (
-                    "service", "flow", "traffic", "packet_characteristics",
-                    "timing", "tcp_flags", "connection",
-                )
-            ),
-            "endpoint_telemetry": any(
-                key in alert for key in (
-                    "process", "process_tree", "command_line", "endpoint_events",
-                )
-            ),
-            "identity_telemetry": any(
-                key in alert for key in (
-                    "user", "account", "authentication_events",
-                )
-            ),
-            "asset_and_vulnerability_context": any(
-                key in alert for key in (
-                    "asset", "software", "software_version", "cve_id",
-                    "affected_product",
-                )
-            ),
-            "security_event_context": bool(security_context) or any(
-                key in alert for key in (
-                    "event_type", "rule_name", "detection_reason", "source_alert",
-                )
-            ),
-        }
+        if self.evidence_references:
+            security_context.setdefault(
+                "evidence_references", list(self.evidence_references)
+            )
         category_for_group = {
             "service": "network_flow",
             "flow": "network_flow",
@@ -510,6 +493,7 @@ class CanonicalSOCAlert:
             "process_tree": "endpoint_telemetry",
             "command_line": "endpoint_telemetry",
             "endpoint_events": "endpoint_telemetry",
+            "endpoint": "endpoint_telemetry",
             "user": "identity_telemetry",
             "account": "identity_telemetry",
             "authentication_events": "identity_telemetry",
@@ -523,6 +507,45 @@ class CanonicalSOCAlert:
             "rule_name": "security_event_context",
             "detection_reason": "security_event_context",
             "source_alert": "security_event_context",
+        }
+        for key in tuple(category_for_group):
+            if key in alert and not _has_observed_value(alert[key]):
+                alert.pop(key, None)
+
+        source_id = self.event_id or self.ingestion_id
+        provenance: dict[str, Any] = {}
+        supplied_provenance = payload.get("evidence_provenance")
+        if isinstance(supplied_provenance, Mapping):
+            provenance.update(deepcopy(dict(supplied_provenance)))
+        categories = {
+            "network_flow": any(
+                _has_observed_value(alert.get(key)) for key in (
+                    "service", "flow", "traffic", "packet_characteristics",
+                    "timing", "tcp_flags", "connection",
+                )
+            ),
+            "endpoint_telemetry": any(
+                _has_observed_value(alert.get(key)) for key in (
+                    "process", "process_tree", "command_line",
+                    "endpoint_events", "endpoint",
+                )
+            ),
+            "identity_telemetry": any(
+                _has_observed_value(alert.get(key)) for key in (
+                    "user", "account", "authentication_events",
+                )
+            ),
+            "asset_and_vulnerability_context": any(
+                _has_observed_value(alert.get(key)) for key in (
+                    "asset", "software", "software_version", "cve_id",
+                    "affected_product",
+                )
+            ),
+            "security_event_context": _has_observed_value(alert.get("security_event_context")) or any(
+                _has_observed_value(alert.get(key)) for key in (
+                    "event_type", "rule_name", "detection_reason", "source_alert",
+                )
+            ),
         }
         grouped_fields: dict[str, dict[str, Any]] = {}
         for group, value in alert.items():
@@ -549,11 +572,15 @@ class CanonicalSOCAlert:
                 fields = {}
             merged_fields = dict(fields)
             for path in grouped_fields.get(category, {}):
+                field_meta = self._field_provenance_for(path)
                 merged_fields.setdefault(path, {
                     "status": "observed",
                     "source": {"status": "observed", "value": source_id},
-                    "source_field": path,
-                    "transformation": "source field preserved",
+                    "source_field": field_meta.get("source_field", path),
+                    "source_type": field_meta.get("source_type", self.source_type),
+                    "transformation": field_meta.get(
+                        "transformation", "source field preserved"
+                    ),
                 })
             entry["fields"] = merged_fields
             provenance[category] = entry
@@ -573,6 +600,66 @@ class CanonicalSOCAlert:
             "evidence_provenance": provenance,
         })
         return scrub_label_keys(alert)
+
+    def _field_provenance_for(self, path: str) -> Mapping[str, Any]:
+        direct_aliases = {
+            "service.destination_port": ("destination_port",),
+            "flow.source_ip": ("source_ip",),
+            "flow.destination_ip": ("destination_ip",),
+            "flow.source_port": ("source_port",),
+            "flow.protocol": ("protocol",),
+            "security_event_context.severity": ("severity",),
+            "security_event_context.event_category": ("event_category",),
+            "security_event_context.event_type": ("event_type",),
+            "security_event_context.detection_name": ("detection_name",),
+            "security_event_context.signature": ("signature",),
+            "security_event_context.rule_id": ("rule_id",),
+            "security_event_context.description": ("description",),
+            "security_event_context.evidence_references": ("evidence_references",),
+        }
+        candidates = list(direct_aliases.get(path, ()))
+        remapped_network = _WORKFLOW_TO_NETWORK_FIELD.get(path)
+        if remapped_network is not None:
+            candidates.append(f"network_telemetry.{remapped_network}")
+            candidates.append(remapped_network)
+        if path.startswith("flow."):
+            candidates.append(f"network_telemetry.{path.removeprefix('flow.')}")
+        elif path.startswith("asset."):
+            candidates.append(f"host.{path.removeprefix('asset.')}")
+        elif path.startswith(("process.", "process_tree.", "command_line.", "endpoint_events.")):
+            candidates.append(f"endpoint_telemetry.{path}")
+            if path.endswith(".value"):
+                candidates.append(
+                    f"endpoint_telemetry.{path.removesuffix('.value')}"
+                )
+            if path.startswith("endpoint_events."):
+                candidates.append(
+                    f"endpoint_telemetry.{path.removeprefix('endpoint_events.')}"
+                )
+        candidates.append(path)
+        for key in candidates:
+            entry = self.field_provenance.get(key)
+            if isinstance(entry, Mapping):
+                return entry
+        return {}
+
+
+def _has_observed_value(value: Any) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, bool):
+        return True
+    if isinstance(value, (int, float)):
+        return not (isinstance(value, float) and math.isnan(value))
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, bytes):
+        return len(value) > 0
+    if isinstance(value, Mapping):
+        return any(_has_observed_value(child) for child in value.values())
+    if isinstance(value, (Sequence, set, frozenset)):
+        return any(_has_observed_value(item) for item in value)
+    return True
 
 
 def _flatten_values(value: Any, prefix: str) -> dict[str, Any]:

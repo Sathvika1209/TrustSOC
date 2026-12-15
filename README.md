@@ -391,23 +391,54 @@ status.
 
 Available endpoints:
 
+Unauthenticated endpoints (local demonstration reads and alert submission):
+
 - `GET /health` checks API/database availability.
-- `POST /alerts` submits `{"alert": {...}, "top_k": 5}` and persists the
-  completed workflow.
+- `POST /alerts` submits `{"alert": {...}, "top_k": 5}` or
+  `{"source_type": "generic_siem_json", "payload": {...}, "top_k": 5}` and
+  persists the completed four-agent workflow.
 - `GET /decisions?limit=100&offset=0` returns paginated summaries of persisted
   investigations for the dashboard overview.
 - `GET /decisions/{decision_id}` retrieves a persisted decision. An
   investigation ID also works when it identifies exactly one decision; if it
   identifies multiple decisions, the API returns `409` with their IDs.
-- `POST /decisions/{decision_id}/feedback` submits validated analyst
-  feedback. Include an `idempotency_key`; corrections use
-  `supersedes_feedback_id` and `revision`.
 - `GET /reliability` returns the current reliability profiles.
 
-The API is intended for a local academic demonstration and does not provide
-authentication or production deployment controls. Feedback must reference a
-persisted decision and is validated against that decision's report/evidence
-snapshot.
+Authenticated endpoints (HTTP Basic credentials provisioned via `TRUSTSOC_ANALYSTS`):
+
+- `GET /auth/me` returns the authenticated analyst ID and role.
+- `POST /decisions/{decision_id}/feedback` submits validated analyst
+  feedback (`reviewer`, `review_manager`, or `admin`, matching `analyst_id`).
+  Include an `idempotency_key`; corrections use `supersedes_feedback_id` and
+  `revision`. When review is required, feedback must go through an assigned
+  `IN_REVIEW` state; when review is `NOT_REQUIRED`, validated voluntary
+  feedback is recorded without changing the terminal `NOT_REQUIRED` review state.
+- `GET /analysts` lists enabled analysts (`review_manager` or `admin` only).
+- `GET /reviews` lists required open reviews (reviewers see unassigned or
+  self-assigned reviews; managers/admins see all).
+- `GET /reviews/{decision_id}` and `GET /reviews/{decision_id}/history`
+  retrieve review details and append-only lifecycle history (assigned analyst
+  or `review_manager`/`admin`).
+- `POST /reviews/{decision_id}/assign` assigns or reassigns a review
+  (`review_manager` or `admin` only).
+- `POST /reviews/{decision_id}/claim` claims an unassigned `PENDING` or
+  `EXPIRED` review (`reviewer`, `review_manager`, or `admin`).
+- `POST /reviews/{decision_id}/start` transitions an `ASSIGNED` review to
+  `IN_REVIEW` (assigned analyst only).
+- `POST /reviews/{decision_id}/decision` submits the review decision and
+  feedback for an active `IN_REVIEW` assignment (assigned analyst only;
+  `NOT_REQUIRED` reviews are rejected with `409`).
+- `GET /notifications` and `POST /notifications/{notification_id}/read` manage
+  recipient-scoped in-application notifications (no external email, SMS, Slack,
+  or Teams integrations are implemented).
+
+The API is intended for a local academic demonstration: while analyst, review,
+feedback, and notification routes enforce HTTP Basic authentication and
+role-based checks, investigation submission and decision-read routes remain
+unauthenticated, and production deployment controls (such as built-in TLS
+termination, rate limiting, or external identity providers) are not provided.
+Feedback must reference a persisted decision and is validated against that
+decision's report/evidence snapshot.
 
 ## Analyst dashboard
 

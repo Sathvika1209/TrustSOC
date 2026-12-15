@@ -1,23 +1,36 @@
 """Focused tests for canonical alert adapters and CICIDS2017 processing."""
 
 import csv
+import errno
 import json
 import math
+import os
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from agents.context_analysis import ContextAnalysisAgent  # noqa: E402
+from decision.contracts import (  # noqa: E402
+    EvidenceKind,
+    investigation_context_from_alert,
+)
 from ingestion.adapters import AdapterError, normalize_event  # noqa: E402
 from ingestion.cicids2017 import (  # noqa: E402
     CANONICAL_COLUMNS,
     CICIDS_COLUMNS,
     process_cicids2017,
 )
-from ingestion.evaluation import join_offline_labels  # noqa: E402
+from ingestion.evaluation import (  # noqa: E402
+    _exclusive_copy_publish,
+    _publish_exclusive,
+    join_offline_labels,
+)
 from ingestion.models import CanonicalSOCAlert, NormalizedSeverity  # noqa: E402
 
 
@@ -404,6 +417,375 @@ class OfflineEvaluationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "must be label-free"):
             join_offline_labels(predictions, labels, output)
         self.assertFalse(output.exists())
+
+    def test_exclusive_copy_publish_refuses_overwrite_and_cleans_partial_output(self):
+        staged = self.root / "staged.jsonl"
+        output = self.root / "joined.jsonl"
+        staged.write_text('{"record_id":"1"}\n', encoding="utf-8")
+
+        _exclusive_copy_publish(staged, output)
+        self.assertTrue(output.is_file())
+        self.assertFalse(staged.exists())
+        self.assertEqual(output.read_text(encoding="utf-8"), '{"record_id":"1"}\n')
+
+        second_staged = self.root / "staged-two.jsonl"
+        second_staged.write_text('{"record_id":"2"}\n', encoding="utf-8")
+        with self.assertRaises(FileExistsError):
+            _exclusive_copy_publish(second_staged, output)
+        self.assertEqual(output.read_text(encoding="utf-8"), '{"record_id":"1"}\n')
+
+        partial_output = self.root / "partial.jsonl"
+        with patch("ingestion.evaluation.shutil.copyfileobj", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                _exclusive_copy_publish(second_staged, partial_output)
+        self.assertFalse(partial_output.exists())
+        self.assertEqual(
+            [p.name for p in self.root.glob("*.tmp")],
+            [],
+        )
+
+        interrupted_output = self.root / "interrupted.jsonl"
+        with patch("ingestion.evaluation.os.fsync", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                _exclusive_copy_publish(second_staged, interrupted_output)
+        self.assertFalse(interrupted_output.exists())
+        self.assertEqual(
+            [p.name for p in self.root.glob("*.tmp")],
+            [],
+        )
+
+    def test_publish_exclusive_uses_hard_link_on_posix_and_fails_safely_without_atomic_support(self):
+        staged = self.root / "staged.jsonl"
+        output = self.root / "linked.jsonl"
+        staged.write_text('{"record_id":"posix"}\n', encoding="utf-8")
+
+        with patch("ingestion.evaluation.os.name", "posix"), patch(
+            "ingestion.evaluation.os.link"
+        ) as link_mock:
+            def create_link(_src, dst):
+                Path(dst).write_text('{"record_id":"posix"}\n', encoding="utf-8")
+
+            link_mock.side_effect = create_link
+            _publish_exclusive(staged, output)
+        link_mock.assert_called_once_with(staged, output)
+        self.assertFalse(staged.exists())
+
+        fallback_staged = self.root / "fallback.jsonl"
+        fallback_output = self.root / "fallback-out.jsonl"
+        fallback_staged.write_text('{"record_id":"fallback"}\n', encoding="utf-8")
+        with patch("ingestion.evaluation.os.name", "posix"), patch(
+            "ingestion.evaluation.os.link",
+            side_effect=PermissionError(errno.EPERM, "link denied"),
+        ):
+            with self.assertRaises(OSError):
+                _publish_exclusive(fallback_staged, fallback_output)
+        self.assertFalse(fallback_output.exists())
+
+        with patch("ingestion.evaluation.os.name", "posix"), patch(
+            "ingestion.evaluation.os.link",
+            side_effect=FileExistsError(errno.EEXIST, "already exists"),
+        ):
+            with self.assertRaises(FileExistsError):
+                _publish_exclusive(fallback_staged, fallback_output)
+
+    def test_exclusive_copy_publish_concurrent_reader_never_sees_partial_and_writers_race_safely(self):
+        payload = "".join(f'{{"record_id":"r-{i}"}}\n' for i in range(500))
+        staged = self.root / "concurrent-staged.jsonl"
+        staged.write_text(payload, encoding="utf-8")
+        output = self.root / "concurrent-out.jsonl"
+        observed: list[str] = []
+        stop_reading = threading.Event()
+
+        def poll_reader():
+            while not stop_reading.is_set():
+                if output.exists():
+                    try:
+                        observed.append(output.read_text(encoding="utf-8"))
+                        break
+                    except OSError:
+                        pass
+
+        orig_copy = __import__("shutil").copyfileobj
+
+        def slow_copy(src, dst):
+            for chunk_index in range(5):
+                orig_copy(src, dst, length=2048)
+                if chunk_index == 0:
+                    threading.Event().wait(0.01)
+
+        reader = threading.Thread(target=poll_reader)
+        reader.start()
+        try:
+            with patch("ingestion.evaluation.shutil.copyfileobj", side_effect=slow_copy):
+                _exclusive_copy_publish(staged, output)
+        finally:
+            stop_reading.set()
+            reader.join(timeout=2)
+
+        self.assertEqual(output.read_text(encoding="utf-8"), payload)
+        if observed:
+            self.assertEqual(observed[0], payload)
+
+        race_output = self.root / "race-out.jsonl"
+        staged_a = self.root / "race-a.jsonl"
+        staged_b = self.root / "race-b.jsonl"
+        staged_a.write_text('{"winner":"a"}\n', encoding="utf-8")
+        staged_b.write_text('{"winner":"b"}\n', encoding="utf-8")
+        barrier = threading.Barrier(2)
+        errors: list[BaseException] = []
+        successes: list[str] = []
+
+        def run_writer(tag: str, src: Path):
+            barrier.wait()
+            try:
+                _exclusive_copy_publish(src, race_output)
+                successes.append(tag)
+            except BaseException as exc:
+                errors.append(exc)
+
+        t1 = threading.Thread(target=run_writer, args=("a", staged_a))
+        t2 = threading.Thread(target=run_writer, args=("b", staged_b))
+        t1.start()
+        t2.start()
+        t1.join(timeout=5)
+        t2.join(timeout=5)
+        self.assertEqual(len(successes), 1)
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], FileExistsError)
+        self.assertEqual(
+            [p.name for p in self.root.glob("*.tmp")],
+            [],
+        )
+
+
+class CanonicalHandoffTests(unittest.TestCase):
+    def test_security_event_context_endpoint_references_and_quality_reach_context(self):
+        event = normalize_event({
+            "event_id": "edr-handoff-1",
+            "timestamp": "not-a-timestamp",
+            "severity": "High",
+            "event_type": "process_creation",
+            "rule_id": "RULE-42",
+            "detection_name": "Suspicious child process",
+            "description": "PowerShell launched from script host",
+            "hostname": "workstation-7",
+            "device_id": "dev-77",
+            "os": "Windows 11",
+            "process_name": "powershell.exe",
+            "command_line": "powershell.exe -NoProfile",
+            "username": "analyst-a",
+            "evidence_references": ["edr://event/edr-handoff-1"],
+            "Label": "MUST_NOT_LEAK",
+        }, source_type="generic_edr_json")
+
+        workflow_alert = event.to_workflow_alert()
+        context = investigation_context_from_alert(workflow_alert)
+        by_path = {
+            item.provenance.get("field_path"): item
+            for item in context.evidence
+        }
+
+        self.assertIn("security_event_context.severity", by_path)
+        self.assertIn("security_event_context.detection_name", by_path)
+        self.assertIn("security_event_context.evidence_references", by_path)
+        self.assertIn("endpoint.device_id", by_path)
+        self.assertIn("endpoint.os", by_path)
+        self.assertNotIn("network_flow", workflow_alert["evidence_provenance"])
+        self.assertEqual(
+            by_path["security_event_context.evidence_references"].value,
+            ["edr://event/edr-handoff-1"],
+        )
+        self.assertEqual(
+            by_path["security_event_context.severity"].kind,
+            EvidenceKind.OBSERVED,
+        )
+        self.assertEqual(
+            by_path["security_event_context.severity"].provenance["field_provenance"]["source_type"],
+            "generic_edr_json",
+        )
+        self.assertIn("invalid_field:event_timestamp", context.missing_information)
+        self.assertTrue(any(
+            "invalid_timestamp" in item for item in context.limitations
+        ))
+        self.assertNotIn("MUST_NOT_LEAK", json.dumps(context.to_dict()))
+
+        context_report = ContextAnalysisAgent().analyze(context)
+        context_categories = context_report.metadata["context_categories"]
+        self.assertEqual(
+            context_categories["security_event_context"]["state"],
+            "available",
+        )
+        self.assertEqual(
+            context_categories["endpoint"]["state"],
+            "available",
+        )
+        self.assertEqual(
+            context_categories["network_flow"]["state"],
+            "no_evidence",
+        )
+
+    def test_siem_missing_fields_and_field_provenance_are_preserved(self):
+        event = normalize_event({
+            "src_ip": "192.0.2.10",
+            "dst_port": 443,
+            "detection_name": "Outbound TLS check",
+        }, source_type="generic_siem_json")
+
+        workflow_alert = event.to_workflow_alert()
+        context = investigation_context_from_alert(workflow_alert)
+        by_path = {
+            item.provenance.get("field_path"): item
+            for item in context.evidence
+        }
+
+        self.assertIn("flow.source_ip", by_path)
+        self.assertEqual(
+            by_path["flow.source_ip"].provenance["field_provenance"]["source_field"],
+            "src_ip",
+        )
+        self.assertEqual(
+            by_path["flow.source_ip"].provenance["field_provenance"]["transformation"],
+            "normalized",
+        )
+        self.assertIn("security_event_context.detection_name", by_path)
+        self.assertIn("missing_field:event_id", context.missing_information)
+        self.assertIn("missing_field:event_timestamp", context.missing_information)
+        self.assertIn("missing_field:severity", context.missing_information)
+
+    def test_empty_nested_and_nan_telemetry_not_classified_as_observed_while_zero_and_false_preserved(self):
+        nan_flow = normalize_event(
+            "record_id,Flow Bytes/s\nr-nan,NaN\n",
+            source_type="network_flow_csv",
+        )
+        nan_workflow = nan_flow.to_workflow_alert()
+        self.assertNotIn("network_flow", nan_workflow["evidence_provenance"])
+        self.assertNotIn("flow", nan_workflow)
+        self.assertNotIn("traffic", nan_workflow)
+        nan_context = investigation_context_from_alert(nan_workflow)
+        self.assertFalse(any(
+            item.provenance.get("category") == "network_flow"
+            for item in nan_context.evidence
+        ))
+        self.assertTrue(any("non_finite_numeric" in item for item in nan_context.limitations))
+
+        nan_cicids = normalize_event(
+            {"record_id": "cicids-nan", "Flow Duration": "NaN", "Flow Bytes/s": "NaN"},
+            source_type="cicids2017",
+        )
+        self.assertNotIn("network_flow", nan_cicids.to_workflow_alert()["evidence_provenance"])
+
+        nested_empty = CanonicalSOCAlert(
+            ingestion_id="ing-empty",
+            source_type="generic_edr_json",
+            endpoint_telemetry={
+                "process": {},
+                "command_line": {"args": [None, "  ", {}]},
+            },
+            raw_event={
+                "flow": {"bytes": None},
+                "endpoint": {"host": {"name": None}},
+                "security_event_context": {"tags": [None]},
+            },
+        )
+        empty_workflow = nested_empty.to_workflow_alert()
+        self.assertNotIn("network_flow", empty_workflow["evidence_provenance"])
+        self.assertNotIn("endpoint_telemetry", empty_workflow["evidence_provenance"])
+        self.assertNotIn("security_event_context", empty_workflow["evidence_provenance"])
+        self.assertEqual(investigation_context_from_alert(empty_workflow).evidence, ())
+
+        zero_false_event = normalize_event({
+            "record_id": "zero-1",
+            "Destination Port": "0",
+            "SYN Flag Count": "0",
+        }, source_type="cicids2017")
+        zero_false_with_flag = CanonicalSOCAlert(
+            **{
+                **{
+                    field: getattr(zero_false_event, field)
+                    for field in zero_false_event.__dataclass_fields__
+                },
+                "endpoint_telemetry": {"is_elevated": False},
+                "field_provenance": {
+                    **zero_false_event.field_provenance,
+                    "endpoint_telemetry.is_elevated": {
+                        "source_field": "is_elevated",
+                        "source_type": "generic_edr_json",
+                        "transformation": "source field preserved",
+                    },
+                },
+            }
+        )
+        zf_workflow = zero_false_with_flag.to_workflow_alert()
+        self.assertIn("network_flow", zf_workflow["evidence_provenance"])
+        self.assertIn("endpoint_telemetry", zf_workflow["evidence_provenance"])
+        zf_context = investigation_context_from_alert(zf_workflow)
+        zf_by_path = {
+            item.provenance.get("field_path"): item.value
+            for item in zf_context.evidence
+        }
+        self.assertEqual(zf_by_path["service.destination_port"], 0)
+        self.assertEqual(zf_by_path["tcp_flags.syn"], 0)
+        self.assertIs(zf_by_path["endpoint_events.is_elevated"], False)
+
+    def test_remapped_cicids_and_scalar_endpoint_provenance_preserved_without_invention(self):
+        event = normalize_event({
+            "record_id": "prov-1",
+            "Destination Port": "443",
+            "Flow Duration": "1200",
+            "Flow Bytes/s": "512.5",
+            "SYN Flag Count": "2",
+            "Flow IAT Mean": "300",
+            "Packet Length Mean": "64",
+            "Init_Win_bytes_forward": "8192",
+        }, source_type="cicids2017")
+        workflow = event.to_workflow_alert()
+        context = investigation_context_from_alert(workflow)
+        by_path = {
+            item.provenance.get("field_path"): item.provenance.get("field_provenance", {})
+            for item in context.evidence
+        }
+        expected_sources = {
+            "service.destination_port": "Destination Port",
+            "flow.duration": "Flow Duration",
+            "traffic.bytes_per_second": "Flow Bytes/s",
+            "tcp_flags.syn": "SYN Flag Count",
+            "timing.flow_iat_mean": "Flow IAT Mean",
+            "packet_characteristics.packet_length_mean": "Packet Length Mean",
+            "connection.init_window_forward": "Init_Win_bytes_forward",
+        }
+        for path, original_col in expected_sources.items():
+            self.assertEqual(by_path[path]["source_field"], original_col, path)
+            self.assertEqual(by_path[path]["source_type"], "cicids2017", path)
+
+        scalar_edr = CanonicalSOCAlert(
+            ingestion_id="edr-scalar-prov",
+            source_type="generic_edr_json",
+            endpoint_telemetry={"command_line": "whoami", "blocked": False},
+            field_provenance={
+                "endpoint_telemetry.command_line": {
+                    "source_field": "cmdLine",
+                    "source_type": "generic_edr_json",
+                    "transformation": "mapped",
+                },
+            },
+        )
+        edr_workflow = scalar_edr.to_workflow_alert()
+        edr_context = investigation_context_from_alert(edr_workflow)
+        edr_by_path = {
+            item.provenance.get("field_path"): item.provenance.get("field_provenance", {})
+            for item in edr_context.evidence
+        }
+        self.assertEqual(edr_by_path["command_line.value"]["source_field"], "cmdLine")
+        self.assertEqual(edr_by_path["command_line.value"]["transformation"], "mapped")
+        # Blocked lacks an explicit entry in field_provenance; provenance is not invented.
+        self.assertEqual(
+            edr_by_path["endpoint_events.blocked"]["source_field"],
+            "endpoint_events.blocked",
+        )
+        self.assertEqual(
+            edr_by_path["endpoint_events.blocked"]["transformation"],
+            "source field preserved",
+        )
 
 
 if __name__ == "__main__":

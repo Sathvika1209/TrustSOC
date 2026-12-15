@@ -228,6 +228,20 @@ class ReviewService:
             )
             if duplicate is not None:
                 return self.get_review(decision_id, now=now)
+            self._required_review(decision_id)
+            target = self.store.get_analyst(analyst_id)
+            if target is None or not target["enabled"] or target["role"] not in {
+                "reviewer", "review_manager", "admin",
+            }:
+                raise ReviewError("Assigned identity must be an enabled reviewer.")
+        self.process_time_events(now=now)
+        with self.store.transaction():
+            duplicate = self._replay(
+                idempotency_key, actor["analyst_id"],
+                expected_payload={"operation": "assign", "assigned_analyst_id": analyst_id},
+            )
+            if duplicate is not None:
+                return self._required_review(decision_id)
             review = self._required_review(decision_id)
             target = self.store.get_analyst(analyst_id)
             if target is None or not target["enabled"] or target["role"] not in {
@@ -297,6 +311,15 @@ class ReviewService:
                 expected_payload={"operation": "claim", "assigned_analyst_id": actor["analyst_id"]},
             )
             if duplicate is not None:
+                return self.get_review(decision_id, now=now)
+            self._required_review(decision_id)
+        self.process_time_events(now=now)
+        with self.store.transaction():
+            duplicate = self._replay(
+                idempotency_key, actor["analyst_id"],
+                expected_payload={"operation": "claim", "assigned_analyst_id": actor["analyst_id"]},
+            )
+            if duplicate is not None:
                 return self._required_review(decision_id)
             review = self._required_review(decision_id)
             if review["status"] not in {ReviewState.PENDING.value, ReviewState.EXPIRED.value}:
@@ -341,6 +364,17 @@ class ReviewService:
                 expected_payload={"operation": "start"},
             )
             if duplicate is not None:
+                return self.get_review(decision_id, now=now)
+            review = self._required_review(decision_id)
+            if review["assigned_analyst_id"] != actor["analyst_id"]:
+                raise ReviewAuthorizationError("Only the assigned analyst can start this review.")
+        self.process_time_events(now=now)
+        with self.store.transaction():
+            duplicate = self._replay(
+                idempotency_key, actor["analyst_id"],
+                expected_payload={"operation": "start"},
+            )
+            if duplicate is not None:
                 return self._required_review(decision_id)
             review = self._required_review(decision_id)
             if review["assigned_analyst_id"] != actor["analyst_id"]:
@@ -371,10 +405,24 @@ class ReviewService:
         if event.decision_id != decision_id:
             raise ReviewError("Feedback decision does not match the review.")
         now = _utc(now)
+        feedback_fingerprint = hashlib.sha256(
+            canonical_json(event.fingerprint_payload()).encode("utf-8")
+        ).hexdigest()
         with self.store.transaction():
-            feedback_fingerprint = hashlib.sha256(
-                canonical_json(event.fingerprint_payload()).encode("utf-8")
-            ).hexdigest()
+            duplicate = self._replay(
+                event.idempotency_key, actor["analyst_id"],
+                expected_payload={
+                    "operation": "feedback",
+                    "feedback_fingerprint": feedback_fingerprint,
+                },
+            )
+            if duplicate is not None:
+                return self.get_review(decision_id, now=now), None
+            review = self._required_review(decision_id)
+            if review["assigned_analyst_id"] != actor["analyst_id"]:
+                raise ReviewAuthorizationError("Only the assigned analyst can submit a review decision.")
+        self.process_time_events(now=now)
+        with self.store.transaction():
             duplicate = self._replay(
                 event.idempotency_key, actor["analyst_id"],
                 expected_payload={
@@ -430,6 +478,34 @@ class ReviewService:
             self.store.update_review(decision_id, review)
             return review, receipt
 
+    def submit_optional_feedback(
+        self,
+        decision_id: str,
+        actor: Mapping[str, Any],
+        event: AnalystFeedbackEvent,
+    ) -> tuple[dict[str, Any], FeedbackReceipt]:
+        """Record validated feedback when no mandatory review is required."""
+        _require_role(actor, {"reviewer", "review_manager", "admin"})
+        if event.analyst_id != actor["analyst_id"]:
+            raise ReviewAuthorizationError(
+                "Feedback identity must match the authenticated analyst."
+            )
+        if event.decision_id != decision_id:
+            raise ReviewError("Feedback decision does not match the review.")
+        with self.store.transaction():
+            review = self.store.get_review(decision_id)
+            if review is None:
+                raise ReviewError("Review does not exist.")
+            if (
+                review["required"]
+                or review["status"] != ReviewState.NOT_REQUIRED.value
+            ):
+                raise ReviewError(
+                    "Review feedback must follow the assigned review lifecycle."
+                )
+            receipt = FeedbackService(self.store).record_feedback(event)
+            return review, receipt
+
     def history(self, decision_id: str) -> tuple[dict[str, Any], ...]:
         if self.store.get_review(decision_id) is None:
             raise ReviewError("Review does not exist.")
@@ -459,7 +535,7 @@ class ReviewService:
                 if due_at and now >= due_at:
                         self._notify_review_contacts(
                             review, event="review_overdue",
-                            dedupe_key=f"review-overdue:{review['decision_id']}",
+                            dedupe_key=f"review-overdue:{review['decision_id']}:{review.get('due_at')}",
                             payload={"investigation_id": review["investigation_id"],
                                      "due_at": review["due_at"]}, now=now,
                         )
@@ -468,19 +544,19 @@ class ReviewService:
                         self._transition(
                             review, ReviewState.EXPIRED, actor_id=None,
                             event_type="review_expired",
-                            idempotency_key=f"review-expired:{review['decision_id']}",
+                            idempotency_key=f"review-expired:{review['decision_id']}:{review.get('expires_at')}",
                             payload={"expires_at": review["expires_at"]}, now=now,
                         )
                     self._notify_review_contacts(
                         review, event="review_expired",
-                        dedupe_key=f"review-expired:{review['decision_id']}:notification",
+                        dedupe_key=f"review-expired:{review['decision_id']}:{review.get('expires_at')}:notification",
                         payload={"investigation_id": review["investigation_id"],
                                  "expires_at": review["expires_at"]}, now=now,
                     )
                 elif expires_at and expires_at - now <= timedelta(hours=self.expiring_notice_hours):
                     self._notify_review_contacts(
                         review, event="review_expiring",
-                        dedupe_key=f"review-expiring:{review['decision_id']}",
+                        dedupe_key=f"review-expiring:{review['decision_id']}:{review.get('expires_at')}",
                         payload={"investigation_id": review["investigation_id"],
                                  "expires_at": review["expires_at"]}, now=now,
                     )

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import tempfile
 from typing import Any
+from uuid import uuid4
 
 from ingestion.models import remove_ground_truth
 
@@ -122,13 +125,130 @@ def join_offline_labels(
                         + "\n"
                     )
                     joined_count += 1
+                destination.flush()
+                os.fsync(destination.fileno())
             connection.commit()
         finally:
             connection.close()
 
         if joined_count == 0:
             raise ValueError("Prediction file contains no records to evaluate.")
-        # Hard-link publication is exclusive: an existing output is never replaced.
-        os.link(staged_output, output)
-        staged_output.unlink()
+        _publish_exclusive(staged_output, output)
     return joined_count
+
+
+def _publish_temp_exclusively(temp_output: Path, output: Path) -> None:
+    """Atomically publish a completed staging file without overwriting output."""
+    try:
+        os.link(temp_output, output)
+    except FileExistsError:
+        raise
+    except OSError as error:
+        if error.errno not in {
+            errno.EACCES,
+            errno.EPERM,
+            errno.EXDEV,
+            errno.ENOTSUP,
+        } and not isinstance(error, PermissionError):
+            raise
+        if os.name == "nt":
+            # On Windows, os.rename invokes MoveFileExW without overwrite flags,
+            # making the completed file visible atomically while raising FileExistsError
+            # if output already exists.
+            os.rename(temp_output, output)
+            return
+        raise OSError(
+            error.errno or errno.ENOTSUP,
+            "Cannot guarantee atomic exclusive publication without "
+            f"hard-link support on this filesystem: {output}",
+        ) from error
+    else:
+        temp_output.unlink(missing_ok=True)
+
+
+def _exclusive_copy_publish(staged_output: Path, output: Path) -> None:
+    """Copy staged output to a private temp file and publish atomically."""
+    if os.name not in {"posix", "nt"}:
+        raise OSError(
+            errno.ENOTSUP,
+            "Atomic exclusive publication is only supported on POSIX and Windows.",
+        )
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    temp_output = output.parent / f".{output.name}.publish-{uuid4().hex}.tmp"
+    descriptor = os.open(temp_output, flags, 0o600)
+    handle = None
+    try:
+        handle = os.fdopen(descriptor, "wb")
+        with staged_output.open("rb") as source:
+            shutil.copyfileobj(source, handle)
+        handle.flush()
+        os.fsync(handle.fileno())
+        handle.close()
+        _publish_temp_exclusively(temp_output, output)
+    except BaseException:
+        if handle is None:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+        elif not handle.closed:
+            try:
+                handle.close()
+            except OSError:
+                pass
+        temp_output.unlink(missing_ok=True)
+        raise
+    staged_output.unlink(missing_ok=True)
+
+
+def _publish_exclusive(staged_output: Path, output: Path) -> None:
+    """Publish staged output exclusively across POSIX and Windows hosts."""
+    if os.name == "posix":
+        try:
+            os.link(staged_output, output)
+        except FileExistsError:
+            raise
+        except OSError as error:
+            if error.errno in {
+                errno.EACCES,
+                errno.EPERM,
+                errno.EXDEV,
+                errno.ENOTSUP,
+            } or isinstance(error, PermissionError):
+                raise OSError(
+                    error.errno or errno.ENOTSUP,
+                    "Cannot guarantee atomic exclusive publication without "
+                    f"hard-link support on this filesystem: {output}",
+                ) from error
+            raise
+        else:
+            staged_output.unlink(missing_ok=True)
+            return
+    elif os.name == "nt":
+        try:
+            os.link(staged_output, output)
+        except FileExistsError:
+            raise
+        except OSError as error:
+            if error.errno not in {
+                errno.EACCES,
+                errno.EPERM,
+                errno.EXDEV,
+                errno.ENOTSUP,
+            } and not isinstance(error, PermissionError):
+                raise
+            _exclusive_copy_publish(staged_output, output)
+        else:
+            staged_output.unlink(missing_ok=True)
+            return
+    else:
+        raise OSError(
+            errno.ENOTSUP,
+            "Atomic exclusive publication is only supported on POSIX and Windows.",
+        )

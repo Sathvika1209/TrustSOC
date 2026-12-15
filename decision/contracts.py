@@ -65,6 +65,7 @@ _EVIDENCE_CATEGORIES = {
     "process_tree": "endpoint_telemetry",
     "command_line": "endpoint_telemetry",
     "endpoint_events": "endpoint_telemetry",
+    "endpoint": "endpoint_telemetry",
     "user": "identity_telemetry",
     "account": "identity_telemetry",
     "authentication_events": "identity_telemetry",
@@ -77,6 +78,7 @@ _EVIDENCE_CATEGORIES = {
     "rule_name": "security_event_context",
     "detection_reason": "security_event_context",
     "source_alert": "security_event_context",
+    "security_event_context": "security_event_context",
 }
 
 
@@ -736,6 +738,53 @@ class AgentReport:
         }
 
 
+def _canonical_data_quality(
+    alert: Mapping[str, Any],
+    provenance: Mapping[str, Any],
+) -> tuple[list[str], list[str]]:
+    data_quality = alert.get("data_quality")
+    if not isinstance(data_quality, Mapping):
+        canonical_event = provenance.get("canonical_event")
+        data_quality = (
+            canonical_event.get("data_quality")
+            if isinstance(canonical_event, Mapping)
+            else None
+        )
+    if not isinstance(data_quality, Mapping):
+        return [], []
+
+    missing: list[str] = []
+    limitations: list[str] = []
+    for field_name in data_quality.get("missing_fields", ()):
+        if isinstance(field_name, str) and field_name.strip():
+            missing.append(f"missing_field:{field_name.strip()}")
+    for field_name in data_quality.get("invalid_fields", ()):
+        if isinstance(field_name, str) and field_name.strip():
+            cleaned = field_name.strip()
+            missing.append(f"invalid_field:{cleaned}")
+            limitations.append(
+                f"Canonical field {cleaned!r} failed validation and was not "
+                "treated as an observed fact."
+            )
+    for warning in data_quality.get("warnings", ()):
+        if not isinstance(warning, Mapping):
+            continue
+        code = warning.get("code")
+        field_name = warning.get("field")
+        message = warning.get("message")
+        severity = warning.get("severity") or "warning"
+        if (
+            isinstance(code, str) and code.strip()
+            and isinstance(field_name, str) and field_name.strip()
+            and isinstance(message, str) and message.strip()
+        ):
+            limitations.append(
+                f"Ingestion {severity} ({code.strip()}) on "
+                f"{field_name.strip()}: {message.strip()}"
+            )
+    return missing, limitations
+
+
 def investigation_context_from_alert(
     alert: Mapping[str, Any],
     missing_information: Sequence[str] = (),
@@ -758,14 +807,25 @@ def investigation_context_from_alert(
         missing_information=excluded_information,
         limitations=limitations,
     )
+    quality_missing, quality_limitations = _canonical_data_quality(
+        sanitized_alert, provenance
+    )
     context_missing = _string_tuple(missing_information, "missing_information")
-    combined_missing = tuple(dict.fromkeys((*context_missing, *excluded_information)))
+    combined_missing = tuple(dict.fromkeys((
+        *context_missing,
+        *excluded_information,
+        *quality_missing,
+    )))
+    combined_limitations = tuple(dict.fromkeys((
+        *limitations,
+        *quality_limitations,
+    )))
     return InvestigationContext(
         investigation_id=str(investigation_id),
         alert_id=str(alert.get("alert_id") or investigation_id),
         evidence=evidence,
         missing_information=combined_missing,
-        limitations=tuple(limitations),
+        limitations=combined_limitations,
         provenance=provenance,
     )
 

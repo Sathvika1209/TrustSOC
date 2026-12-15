@@ -320,6 +320,243 @@ class ReviewLifecycleTests(unittest.TestCase):
         )
         self.assertEqual(still_assigned["status"], ReviewState.ASSIGNED.value)
 
+    def test_optional_feedback_allowed_for_not_required_without_changing_review_state(self):
+        evidence = EvidenceItem(
+            evidence_id="ev-optional",
+            kind=EvidenceKind.OBSERVED,
+            value={"event": "corroborated"},
+            source_id="source:siem",
+            source_name="SIEM",
+            provenance={"category": "security_event_context", "field_path": "event_type",
+                        "source": {"status": "observed", "value": "source:siem"}},
+            relevance="Observed event.",
+        )
+        other_evidence = EvidenceItem(
+            evidence_id="ev-optional-2",
+            kind=EvidenceKind.OBSERVED,
+            value={"process": "cmd.exe"},
+            source_id="source:edr",
+            source_name="EDR",
+            provenance={"category": "endpoint_telemetry", "field_path": "process.name",
+                        "source": {"status": "observed", "value": "source:edr"}},
+            relevance="Observed process.",
+        )
+        risk_evidence = tuple(
+            EvidenceItem(
+                evidence_id=f"risk-{dim}",
+                kind=EvidenceKind.OBSERVED,
+                value=1,
+                source_id=f"source:risk-{dim}",
+                source_name="Risk input",
+                provenance={"category": "security_event_context", "field_path": f"risk.{dim}",
+                            "source": {"status": "observed", "value": f"source:risk-{dim}"}},
+                relevance="Low risk rating.",
+            )
+            for dim in ("severity", "likelihood", "impact")
+        )
+        threat = AgentReport(
+            investigation_id="inv-optional",
+            agent_id="threat_intelligence",
+            agent_version="1.0.0",
+            timestamp=NOW,
+            status=ReportStatus.COMPLETED,
+            findings=(AgentFinding(
+                finding_id="claim-a",
+                statement="Corroborated test claim.",
+                status=FindingStatus.SUPPORTED,
+                evidence_ids=(evidence.evidence_id,),
+                attributes={"decision_target": "threat_activity", "claim_id": "c-1"},
+            ),),
+            evidence=(evidence,),
+        )
+        context_report = AgentReport(
+            investigation_id="inv-optional",
+            agent_id="context_analysis",
+            agent_version="1.0.0",
+            timestamp=NOW,
+            status=ReportStatus.COMPLETED,
+            findings=(AgentFinding(
+                finding_id="claim-b",
+                statement="Corroborated test claim.",
+                status=FindingStatus.SUPPORTED,
+                evidence_ids=(other_evidence.evidence_id,),
+                attributes={"decision_target": "threat_activity", "claim_id": "c-1"},
+            ),),
+            evidence=(other_evidence,),
+        )
+        risk = AgentReport(
+            investigation_id="inv-optional",
+            agent_id="risk_assessment",
+            agent_version="1.0.0",
+            timestamp=NOW,
+            status=ReportStatus.COMPLETED,
+            findings=tuple(
+                AgentFinding(
+                    finding_id=f"risk-{dim}",
+                    statement=f"Low {dim}.",
+                    status=FindingStatus.SUPPORTED,
+                    evidence_ids=(item.evidence_id,),
+                )
+                for dim, item in zip(("severity", "likelihood", "impact"), risk_evidence)
+            ),
+            evidence=risk_evidence,
+            metadata={"risk_assessment": {
+                "dimensions": {
+                    dim: {"status": "assessed", "rating": 1, "evidence_ids": [item.evidence_id]}
+                    for dim, item in zip(("severity", "likelihood", "impact"), risk_evidence)
+                },
+                "risk_index": 1,
+                "risk_index_method": "severity * likelihood * impact",
+                "priority": "low",
+                "risk_index_interpretation": "uncalibrated_ordinal_index",
+            }},
+        )
+        context = InvestigationContext(investigation_id="inv-optional", alert_id="inv-optional")
+        decision = DecisionIntelligenceAgent().decide(
+            context, (threat, context_report, risk), timestamp=NOW,
+        )
+        record = DecisionAuditRecord(
+            decision_id="not-required-decision",
+            created_at=NOW,
+            context=context,
+            source_reports=(threat, context_report, risk),
+            decision_report=decision,
+        )
+        self.feedback_service.record_decision(record)
+        review = self.service.ensure_review(record, now=NOW)
+        self.assertFalse(review["required"])
+        self.assertEqual(review["status"], ReviewState.NOT_REQUIRED.value)
+
+        assessment = FindingAssessment(
+            agent_id="threat_intelligence",
+            report_fingerprint=report_fingerprint(threat),
+            finding_id="claim-a",
+            disposition=FindingDisposition.UPHELD,
+            evaluation_basis=EvaluationBasis.FACTUAL_ACCURACY,
+            rationale="Corroborated.",
+            evidence_ids=(evidence.evidence_id,),
+        )
+        event = feedback_for(
+            record, "reviewer-a", Action.APPROVE, "optional-feedback-1", assessment=assessment,
+        )
+        with self.assertRaisesRegex(ReviewError, "does not require human review"):
+            self.service.submit_feedback(record.decision_id, self.reviewer, event, now=NOW)
+
+        updated_review, receipt = self.service.submit_optional_feedback(
+            record.decision_id, self.reviewer, event,
+        )
+        self.assertEqual(updated_review["status"], ReviewState.NOT_REQUIRED.value)
+        self.assertEqual(receipt.feedback_id, "optional-feedback-1")
+        self.assertFalse(receipt.duplicate)
+        self.assertEqual(receipt.updated_agents, ("threat_intelligence",))
+        self.assertEqual(
+            self.feedback_service.get_reliability_state("threat_intelligence").eligible_event_count,
+            1,
+        )
+
+        replay_review, replay_receipt = self.service.submit_optional_feedback(
+            record.decision_id, self.reviewer, event,
+        )
+        self.assertEqual(replay_review["status"], ReviewState.NOT_REQUIRED.value)
+        self.assertTrue(replay_receipt.duplicate)
+        self.assertEqual(replay_receipt.feedback_id, "optional-feedback-1")
+        self.assertEqual(replay_receipt.updated_agents, ())
+        self.assertEqual(
+            self.feedback_service.get_reliability_state("threat_intelligence").eligible_event_count,
+            1,
+        )
+
+        correction_event = AnalystFeedbackEvent(
+            feedback_id="optional-feedback-correction",
+            idempotency_key="key:optional-feedback-correction",
+            decision_id=record.decision_id,
+            analyst_id="reviewer-a",
+            recorded_at=NOW,
+            action=Action.MODIFY,
+            rationale="Corrected voluntary assessment.",
+            selected_action="retain_for_monitoring",
+            finding_assessments=(FindingAssessment(
+                agent_id="threat_intelligence",
+                report_fingerprint=report_fingerprint(threat),
+                finding_id="claim-a",
+                disposition=FindingDisposition.OVERTURNED,
+                evaluation_basis=EvaluationBasis.FACTUAL_ACCURACY,
+                rationale="Superseded voluntary assessment.",
+                evidence_ids=(evidence.evidence_id,),
+            ),),
+            supersedes_feedback_id="optional-feedback-1",
+            revision=1,
+        )
+        corrected_review, corrected_receipt = self.service.submit_optional_feedback(
+            record.decision_id, self.reviewer, correction_event,
+        )
+        self.assertEqual(corrected_review["status"], ReviewState.NOT_REQUIRED.value)
+        self.assertFalse(corrected_receipt.duplicate)
+        self.assertEqual(corrected_receipt.feedback_id, correction_event.feedback_id)
+        stored_events = self.store.list_feedback_events(record.decision_id)
+        self.assertEqual(len(stored_events), 2)
+        self.assertEqual(
+            stored_events[0]["superseded_by_feedback_id"],
+            correction_event.feedback_id,
+        )
+
+        required_record, _ = self.persist("must-follow-lifecycle")
+        required_event = feedback_for(required_record, "reviewer-a", Action.REJECT, "bypass-attempt")
+        with self.assertRaisesRegex(ReviewError, "assigned review lifecycle"):
+            self.service.submit_optional_feedback(
+                required_record.decision_id, self.reviewer, required_event,
+            )
+
+    def test_expiry_is_processed_before_mutating_operations_without_intervening_get(self):
+        assigned_rec, _ = self.persist("expire-before-start")
+        self.service.assign(
+            assigned_rec.decision_id, self.manager, "reviewer-a", "assign:exp-start", now=NOW,
+        )
+        with self.assertRaisesRegex(ReviewError, "not in a startable state"):
+            self.service.start(
+                assigned_rec.decision_id, self.reviewer, "start:after-expiry",
+                now=NOW + timedelta(hours=72),
+            )
+        self.assertEqual(
+            self.store.get_review(assigned_rec.decision_id)["status"],
+            ReviewState.EXPIRED.value,
+        )
+
+        in_review_rec, _ = self.persist("expire-before-submit")
+        self.service.assign(
+            in_review_rec.decision_id, self.manager, "reviewer-b", "assign:exp-submit", now=NOW,
+        )
+        self.service.start(
+            in_review_rec.decision_id, self.other_reviewer, "start:exp-submit", now=NOW,
+        )
+        late_event = feedback_for(in_review_rec, "reviewer-b", Action.APPROVE, "submit:after-expiry")
+        with self.assertRaisesRegex(ReviewError, "must be in progress"):
+            self.service.submit_feedback(
+                in_review_rec.decision_id, self.other_reviewer, late_event,
+                now=NOW + timedelta(hours=72),
+            )
+        self.assertEqual(
+            self.store.get_review(in_review_rec.decision_id)["status"],
+            ReviewState.EXPIRED.value,
+        )
+
+        claim_rec, _ = self.persist("expire-before-claim")
+        self.service.assign(
+            claim_rec.decision_id, self.manager, "reviewer-a", "assign:exp-claim", now=NOW,
+        )
+        claimed = self.service.claim(
+            claim_rec.decision_id, self.other_reviewer, "claim:after-expiry",
+            now=NOW + timedelta(hours=72),
+        )
+        self.assertEqual(claimed["status"], ReviewState.ASSIGNED.value)
+        self.assertEqual(claimed["assigned_analyst_id"], "reviewer-b")
+        events = self.service.history(claim_rec.decision_id)
+        self.assertEqual([item["event"] for item in events[-2:]], ["review_expired", "review_claimed"])
+
+        self.service.process_time_events(now=NOW + timedelta(hours=145))
+        re_expired = self.store.get_review(claim_rec.decision_id)
+        self.assertEqual(re_expired["status"], ReviewState.EXPIRED.value)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

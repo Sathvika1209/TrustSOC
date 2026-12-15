@@ -1,7 +1,8 @@
 """Focused tests for the TrustSOC local FastAPI workflow."""
 
-import json
 import base64
+from datetime import datetime, timedelta, timezone
+import json
 import sys
 import tempfile
 import unittest
@@ -16,8 +17,19 @@ from agents.context_analysis import ContextAnalysisAgent  # noqa: E402
 from agents.decision_intelligence import DecisionIntelligenceAgent  # noqa: E402
 from agents.risk_assessment import RiskAssessmentAgent  # noqa: E402
 from api.main import create_app  # noqa: E402
+from decision.contracts import (  # noqa: E402
+    AgentFinding,
+    AgentReport,
+    EvidenceItem,
+    EvidenceKind,
+    FindingStatus,
+    InvestigationContext,
+    ReportStatus,
+)
 from decision.provenance import build_sample_provenance  # noqa: E402
-from feedback.models import report_fingerprint  # noqa: E402
+from feedback.models import DecisionAuditRecord, report_fingerprint  # noqa: E402
+from feedback.reviews import ReviewService  # noqa: E402
+from feedback.service import FeedbackService  # noqa: E402
 from feedback.store import FeedbackStore  # noqa: E402
 from scripts.run_trustsoc import run_full_workflow  # noqa: E402
 
@@ -558,6 +570,299 @@ class TrustSOCAPITests(unittest.TestCase):
             "OFFLINE_GROUND_TRUTH",
             json.dumps(self.received_alerts[-1]),
         )
+
+    def test_get_decisions_and_review_detail_process_expired_reviews_before_response(self):
+        decision = self.submit_alert("API-EXPIRY-1").json()
+        decision_id = decision["decision_id"]
+        past = (datetime.now(timezone.utc) - timedelta(hours=100)).isoformat().replace("+00:00", "Z")
+        past_due = (datetime.now(timezone.utc) - timedelta(hours=80)).isoformat().replace("+00:00", "Z")
+        store = FeedbackStore(self.database_path)
+        try:
+            review = store.get_review(decision_id)
+            review["due_at"] = past_due
+            review["expires_at"] = past
+            with store.transaction():
+                store.update_review(decision_id, review)
+        finally:
+            store.close()
+
+        listing = self.client.get("/decisions")
+        self.assertEqual(listing.status_code, 200)
+        summary = next(
+            item for item in listing.json()["decisions"]
+            if item["decision_id"] == decision_id
+        )
+        self.assertEqual(summary["review_status"], "EXPIRED")
+
+        decision_two = self.submit_alert("API-EXPIRY-2").json()
+        decision_two_id = decision_two["decision_id"]
+        store = FeedbackStore(self.database_path)
+        try:
+            review_two = store.get_review(decision_two_id)
+            review_two["due_at"] = past_due
+            review_two["expires_at"] = past
+            with store.transaction():
+                store.update_review(decision_two_id, review_two)
+        finally:
+            store.close()
+
+        detail = self.manager_client.get(f"/reviews/{decision_two_id}")
+        self.assertEqual(detail.status_code, 200)
+        self.assertEqual(detail.json()["review"]["status"], "EXPIRED")
+        self.assertEqual(detail.json()["decision"]["review_status"]["status"], "EXPIRED")
+        self.assertEqual(detail.json()["history"][-1]["to_state"], "EXPIRED")
+
+    def test_not_required_decision_allows_authenticated_feedback_endpoint_not_review_decision(self):
+        now = datetime.now(timezone.utc)
+        ev_a = EvidenceItem(
+            evidence_id="nr-ev-a",
+            kind=EvidenceKind.OBSERVED,
+            value={"event": "corroborated"},
+            source_id="siem-a",
+            source_name="SIEM",
+            provenance={"category": "security_event_context", "field_path": "event_type",
+                        "source": {"status": "observed", "value": "siem-a"}},
+            relevance="Observed event.",
+        )
+        ev_b = EvidenceItem(
+            evidence_id="nr-ev-b",
+            kind=EvidenceKind.OBSERVED,
+            value={"process": "cmd.exe"},
+            source_id="edr-b",
+            source_name="EDR",
+            provenance={"category": "endpoint_telemetry", "field_path": "process.name",
+                        "source": {"status": "observed", "value": "edr-b"}},
+            relevance="Observed process.",
+        )
+        risk_evs = tuple(
+            EvidenceItem(
+                evidence_id=f"nr-risk-{dim}",
+                kind=EvidenceKind.OBSERVED,
+                value=1,
+                source_id=f"risk-{dim}",
+                source_name="Risk",
+                provenance={"category": "security_event_context", "field_path": f"risk.{dim}",
+                            "source": {"status": "observed", "value": f"risk-{dim}"}},
+                relevance="Low risk.",
+            )
+            for dim in ("severity", "likelihood", "impact")
+        )
+        threat = AgentReport(
+            investigation_id="NR-1",
+            agent_id="threat_intelligence",
+            agent_version="1.0.0",
+            timestamp=now,
+            status=ReportStatus.COMPLETED,
+            findings=(AgentFinding(
+                finding_id="nr-claim-a",
+                statement="Corroborated synthetic claim.",
+                status=FindingStatus.SUPPORTED,
+                evidence_ids=(ev_a.evidence_id,),
+                attributes={"decision_target": "threat_activity", "claim_id": "nr-c1"},
+            ),),
+            evidence=(ev_a,),
+        )
+        context_report = AgentReport(
+            investigation_id="NR-1",
+            agent_id="context_analysis",
+            agent_version="1.0.0",
+            timestamp=now,
+            status=ReportStatus.COMPLETED,
+            findings=(AgentFinding(
+                finding_id="nr-claim-b",
+                statement="Corroborated synthetic claim.",
+                status=FindingStatus.SUPPORTED,
+                evidence_ids=(ev_b.evidence_id,),
+                attributes={"decision_target": "threat_activity", "claim_id": "nr-c1"},
+            ),),
+            evidence=(ev_b,),
+        )
+        risk = AgentReport(
+            investigation_id="NR-1",
+            agent_id="risk_assessment",
+            agent_version="1.0.0",
+            timestamp=now,
+            status=ReportStatus.COMPLETED,
+            findings=tuple(
+                AgentFinding(
+                    finding_id=f"risk-{dim}",
+                    statement=f"Low {dim}.",
+                    status=FindingStatus.SUPPORTED,
+                    evidence_ids=(item.evidence_id,),
+                )
+                for dim, item in zip(("severity", "likelihood", "impact"), risk_evs)
+            ),
+            evidence=risk_evs,
+            metadata={"risk_assessment": {
+                "dimensions": {
+                    dim: {"status": "assessed", "rating": 1, "evidence_ids": [item.evidence_id]}
+                    for dim, item in zip(("severity", "likelihood", "impact"), risk_evs)
+                },
+                "risk_index": 1,
+                "risk_index_method": "severity * likelihood * impact",
+                "priority": "low",
+                "risk_index_interpretation": "uncalibrated_ordinal_index",
+            }},
+        )
+        context = InvestigationContext(investigation_id="NR-1", alert_id="NR-1")
+        decision = DecisionIntelligenceAgent().decide(
+            context, (threat, context_report, risk), timestamp=now,
+        )
+        record = DecisionAuditRecord(
+            decision_id="not-required-api",
+            created_at=now,
+            context=context,
+            source_reports=(threat, context_report, risk),
+            decision_report=decision,
+        )
+        store = FeedbackStore(self.database_path)
+        try:
+            FeedbackService(store).record_decision(record)
+            ReviewService(store).ensure_review(record, now=now)
+        finally:
+            store.close()
+
+        payload = {
+            "feedback_id": "nr-feedback-1",
+            "idempotency_key": "nr-feedback-key-1",
+            "analyst_id": "analyst-1",
+            "action": "approve",
+            "rationale": "Voluntary post-decision audit.",
+            "selected_action": "analyst_review_assessment",
+            "finding_assessments": [{
+                "agent_id": "threat_intelligence",
+                "report_fingerprint": report_fingerprint(threat),
+                "finding_id": "nr-claim-a",
+                "disposition": "upheld",
+                "evaluation_basis": "factual_accuracy",
+                "rationale": "Verified.",
+                "evidence_ids": [ev_a.evidence_id],
+            }],
+        }
+        review_endpoint = self.client.post("/reviews/not-required-api/decision", json=payload)
+        self.assertEqual(review_endpoint.status_code, 409)
+
+        feedback_endpoint = self.client.post("/decisions/not-required-api/feedback", json=payload)
+        self.assertEqual(feedback_endpoint.status_code, 201, feedback_endpoint.text)
+        self.assertEqual(feedback_endpoint.json()["review_status"], "NOT_REQUIRED")
+        self.assertEqual(feedback_endpoint.json()["feedback_id"], "nr-feedback-1")
+        self.assertEqual(feedback_endpoint.json()["duplicate"], False)
+        self.assertEqual(feedback_endpoint.json()["updated_agents"], ["threat_intelligence"])
+
+        replay_endpoint = self.client.post("/decisions/not-required-api/feedback", json=payload)
+        self.assertEqual(replay_endpoint.status_code, 200, replay_endpoint.text)
+        self.assertEqual(replay_endpoint.json()["review_status"], "NOT_REQUIRED")
+        self.assertEqual(replay_endpoint.json()["feedback_id"], "nr-feedback-1")
+        self.assertEqual(replay_endpoint.json()["duplicate"], True)
+        self.assertEqual(replay_endpoint.json()["updated_agents"], [])
+
+        correction_payload = {
+            **payload,
+            "feedback_id": "nr-feedback-2",
+            "idempotency_key": "nr-feedback-key-2",
+            "action": "modify",
+            "rationale": "Corrected voluntary audit.",
+            "selected_action": "monitor_endpoint",
+            "supersedes_feedback_id": "nr-feedback-1",
+            "revision": 1,
+            "finding_assessments": [{
+                **payload["finding_assessments"][0],
+                "disposition": "overturned",
+                "rationale": "Updated after context review.",
+            }],
+        }
+        correction_review_endpoint = self.client.post(
+            "/reviews/not-required-api/decision", json=correction_payload,
+        )
+        self.assertEqual(correction_review_endpoint.status_code, 409)
+
+        correction_endpoint = self.client.post(
+            "/decisions/not-required-api/feedback", json=correction_payload,
+        )
+        self.assertEqual(correction_endpoint.status_code, 201, correction_endpoint.text)
+        self.assertEqual(correction_endpoint.json()["review_status"], "NOT_REQUIRED")
+        self.assertEqual(correction_endpoint.json()["feedback_id"], "nr-feedback-2")
+        self.assertEqual(correction_endpoint.json()["duplicate"], False)
+
+        fetched = self.client.get("/decisions/not-required-api").json()
+        self.assertEqual(fetched["review_status"]["status"], "NOT_REQUIRED")
+        self.assertEqual(fetched["review_status"]["latest_feedback_id"], "nr-feedback-2")
+
+    def test_expired_reviews_are_enforced_on_mutations_without_intervening_get(self):
+        assigned_decision_id = self.submit_alert("API-MUTATE-EXPIRED-1").json()["decision_id"]
+        in_review_decision_id = self.submit_alert("API-MUTATE-EXPIRED-2").json()["decision_id"]
+        claim_decision_id = self.submit_alert("API-MUTATE-EXPIRED-3").json()["decision_id"]
+
+        for idx, decision_id in enumerate(
+            (assigned_decision_id, in_review_decision_id, claim_decision_id), start=1
+        ):
+            assigned = self.manager_client.post(
+                f"/reviews/{decision_id}/assign",
+                json={"analyst_id": "analyst-1", "idempotency_key": f"exp-assign-{idx}"},
+            )
+            self.assertEqual(assigned.status_code, 200)
+        started = self.client.post(
+            f"/reviews/{in_review_decision_id}/start",
+            json={"idempotency_key": "exp-start-2"},
+        )
+        self.assertEqual(started.status_code, 200)
+
+        past = (datetime.now(timezone.utc) - timedelta(hours=100)).isoformat().replace("+00:00", "Z")
+        past_due = (datetime.now(timezone.utc) - timedelta(hours=80)).isoformat().replace("+00:00", "Z")
+        store = FeedbackStore(self.database_path)
+        try:
+            for decision_id in (assigned_decision_id, in_review_decision_id, claim_decision_id):
+                review = store.get_review(decision_id)
+                review["due_at"] = past_due
+                review["expires_at"] = past
+                with store.transaction():
+                    store.update_review(decision_id, review)
+        finally:
+            store.close()
+
+        start_after_expiry = self.client.post(
+            f"/reviews/{assigned_decision_id}/start",
+            json={"idempotency_key": "exp-start-late"},
+        )
+        self.assertEqual(start_after_expiry.status_code, 409)
+
+        store = FeedbackStore(self.database_path)
+        try:
+            record = store.get_decision(in_review_decision_id)
+        finally:
+            store.close()
+        ti_report = next(
+            item for item in record.source_reports if item.agent_id == "threat_intelligence"
+        )
+        finding = ti_report.findings[0]
+        decision_after_expiry = self.client.post(
+            f"/reviews/{in_review_decision_id}/decision",
+            json={
+                "feedback_id": "exp-decision-feedback",
+                "idempotency_key": "exp-decision-key",
+                "analyst_id": "analyst-1",
+                "action": "approve",
+                "rationale": "Attempt after expiry.",
+                "selected_action": "retain_for_monitoring",
+                "finding_assessments": [{
+                    "agent_id": "threat_intelligence",
+                    "report_fingerprint": report_fingerprint(ti_report),
+                    "finding_id": finding.finding_id,
+                    "disposition": "upheld",
+                    "evaluation_basis": "factual_accuracy",
+                    "rationale": "Checked.",
+                    "evidence_ids": list(finding.evidence_ids),
+                }],
+            },
+        )
+        self.assertEqual(decision_after_expiry.status_code, 409)
+
+        claim_after_expiry = self.client.post(
+            f"/reviews/{claim_decision_id}/claim",
+            json={"idempotency_key": "exp-claim-3"},
+        )
+        self.assertEqual(claim_after_expiry.status_code, 200, claim_after_expiry.text)
+        self.assertEqual(claim_after_expiry.json()["review"]["status"], "ASSIGNED")
 
 
 if __name__ == "__main__":

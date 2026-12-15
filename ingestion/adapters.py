@@ -867,6 +867,7 @@ class GenericEDRJSONAdapter:
         user = data.get("user") if isinstance(data.get("user"), Mapping) else {
             "name": data.get("username") or data.get("user_name")
         } if data.get("username") or data.get("user_name") else {}
+        evidence_references = find("evidence_references", "evidence_refs", "references")
         return _base_normalize(
             data,
             source_type=self.source_type,
@@ -885,12 +886,14 @@ class GenericEDRJSONAdapter:
             detection_name=data.get("detection_name") or data.get("rule_name"),
             rule_id=data.get("rule_id"),
             description=data.get("description") or data.get("message"),
+            evidence_references=evidence_references[1],
             source_fields={
                 name: pair[0] for name, pair in {
                     "event_id": event_id,
                     "event_timestamp": timestamp,
                     "source_ip": source_ip,
                     "host": (find("hostname", "host_name", "device_name")[0], host_name[1]),
+                    "evidence_references": evidence_references,
                 }.items() if pair[0]
             },
             known_fields={
@@ -904,7 +907,7 @@ class GenericEDRJSONAdapter:
                 "os", "user", "username", "user_name", "source_system",
                 "vendor", "event_type", "event_action", "severity",
                 "detection_name", "rule_name", "rule_id", "description",
-                "message",
+                "message", "evidence_references", "evidence_refs", "references",
             },
         )
 

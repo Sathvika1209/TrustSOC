@@ -21,7 +21,11 @@ from retrieval_artifacts import (
     MODEL_NAME,
     build_or_reuse_index,
 )
-from decision.provenance import build_sample_provenance, copy_provenance
+from decision.provenance import (
+    build_sample_provenance,
+    copy_provenance,
+    scrub_label_keys,
+)
 
 MITRE_DOCS_PATH = SHARED_DOCS_PATH
 
@@ -194,14 +198,14 @@ def build_retrieval_query(alert):
             return {}
         if not isinstance(value, Mapping):
             raise TypeError(f"Alert field '{name}' must be a mapping.")
-        return value
+        return scrub_label_keys(value)
 
     def clean_value(value):
         if _is_missing(value):
             return None
         if isinstance(value, Mapping):
             cleaned = {}
-            for key, item in value.items():
+            for key, item in scrub_label_keys(value).items():
                 cleaned_item = clean_value(item)
                 if cleaned_item is not None and not _is_missing(cleaned_item):
                     cleaned[key] = cleaned_item
@@ -221,41 +225,94 @@ def build_retrieval_query(alert):
     flags = section("tcp_flags")
     timing = section("timing")
     packet = section("packet_characteristics")
+    connection = section("connection")
+
+    known_flow_keys = {
+        "duration",
+        "forward_packets",
+        "backward_packets",
+        "forward_bytes",
+        "backward_bytes",
+        "source_port",
+        "protocol",
+        "source_ip",
+        "destination_ip",
+    }
+    known_traffic_keys = {"bytes_per_second", "packets_per_second"}
+    extra_flow = {
+        key: value for key, value in flow.items() if key not in known_flow_keys
+    }
+    extra_traffic = {
+        key: value
+        for key, value in traffic.items()
+        if key not in known_traffic_keys
+    }
 
     fields = [
         ("Destination port", service.get("destination_port")),
+        ("Source port", flow.get("source_port")),
+        ("Protocol", flow.get("protocol")),
         ("Flow duration", flow.get("duration")),
         ("Forward packets", flow.get("forward_packets")),
         ("Backward packets", flow.get("backward_packets")),
         ("Forward bytes", flow.get("forward_bytes")),
         ("Backward bytes", flow.get("backward_bytes")),
+        ("Additional flow telemetry", extra_flow),
         ("Bytes per second", traffic.get("bytes_per_second")),
         ("Packets per second", traffic.get("packets_per_second")),
+        ("Additional traffic telemetry", extra_traffic),
         ("TCP flags", flags),
         ("Packet characteristics", packet),
         ("Flow timing", timing),
+        ("Connection telemetry", connection),
+        ("Process", alert.get("process")),
+        ("Process tree", alert.get("process_tree")),
+        ("Command line", alert.get("command_line")),
+        ("Endpoint events", alert.get("endpoint_events")),
+        ("Endpoint", alert.get("endpoint")),
+        ("User", alert.get("user")),
+        ("Account", alert.get("account")),
+        ("Authentication events", alert.get("authentication_events")),
+        ("Asset", alert.get("asset")),
+        ("Software", alert.get("software")),
+        ("Software version", alert.get("software_version")),
+        ("CVE ID", alert.get("cve_id")),
+        ("Affected product", alert.get("affected_product")),
+        ("Security event context", alert.get("security_event_context")),
+        ("Event type", alert.get("event_type")),
+        ("Rule name", alert.get("rule_name")),
+        ("Detection reason", alert.get("detection_reason")),
+        ("Source alert", alert.get("source_alert")),
     ]
     observations = [
         f"{label}: {cleaned}"
         for label, value in fields
         if (cleaned := clean_value(value)) is not None
     ]
-    observed_text = "\n".join(observations) or "No usable telemetry supplied."
+    if not observations:
+        observed_text = "No usable telemetry or event context supplied."
+    else:
+        source_meta = []
+        if not _is_missing(alert.get("source_type")):
+            source_meta.append(f"Source format: {alert.get('source_type')}")
+        if not _is_missing(alert.get("source_system")):
+            source_meta.append(f"Source system: {alert.get('source_system')}")
+        observed_text = "\n".join([*source_meta, *observations])
 
     return f"""
 Retrieve MITRE ATT&CK reference documents for investigating this
-network-flow alert.
+security alert.
 
-Observed telemetry:
+Observed telemetry and event context:
 {observed_text}
 
-Focus on techniques whose documented behavior can be investigated
-using network traffic or connection-level evidence. Distinguish
-network-observable behavior from techniques requiring endpoint,
-process, identity, or command-line evidence.
+Focus on techniques whose documented behavior is relevant to the
+supplied network, endpoint, identity, asset, or security-event
+context. Distinguish directly observable evidence from techniques
+requiring telemetry that was not supplied.
 
-Do not infer an attack or protocol from the destination port alone.
-Numeric flow statistics are observations, not proof of maliciousness.
+Do not infer an attack or protocol from a destination port or metadata alone.
+Numeric flow statistics and alert metadata are observations, not proof of maliciousness.
 Retrieved documents are candidates, not confirmed findings.
 """ 
 
@@ -263,10 +320,14 @@ Retrieved documents are candidates, not confirmed findings.
 def _is_missing(value):
     if value is None:
         return True
+    if isinstance(value, bool):
+        return False
     if isinstance(value, str):
         return not value.strip()
-    if isinstance(value, (Mapping, list, tuple, set)):
-        return len(value) == 0
+    if isinstance(value, Mapping):
+        return all(_is_missing(item) for item in value.values())
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return all(_is_missing(item) for item in value)
     try:
         missing = pd.isna(value)
     except (TypeError, ValueError):
@@ -278,13 +339,16 @@ def inspect_alert_evidence(alert):
     if not isinstance(alert, Mapping):
         raise TypeError("Alert must be a mapping.")
 
+    cleaned_alert = scrub_label_keys(alert)
+
     evidence_categories = {
         "network_flow": [
             "flow", "traffic", "service", "tcp_flags",
-            "timing", "packet_characteristics"
+            "timing", "packet_characteristics", "connection"
         ],
         "endpoint_telemetry": [
-            "process", "process_tree", "command_line", "endpoint_events"
+            "process", "process_tree", "command_line",
+            "endpoint_events", "endpoint"
         ],
         "identity_telemetry": [
             "user", "account", "authentication_events"
@@ -294,7 +358,8 @@ def inspect_alert_evidence(alert):
             "affected_product", "asset"
         ],
         "security_event_context": [
-            "event_type", "rule_name", "detection_reason", "source_alert"
+            "security_event_context", "event_type", "rule_name",
+            "detection_reason", "source_alert"
         ]
     }
 
@@ -304,7 +369,7 @@ def inspect_alert_evidence(alert):
         present = []
 
         for key in keys:
-            value = alert.get(key)
+            value = cleaned_alert.get(key)
             if not _is_missing(value):
                 present.append(key)
 

@@ -282,8 +282,8 @@ def _decision_payload(
                 ) < datetime.now(timezone.utc)
             ),
             "latest_feedback_id": (
-                review_record.get("feedback_id") if review_record is not None
-                else latest_feedback["feedback_id"] if latest_feedback else None
+                (review_record.get("feedback_id") if review_record is not None else None)
+                or (latest_feedback["feedback_id"] if latest_feedback else None)
             ),
         },
     }
@@ -607,15 +607,17 @@ def create_app(
         try:
             records, total = store.list_decisions(limit=limit, offset=offset)
             lifecycle = review_service(store)
+            for record in records:
+                lifecycle.ensure_review(record)
+            lifecycle.process_time_events()
             summaries = []
             for record in records:
-                review = lifecycle.ensure_review(record)
+                review = store.get_review(record.decision_id)
                 summaries.append(_decision_summary(
                     record,
                     store.list_feedback_events(record.decision_id),
                     review,
                 ))
-            lifecycle.process_time_events()
         except ValueError as error:
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -691,8 +693,15 @@ def create_app(
                     detail="Decision must exist before feedback is submitted.",
                 )
             lifecycle = review_service(store)
-            lifecycle.ensure_review(record)
-            review, receipt = lifecycle.submit_feedback(decision_id, actor, event)
+            review = lifecycle.ensure_review(record)
+            if review["required"]:
+                review, receipt = lifecycle.submit_feedback(
+                    decision_id, actor, event
+                )
+            else:
+                review, receipt = lifecycle.submit_optional_feedback(
+                    decision_id, actor, event
+                )
         except ReviewAuthorizationError as error:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN, detail=str(error)
@@ -720,7 +729,11 @@ def create_app(
                 else status.HTTP_201_CREATED
             ),
             content={
-                "feedback_id": review.get("feedback_id"),
+                "feedback_id": (
+                    receipt.feedback_id
+                    if receipt is not None
+                    else review.get("feedback_id")
+                ),
                 "duplicate": receipt.duplicate if receipt else True,
                 "updated_agents": list(receipt.updated_agents) if receipt else [],
                 "review_status": review["status"],
@@ -813,14 +826,18 @@ def create_app(
             if record is None:
                 raise HTTPException(status_code=404, detail="Decision does not exist.")
             lifecycle = review_service(store)
-            review = lifecycle.ensure_review(record)
+            lifecycle.ensure_review(record)
+            review = lifecycle.get_review(decision_id)
             if actor["role"] not in {"review_manager", "admin"} and review["assigned_analyst_id"] not in {None, actor["analyst_id"]}:
                 raise HTTPException(status_code=403, detail="This review is assigned to another analyst.")
             feedback_events = store.list_feedback_events(decision_id)
+            history = lifecycle.history(decision_id)
             return {
                 "review": review,
-                "decision": _decision_payload(record, feedback_events, review),
-                "history": list(lifecycle.history(decision_id)),
+                "decision": _decision_payload(
+                    record, feedback_events, review, history
+                ),
+                "history": list(history),
             }
         except ValueError as error:
             raise HTTPException(status_code=500, detail="Review details failed integrity verification.") from error
@@ -909,7 +926,9 @@ def create_app(
                 raise HTTPException(status_code=404, detail="Decision does not exist.")
             lifecycle = review_service(store)
             lifecycle.ensure_review(record)
-            review, receipt = lifecycle.submit_feedback(decision_id, actor, event)
+            review, receipt = lifecycle.submit_feedback(
+                decision_id, actor, event
+            )
         except ReviewAuthorizationError as error:
             raise HTTPException(status_code=403, detail=str(error)) from error
         except IdempotencyConflictError as error:
@@ -934,7 +953,9 @@ def create_app(
     ) -> dict[str, Any]:
         store = FeedbackStore(app.state.database_path)
         try:
-            notifications = review_service(store).notifications(actor["analyst_id"])
+            lifecycle = review_service(store)
+            lifecycle.process_time_events()
+            notifications = lifecycle.notifications(actor["analyst_id"])
         finally:
             store.close()
         return {"notifications": list(notifications)}
