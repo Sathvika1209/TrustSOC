@@ -18,6 +18,7 @@ from ingestion.models import (
     CanonicalSOCAlert,
     NormalizationIssue,
     NormalizedSeverity,
+    normalize_cve_values,
     normalize_severity,
     remove_ground_truth,
 )
@@ -254,7 +255,7 @@ def _base_normalize(
         "event_id", "timestamp", "event_type", "severity", "source_ip",
         "destination_ip", "source_port", "destination_port", "protocol",
         "host", "endpoint", "user", "detection_name", "signature",
-        "rule_id", "description",
+        "rule_id", "description", "evidence_provenance",
     }
     known_fields = known_fields or set()
     unknown = tuple(
@@ -297,6 +298,42 @@ def _base_normalize(
                     "source_field": leaf_path.removeprefix(
                         f"{container_name}."
                     ),
+                    "source_type": source_type,
+                    "transformation": "source field preserved",
+                }
+    for context_key in ("software", "software_version", "cve_id", "affected_product"):
+        if context_key not in payload:
+            continue
+        raw_val = payload.get(context_key)
+        if context_key == "cve_id":
+            cleaned_cve, had_invalid = normalize_cve_values(raw_val)
+            if had_invalid:
+                if "cve_id" not in invalid_fields:
+                    invalid_fields.append("cve_id")
+                issues.append(NormalizationIssue(
+                    "invalid_cve_id",
+                    "cve_id",
+                    "CVE identifier failed format validation and was not treated as an observed fact.",
+                ))
+            if cleaned_cve is not None:
+                for leaf_path in _leaf_paths(cleaned_cve, "cve_id"):
+                    provenance[leaf_path] = {
+                        "source_field": "cve_id",
+                        "source_type": source_type,
+                        "transformation": "normalized" if isinstance(raw_val, str) and raw_val.strip() != cleaned_cve else "source field preserved",
+                    }
+        elif isinstance(raw_val, bool):
+            if context_key not in invalid_fields:
+                invalid_fields.append(context_key)
+            issues.append(NormalizationIssue(
+                f"invalid_{context_key}",
+                context_key,
+                f"Field {context_key!r} failed validation and was not treated as an observed fact.",
+            ))
+        elif raw_val not in (None, ""):
+            for leaf_path in _leaf_paths(raw_val, context_key):
+                provenance[leaf_path] = {
+                    "source_field": leaf_path,
                     "source_type": source_type,
                     "transformation": "source field preserved",
                 }
@@ -391,6 +428,7 @@ class GenericSIEMJSONAdapter:
             "rulename", "description", "message", "signature",
             "network_telemetry", "endpoint_telemetry", "source_type",
             "source_system", "event_category", "event_type", "category", "type",
+            "cveid", "affectedproduct", "software", "softwareversion",
         }
         if not any(_key(key) in relevant for key in data):
             raise AdapterError(
@@ -454,7 +492,12 @@ class GenericSIEMJSONAdapter:
             source_fields=source_fields,
             known_fields=set(self._MAP) | {
                 alias for aliases in self._MAP.values() for alias in aliases
-            } | {"source", "destination", "host", "endpoint", "user"},
+            } | {
+                "source", "destination", "host", "endpoint", "user", "asset",
+                "account", "authentication_events", "software", "software_version",
+                "cve_id", "affected_product", "rule_name", "detection_reason",
+                "source_alert", "security_event_context",
+            },
         )
 
 
@@ -908,6 +951,8 @@ class GenericEDRJSONAdapter:
                 "vendor", "event_type", "event_action", "severity",
                 "detection_name", "rule_name", "rule_id", "description",
                 "message", "evidence_references", "evidence_refs", "references",
+                "asset", "account", "authentication_events", "software",
+                "software_version", "cve_id", "affected_product",
             },
         )
 

@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from enum import Enum
 import json
 import math
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -231,6 +232,66 @@ def _provenance_classification(
     return kind, str(source_value), field_provenance
 
 
+_CVE_PATTERN = re.compile(r"^CVE-\d{4}-\d{4,}$", re.IGNORECASE)
+_FACTUAL_EVIDENCE_KINDS = frozenset({
+    EvidenceKind.OBSERVED,
+    EvidenceKind.ANALYST_SUPPLIED,
+})
+
+
+def evidence_support_issue(evidence: EvidenceItem) -> dict[str, Any] | None:
+    """Return a provenance consistency issue if factual evidence lacks valid support."""
+    if evidence.kind not in _FACTUAL_EVIDENCE_KINDS:
+        return None
+
+    provenance_parts = [evidence.provenance]
+    for key in ("category_provenance", "field_provenance"):
+        nested = evidence.provenance.get(key)
+        if isinstance(nested, Mapping):
+            provenance_parts.append(nested)
+
+    allowed_kinds = {kind.value for kind in EvidenceKind}
+    declared_kinds = set()
+    source_statuses = set()
+    for provenance in provenance_parts:
+        for key in ("kind", "evidence_kind", "status"):
+            value = provenance.get(key)
+            if isinstance(value, str) and value in allowed_kinds:
+                declared_kinds.add(value)
+        availability = provenance.get("availability")
+        if isinstance(availability, str) and availability in (
+            allowed_kinds | {"unavailable", "not_supplied"}
+        ):
+            declared_kinds.add(availability)
+        source = provenance.get("source")
+        if isinstance(source, Mapping):
+            status = source.get("status")
+            if isinstance(status, str) and status.strip():
+                source_statuses.add(status)
+
+    expected_kind = evidence.kind.value
+    if source_statuses != {expected_kind} or (
+        declared_kinds and declared_kinds != {expected_kind}
+    ):
+        return {
+            "code": (
+                "missing_provenance_source_status"
+                if not source_statuses
+                else "evidence_kind_provenance_mismatch"
+            ),
+            "provenance_source_statuses": sorted(source_statuses),
+        }
+    return None
+
+
+def is_factual_evidence_eligible(evidence: EvidenceItem) -> bool:
+    """Return True only when evidence is factual and consistently backed by provenance."""
+    return (
+        evidence.kind in _FACTUAL_EVIDENCE_KINDS
+        and evidence_support_issue(evidence) is None
+    )
+
+
 def _flatten_alert_values(
     alert: Mapping[str, Any],
     *,
@@ -254,13 +315,70 @@ def _flatten_alert_values(
                     continue
                 visit(child, group, path + (str(key),))
             return
-        if isinstance(value, (list, tuple)):
-            normalized = [_json_safe(item) for item in value if not _is_missing(item)]
-            if not normalized:
-                return
-            evidence_value = normalized
+        if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+            normalized = [_json_safe(scrub_label_keys(item)) if isinstance(item, Mapping) else _json_safe(item) for item in value if not _is_missing(item)]
+            if group == "cve_id":
+                valid_cves = [
+                    item.strip().upper()
+                    for item in normalized
+                    if isinstance(item, str) and _CVE_PATTERN.fullmatch(item.strip())
+                ]
+                if len(valid_cves) != len(normalized):
+                    field_path = ".".join(path)
+                    if missing_information is not None and f"invalid_field:{field_path}" not in missing_information:
+                        missing_information.append(f"invalid_field:{field_path}")
+                    if limitations is not None:
+                        limitation = (
+                            f"Field {field_path!r} contained an invalid CVE identifier and was not treated as an observed fact."
+                        )
+                        if limitation not in limitations:
+                            limitations.append(limitation)
+                if not valid_cves:
+                    return
+                evidence_value = valid_cves
+            else:
+                if group in {"software_version", "affected_product"}:
+                    filtered = [item for item in normalized if not isinstance(item, bool)]
+                    if len(filtered) != len(normalized) and limitations is not None:
+                        field_path = ".".join(path)
+                        limitation = (
+                            f"Field {field_path!r} contained a non-descriptive boolean value that was excluded."
+                        )
+                        if limitation not in limitations:
+                            limitations.append(limitation)
+                        if missing_information is not None and f"invalid_field:{field_path}" not in missing_information:
+                            missing_information.append(f"invalid_field:{field_path}")
+                    normalized = filtered
+                if not normalized:
+                    return
+                evidence_value = normalized
         else:
-            evidence_value = _json_safe(value)
+            if group == "cve_id":
+                if not isinstance(value, str) or not _CVE_PATTERN.fullmatch(value.strip()):
+                    field_path = ".".join(path)
+                    if missing_information is not None and f"invalid_field:{field_path}" not in missing_information:
+                        missing_information.append(f"invalid_field:{field_path}")
+                    if limitations is not None:
+                        limitation = (
+                            f"Field {field_path!r} failed CVE format validation and was not treated as an observed fact."
+                        )
+                        if limitation not in limitations:
+                            limitations.append(limitation)
+                    return
+                evidence_value = value.strip().upper()
+            elif group in {"software", "software_version", "affected_product"} and isinstance(value, bool):
+                field_path = ".".join(path)
+                if missing_information is not None and f"invalid_field:{field_path}" not in missing_information:
+                    missing_information.append(f"invalid_field:{field_path}")
+                if limitations is not None:
+                    limitation = (
+                        f"Field {field_path!r} failed validation and was not treated as an observed fact."
+                    )
+                    if limitation not in limitations:
+                        limitations.append(limitation)
+                return
+            else:
+                evidence_value = _json_safe(value)
 
         category = _EVIDENCE_CATEGORIES.get(group)
         if category is None:
@@ -318,7 +436,7 @@ def _flatten_alert_values(
         ))
 
     for group, value in alert.items():
-        if group in _EVIDENCE_CATEGORIES and isinstance(value, Mapping):
+        if group in _EVIDENCE_CATEGORIES:
             visit(value, group, (group,))
     return tuple(items)
 
@@ -918,6 +1036,53 @@ def adapt_legacy_threat_intel_report(
         report.get("limitations", ()), "limitations"
     )
     limitations = list(dict.fromkeys((*context.limitations, *raw_limitations)))
+    eligible_context_ids = {
+        item.evidence_id
+        for item in context.evidence
+        if is_factual_evidence_eligible(item)
+    }
+    raw_claims = report.get("threat_claims", ())
+    if raw_claims is None:
+        raw_claims = ()
+    if not isinstance(raw_claims, Sequence) or isinstance(raw_claims, (str, bytes)):
+        raise TypeError("threat_claims must be a sequence.")
+    for claim_index, claim in enumerate(raw_claims):
+        if not isinstance(claim, Mapping):
+            raise TypeError("Each threat claim must be a mapping.")
+        try:
+            claim_status = FindingStatus(claim.get("status"))
+        except (TypeError, ValueError):
+            claim_status = None
+        if claim_status not in {FindingStatus.SUPPORTED, FindingStatus.REFUTED}:
+            limitations.append(
+                "Legacy threat claim was ignored because its status is not supported or refuted."
+            )
+            continue
+        raw_ev_ids = claim.get("evidence_ids", ())
+        if isinstance(raw_ev_ids, (str, bytes)) or not isinstance(raw_ev_ids, Sequence):
+            limitations.append("Legacy threat claim was ignored because evidence_ids is invalid.")
+            continue
+        cited_ids = tuple(
+            eid for eid in raw_ev_ids
+            if isinstance(eid, str) and eid in eligible_context_ids
+        )
+        if not cited_ids or len(cited_ids) != len(raw_ev_ids):
+            limitations.append(
+                "Legacy threat claim was ignored because it cited missing or provenance-ineligible evidence."
+            )
+            continue
+        claim_finding_id = str(claim.get("finding_id") or f"threat-activity-{claim_index}")
+        claim_statement = str(claim.get("statement") or "Evidence-backed threat-activity claim.")
+        claim_attrs: dict[str, Any] = {"decision_target": "threat_activity"}
+        if isinstance(claim.get("claim_id"), str) and claim["claim_id"].strip():
+            claim_attrs["claim_id"] = claim["claim_id"].strip()
+        findings.append(AgentFinding(
+            finding_id=claim_finding_id,
+            statement=claim_statement,
+            status=claim_status,
+            evidence_ids=tuple(dict.fromkeys(cited_ids)),
+            attributes=claim_attrs,
+        ))
     if raw_status != status.value:
         limitations.append(
             f"Legacy agent status {raw_status!r} was not recognized; "
@@ -943,6 +1108,7 @@ def adapt_legacy_threat_intel_report(
         "evidence_provenance",
         "missing_context",
         "mitre_candidates",
+        "threat_claims",
         "conflicts",
         "limitations",
     }

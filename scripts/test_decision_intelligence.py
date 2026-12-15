@@ -1282,6 +1282,183 @@ class DecisionIntelligenceTests(unittest.TestCase):
             str(first.metadata["decision"]["context_provenance"]),
         )
 
+    def test_fix5_partial_risk_dimensions_retained_without_fabricated_priority(self):
+        from agents.risk_assessment import RiskAssessmentAgent
+
+        sev_ev = EvidenceItem(
+            evidence_id="observed-sev-high",
+            kind=EvidenceKind.OBSERVED,
+            value="high",
+            source_id="sensor-siem",
+            source_name="SIEM",
+            provenance={
+                "category": "security_event_context",
+                "field_path": "security_event_context.severity",
+                "source": {"status": "observed", "value": "sensor-siem"},
+            },
+            relevance="Observed alert severity.",
+        )
+        context = InvestigationContext(investigation_id="ALERT-1", evidence=(sev_ev,))
+        partial_risk = RiskAssessmentAgent().assess(context, (), timestamp=NOW)
+        self.assertEqual(partial_risk.status, ReportStatus.PARTIAL)
+
+        result = self.agent.decide(
+            context,
+            (
+                candidate_report(),
+                partial_risk,
+                make_report("context_analysis", status=ReportStatus.COMPLETED),
+            ),
+            timestamp=NOW,
+        )
+        priority = result.metadata["decision"]["investigation_priority"]
+        self.assertEqual(priority["priority"], "unassessed")
+        self.assertIsNone(priority["risk_index"])
+        self.assertEqual(priority["dimensions"]["severity"]["status"], "assessed")
+        self.assertEqual(priority["dimensions"]["severity"]["rating"], 4)
+        self.assertEqual(priority["dimensions"]["severity"]["evidence_ids"], [sev_ev.evidence_id])
+        self.assertEqual(priority["dimensions"]["likelihood"]["status"], "unassessed")
+        self.assertEqual(priority["dimensions"]["impact"]["status"], "unassessed")
+        self.assertFalse(any(
+            finding.finding_id == "decision-risk-priority"
+            for finding in result.findings
+        ))
+
+    def test_fix6_source_independence_and_corroboration_safeguards(self):
+        # 2. Two agents reading different fields from one source do not create independence.
+        field_a = evidence(
+            "evt:det", "PowerShell rule", category="security_event_context",
+            field_path="security_event_context.detection_name", source_id="evt-1",
+        )
+        field_b = evidence(
+            "evt:proc", "powershell.exe", category="endpoint_telemetry",
+            field_path="process.name", source_id="evt-1",
+        )
+        single_ctx = InvestigationContext(investigation_id="ALERT-1", evidence=(field_a, field_b))
+        rep_ti = make_report(
+            "threat_intelligence",
+            evidence_items=(field_a,),
+            findings=(threat_claim("threat_intelligence", "c-ti", field_a.evidence_id, FindingStatus.SUPPORTED, claim_id="threat_activity:detection"),),
+            status=ReportStatus.COMPLETED,
+        )
+        rep_ctx = make_report(
+            "context_analysis",
+            evidence_items=(field_b,),
+            findings=(threat_claim("context_analysis", "c-ctx", field_b.evidence_id, FindingStatus.SUPPORTED, claim_id="threat_activity:detection"),),
+            status=ReportStatus.COMPLETED,
+        )
+        single_res = self.agent.decide(
+            single_ctx,
+            (rep_ti, rep_ctx, make_report("risk_assessment", status=ReportStatus.COMPLETED)),
+            timestamp=NOW,
+        ).metadata["decision"]
+        self.assertEqual(single_res["confidence_assessment"]["independent_source_count"], 1)
+        self.assertEqual(single_res["confidence_assessment"]["level"], "low")
+
+        # 3 & 6. Two genuinely distinct valid sources yield high confidence ONLY when no gaps/conflicts exist.
+        distinct_a = evidence(
+            "sensor:a", "PowerShell rule", category="security_event_context",
+            field_path="security_event_context.detection_name", source_id="siem-sensor-a",
+        )
+        distinct_b = evidence(
+            "sensor:b", "powershell.exe", category="endpoint_telemetry",
+            field_path="process.name", source_id="edr-sensor-b",
+        )
+        distinct_ctx = InvestigationContext(investigation_id="ALERT-1", evidence=(distinct_a, distinct_b))
+        rep_ti_2 = make_report(
+            "threat_intelligence",
+            evidence_items=(distinct_a,),
+            findings=(threat_claim("threat_intelligence", "c-ti2", distinct_a.evidence_id, FindingStatus.SUPPORTED, claim_id="threat_activity:detection"),),
+            status=ReportStatus.COMPLETED,
+        )
+        rep_ctx_2 = make_report(
+            "context_analysis",
+            evidence_items=(distinct_b,),
+            findings=(threat_claim("context_analysis", "c-ctx2", distinct_b.evidence_id, FindingStatus.SUPPORTED, claim_id="threat_activity:detection"),),
+            status=ReportStatus.COMPLETED,
+        )
+        full_distinct_res = self.agent.decide(
+            distinct_ctx,
+            (rep_ti_2, rep_ctx_2, make_report("risk_assessment", status=ReportStatus.COMPLETED)),
+            timestamp=NOW,
+        ).metadata["decision"]
+        self.assertEqual(full_distinct_res["confidence_assessment"]["independent_source_count"], 2)
+        self.assertEqual(full_distinct_res["confidence_assessment"]["level"], "high")
+
+        # With missing context information, high confidence remains blocked even with 2 sources.
+        gapped_ctx = InvestigationContext(
+            investigation_id="ALERT-1",
+            evidence=(distinct_a, distinct_b),
+            missing_information=("network: Not observed.",),
+        )
+        gapped_res = self.agent.decide(
+            gapped_ctx,
+            (rep_ti_2, rep_ctx_2, make_report("risk_assessment", status=ReportStatus.COMPLETED)),
+            timestamp=NOW,
+        ).metadata["decision"]
+        self.assertEqual(gapped_res["confidence_assessment"]["independent_source_count"], 2)
+        self.assertEqual(gapped_res["confidence_assessment"]["level"], "insufficient_evidence")
+
+        # 4. Missing/unknown source provenance remains conservative and cannot establish independence.
+        missing_src_analyst = EvidenceItem(
+            evidence_id="analyst-no-src",
+            kind=EvidenceKind.ANALYST_SUPPLIED,
+            value="corroborated",
+            source_id="unknown",
+            source_name="Analyst",
+            provenance={
+                "category": "security_event_context",
+                "field_path": "analyst_note",
+                "source": {"status": "analyst_supplied"},
+            },
+            relevance="Unverified source metadata.",
+        )
+        rep_ctx_bad_src = make_report(
+            "context_analysis",
+            evidence_items=(missing_src_analyst,),
+            findings=(threat_claim("context_analysis", "c-ctx-bad", missing_src_analyst.evidence_id, FindingStatus.SUPPORTED, claim_id="threat_activity:detection"),),
+            status=ReportStatus.COMPLETED,
+        )
+        weak_src_res = self.agent.decide(
+            InvestigationContext(investigation_id="ALERT-1", evidence=(distinct_a, missing_src_analyst)),
+            (rep_ti_2, rep_ctx_bad_src, make_report("risk_assessment", status=ReportStatus.COMPLETED)),
+            timestamp=NOW,
+        ).metadata["decision"]
+        self.assertEqual(weak_src_res["confidence_assessment"]["independent_source_count"], 1)
+        self.assertEqual(weak_src_res["confidence_assessment"]["level"], "low")
+
+        # 5. Retrieved references do not establish source independence.
+        ref = evidence(
+            "mitre:T1059.001", "PowerShell", kind=EvidenceKind.RETRIEVED_REFERENCE,
+            category="threat_intelligence_reference", field_path="technique_id", source_id="mitre-attack-db",
+        )
+        with self.assertRaises(ValueError):
+            AgentReport(
+                investigation_id="ALERT-1",
+                agent_id="context_analysis",
+                agent_version="1.0.0",
+                timestamp=NOW,
+                status=ReportStatus.COMPLETED,
+                findings=(threat_claim("context_analysis", "c-ref", ref.evidence_id, FindingStatus.SUPPORTED, claim_id="threat_activity:detection"),),
+                evidence=(ref,),
+            )
+        ref_candidate = AgentReport(
+            investigation_id="ALERT-1",
+            agent_id="context_analysis",
+            agent_version="1.0.0",
+            timestamp=NOW,
+            status=ReportStatus.COMPLETED,
+            findings=(threat_claim("context_analysis", "c-ref-cand", ref.evidence_id, FindingStatus.CANDIDATE, claim_id="threat_activity:detection"),),
+            evidence=(ref,),
+        )
+        ref_res = self.agent.decide(
+            InvestigationContext(investigation_id="ALERT-1", evidence=(distinct_a, ref)),
+            (rep_ti_2, ref_candidate, make_report("risk_assessment", status=ReportStatus.COMPLETED)),
+            timestamp=NOW,
+        ).metadata["decision"]
+        self.assertEqual(ref_res["confidence_assessment"]["independent_source_count"], 1)
+        self.assertEqual(ref_res["confidence_assessment"]["level"], "low")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

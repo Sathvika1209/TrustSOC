@@ -395,6 +395,153 @@ class RiskAssessmentTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             self.agent.assess(self.context, (object(),), timestamp=NOW)
 
+    def test_fix5_observed_severity_scale_and_partial_dimension_combinations(self):
+        # 1. Severity alone across all documented ordinal levels
+        for sev_label, expected_rating in (
+            ("informational", 1),
+            ("low", 2),
+            ("medium", 3),
+            ("high", 4),
+            ("critical", 5),
+        ):
+            with self.subTest(severity=sev_label):
+                sev_item = EvidenceItem(
+                    evidence_id=f"sec-sev-{sev_label}",
+                    kind=EvidenceKind.OBSERVED,
+                    value=sev_label,
+                    source_id="sensor-1",
+                    source_name="SIEM",
+                    provenance={
+                        "category": "security_event_context",
+                        "field_path": "security_event_context.severity",
+                        "source": {"status": "observed", "value": "sensor-1"},
+                    },
+                    relevance="Observed alert severity.",
+                )
+                ctx = InvestigationContext(investigation_id="ALERT-1", evidence=(sev_item,))
+                res = self.agent.assess(ctx, (), timestamp=NOW)
+                assessment = res.metadata["risk_assessment"]
+                self.assertEqual(res.status, ReportStatus.PARTIAL)
+                self.assertEqual(assessment["dimensions"]["severity"]["status"], "assessed")
+                self.assertEqual(assessment["dimensions"]["severity"]["rating"], expected_rating)
+                self.assertEqual(assessment["dimensions"]["severity"]["evidence_ids"], [sev_item.evidence_id])
+                self.assertEqual(assessment["dimensions"]["likelihood"]["status"], "unassessed")
+                self.assertEqual(assessment["dimensions"]["impact"]["status"], "unassessed")
+                self.assertIsNone(assessment["risk_index"])
+                self.assertEqual(assessment["priority"], "unassessed")
+
+        # 2 & 5. Severity + supported likelihood (missing impact)
+        sev_high = EvidenceItem(
+            evidence_id="sec-sev-high",
+            kind=EvidenceKind.OBSERVED,
+            value="high",
+            source_id="sensor-1",
+            source_name="SIEM",
+            provenance={
+                "category": "security_event_context",
+                "field_path": "security_event_context.severity",
+                "source": {"status": "observed", "value": "sensor-1"},
+            },
+            relevance="Observed alert severity.",
+        )
+        ctx_high = InvestigationContext(investigation_id="ALERT-1", evidence=(sev_high,))
+        lik_rep = rating_report({"likelihood": 4}, (evidence("lik-ev"),))
+        res_no_impact = self.agent.assess(ctx_high, (lik_rep,), timestamp=NOW)
+        self.assertEqual(res_no_impact.status, ReportStatus.PARTIAL)
+        self.assertEqual(res_no_impact.metadata["risk_assessment"]["dimensions"]["severity"]["rating"], 4)
+        self.assertEqual(res_no_impact.metadata["risk_assessment"]["dimensions"]["likelihood"]["rating"], 4)
+        self.assertEqual(res_no_impact.metadata["risk_assessment"]["dimensions"]["impact"]["status"], "unassessed")
+        self.assertEqual(res_no_impact.metadata["risk_assessment"]["priority"], "unassessed")
+
+        # 4. Severity + supported impact (missing likelihood)
+        imp_rep = rating_report({"impact": 5}, (evidence("imp-ev"),))
+        res_no_lik = self.agent.assess(ctx_high, (imp_rep,), timestamp=NOW)
+        self.assertEqual(res_no_lik.status, ReportStatus.PARTIAL)
+        self.assertEqual(res_no_lik.metadata["risk_assessment"]["dimensions"]["severity"]["rating"], 4)
+        self.assertEqual(res_no_lik.metadata["risk_assessment"]["dimensions"]["impact"]["rating"], 5)
+        self.assertEqual(res_no_lik.metadata["risk_assessment"]["dimensions"]["likelihood"]["status"], "unassessed")
+        self.assertEqual(res_no_lik.metadata["risk_assessment"]["priority"], "unassessed")
+
+        # 3. All three supported dimensions (observed severity + likelihood + impact)
+        res_all = self.agent.assess(ctx_high, (lik_rep, imp_rep), timestamp=NOW)
+        self.assertEqual(res_all.status, ReportStatus.COMPLETED)
+        self.assertEqual(res_all.metadata["risk_assessment"]["risk_index"], 80)
+        self.assertEqual(res_all.metadata["risk_assessment"]["priority"], "critical")
+
+    def test_fix5_conflicting_invalid_and_ineligible_severity(self):
+        # 6. Conflicting severity evidence
+        sev_low = EvidenceItem(
+            evidence_id="sev-low",
+            kind=EvidenceKind.OBSERVED,
+            value="low",
+            source_id="sensor-a",
+            source_name="Sensor A",
+            provenance={
+                "category": "security_event_context",
+                "field_path": "security_event_context.severity",
+                "source": {"status": "observed", "value": "sensor-a"},
+            },
+            relevance="Low severity.",
+        )
+        sev_crit = EvidenceItem(
+            evidence_id="sev-crit",
+            kind=EvidenceKind.ANALYST_SUPPLIED,
+            value="critical",
+            source_id="analyst-b",
+            source_name="Analyst B",
+            provenance={
+                "category": "security_event_context",
+                "field_path": "security_event_context.severity",
+                "source": {"status": "analyst_supplied", "value": "analyst-b"},
+            },
+            relevance="Critical severity.",
+        )
+        res_conflict = self.agent.assess(
+            InvestigationContext(investigation_id="ALERT-1", evidence=(sev_low, sev_crit)),
+            (),
+            timestamp=NOW,
+        )
+        self.assertEqual(res_conflict.metadata["risk_assessment"]["dimensions"]["severity"]["status"], "conflicted")
+        self.assertEqual(res_conflict.metadata["risk_assessment"]["dimensions"]["severity"]["competing_ratings"], [2, 5])
+        self.assertEqual(res_conflict.metadata["risk_assessment"]["priority"], "unassessed")
+
+        # 7. Invalid and provenance-ineligible severity
+        sev_bad = EvidenceItem(
+            evidence_id="sev-bad",
+            kind=EvidenceKind.OBSERVED,
+            value="catastrophic",
+            source_id="sensor-a",
+            source_name="Sensor A",
+            provenance={
+                "category": "security_event_context",
+                "field_path": "security_event_context.severity",
+                "source": {"status": "observed", "value": "sensor-a"},
+            },
+            relevance="Invalid severity value.",
+        )
+        sev_mismatched = EvidenceItem(
+            evidence_id="sev-mismatch",
+            kind=EvidenceKind.OBSERVED,
+            value="critical",
+            source_id="sensor-a",
+            source_name="Sensor A",
+            provenance={
+                "category": "security_event_context",
+                "field_path": "security_event_context.severity",
+                "source": {"status": "inferred", "value": "sensor-a"},
+            },
+            relevance="Mismatched provenance severity.",
+        )
+        res_bad = self.agent.assess(
+            InvestigationContext(investigation_id="ALERT-1", evidence=(sev_bad, sev_mismatched)),
+            (),
+            timestamp=NOW,
+        )
+        self.assertEqual(res_bad.status, ReportStatus.INSUFFICIENT_INFORMATION)
+        self.assertEqual(res_bad.metadata["risk_assessment"]["dimensions"]["severity"]["status"], "unassessed")
+        self.assertEqual(res_bad.metadata["risk_assessment"]["priority"], "unassessed")
+        self.assertTrue(any("evidence_kind_provenance_mismatch" in item for item in res_bad.limitations))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

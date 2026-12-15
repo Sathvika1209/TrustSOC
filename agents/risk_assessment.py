@@ -35,6 +35,7 @@ from decision.contracts import (
     FindingStatus,
     InvestigationContext,
     ReportStatus,
+    evidence_support_issue,
 )
 
 
@@ -72,6 +73,18 @@ _PRIORITY_BANDS = (
 _ELIGIBLE_EVIDENCE_KINDS = {
     EvidenceKind.OBSERVED,
     EvidenceKind.ANALYST_SUPPLIED,
+}
+_SEVERITY_ORDINAL_MAP = {
+    "informational": 1,
+    "low": 2,
+    "medium": 3,
+    "moderate": 3,
+    "high": 4,
+    "critical": 5,
+}
+_SEVERITY_FIELD_PATHS = {
+    "security_event_context.severity",
+    "severity",
 }
 
 
@@ -143,7 +156,7 @@ class RiskAssessmentAgent:
         for evidence_id, item in evidence_by_id.items():
             if item.kind not in _ELIGIBLE_EVIDENCE_KINDS:
                 continue
-            issue = DecisionIntelligenceAgent._evidence_support_issue(item)
+            issue = evidence_support_issue(item)
             if issue is None:
                 continue
             ineligible_evidence_ids.add(evidence_id)
@@ -181,6 +194,40 @@ class RiskAssessmentAgent:
         ratings: dict[str, list[tuple[int, tuple[str, ...], str, str]]] = {
             dimension: [] for dimension in _DIMENSIONS
         }
+        for evidence_id, item in evidence_by_id.items():
+            if (
+                item.kind not in _ELIGIBLE_EVIDENCE_KINDS
+                or evidence_id in ineligible_evidence_ids
+            ):
+                continue
+            provenance = (
+                item.provenance if isinstance(item.provenance, Mapping) else {}
+            )
+            if (
+                provenance.get("category") != "security_event_context"
+                or provenance.get("field_path") not in _SEVERITY_FIELD_PATHS
+            ):
+                continue
+            normalized_severity = (
+                item.value.strip().lower()
+                if isinstance(item.value, str)
+                else ""
+            )
+            mapped_rating = _SEVERITY_ORDINAL_MAP.get(normalized_severity)
+            if mapped_rating is None:
+                limitations.append(
+                    f"Observed severity evidence {evidence_id!r} could not "
+                    "be mapped to the 1-5 ordinal scale and was left "
+                    "unassessed."
+                )
+                continue
+            ratings["severity"].append((
+                mapped_rating,
+                (evidence_id,),
+                "observed-severity",
+                self.agent_id,
+            ))
+
         for report_index, report in enumerate(reports):
             if report.status is ReportStatus.FAILED:
                 limitations.append(

@@ -16,6 +16,7 @@ from decision.contracts import (
     FindingStatus,
     InvestigationContext,
     ReportStatus,
+    evidence_support_issue,
 )
 
 
@@ -150,7 +151,7 @@ class ContextAnalysisAgent:
                 EvidenceKind.ANALYST_SUPPLIED,
             }:
                 continue
-            issue = DecisionIntelligenceAgent._evidence_support_issue(item)
+            issue = evidence_support_issue(item)
             if issue is None:
                 continue
             ineligible_evidence_ids.add(evidence_id)
@@ -187,11 +188,27 @@ class ContextAnalysisAgent:
                 )
 
         availability = self._provenance_availability(context.provenance)
+        unclassified_prov = context.provenance.get("unclassified_context")
+        if isinstance(unclassified_prov, Mapping):
+            unclassified_avail = unclassified_prov.get("availability")
+            if isinstance(unclassified_avail, str):
+                availability["unclassified_context"] = unclassified_avail
+        categories_to_evaluate = list(_CONTEXT_CATEGORIES)
+        if (
+            any(grouped["unclassified_context"].values())
+            or ineligible_by_category.get("unclassified_context")
+            or availability.get("unclassified_context") in {
+                "unavailable",
+                "not_supplied",
+            }
+        ):
+            categories_to_evaluate.append("unclassified_context")
+
         findings: list[AgentFinding] = []
         category_details: dict[str, dict[str, Any]] = {}
         any_context_evidence = False
 
-        for category in (*_CONTEXT_CATEGORIES, "unclassified_context"):
+        for category in categories_to_evaluate:
             item_groups = grouped[category]
             observed_ids = item_groups[EvidenceKind.OBSERVED.value]
             analyst_ids = item_groups[EvidenceKind.ANALYST_SUPPLIED.value]
@@ -361,6 +378,16 @@ class ContextAnalysisAgent:
                 "field path was kept unclassified."
             )
 
+        self._append_contextual_threat_claim(
+            findings=findings,
+            reports=reports,
+            report_evidence_maps=report_evidence_maps,
+            evidence_by_id=evidence_by_id,
+            ineligible_evidence_ids=ineligible_evidence_ids,
+            category_details=category_details,
+            conflicts=conflicts,
+        )
+
         missing_information = list(_unique(missing_information))
         conflicts = list(_unique(conflicts))
         limitations = list(_unique(limitations))
@@ -487,3 +514,128 @@ class ContextAnalysisAgent:
             f"{owner} was preserved as {new_id!r}."
         )
         return new_id
+
+    @staticmethod
+    def _append_contextual_threat_claim(
+        *,
+        findings: list[AgentFinding],
+        reports: Sequence[AgentReport],
+        report_evidence_maps: Sequence[Mapping[str, str]],
+        evidence_by_id: Mapping[str, EvidenceItem],
+        ineligible_evidence_ids: set[str],
+        category_details: Mapping[str, Mapping[str, Any]],
+        conflicts: Sequence[str],
+    ) -> None:
+        upstream_supported: list[tuple[AgentFinding, set[str]]] = []
+        for report, evidence_map in zip(reports, report_evidence_maps):
+            if report.status is ReportStatus.FAILED:
+                continue
+            for finding in report.findings:
+                if (
+                    finding.attributes.get("decision_target") == "threat_activity"
+                    and finding.status is FindingStatus.SUPPORTED
+                ):
+                    source_ids = {
+                        evidence_by_id[evidence_map[eid]].source_id
+                        for eid in finding.evidence_ids
+                        if eid in evidence_map
+                        and evidence_map[eid] in evidence_by_id
+                        and evidence_map[eid] not in ineligible_evidence_ids
+                    }
+                    if source_ids:
+                        upstream_supported.append((finding, source_ids))
+
+        benign_dispositions = {
+            "false_positive",
+            "benign",
+            "authorized",
+            "authorized_activity",
+            "expected_maintenance",
+        }
+        str_fields = {
+            "verdict", "disposition", "resolution",
+            "assessment", "status", "classification", "conclusion",
+        }
+        bool_fields = {
+            "allowlisted", "authorized", "authorized_activity",
+            "false_positive", "benign",
+        }
+        contradiction_ids: list[str] = []
+        for evidence_id, item in evidence_by_id.items():
+            if (
+                evidence_id in ineligible_evidence_ids
+                or item.kind not in {EvidenceKind.OBSERVED, EvidenceKind.ANALYST_SUPPLIED}
+            ):
+                continue
+            field_path = item.provenance.get("field_path") or ""
+            leaf = str(field_path).split(".")[-1].casefold()
+            val = item.value
+            if (
+                leaf in str_fields
+                and isinstance(val, str)
+                and val.strip().casefold() in benign_dispositions
+            ) or (leaf in bool_fields and val is True):
+                contradiction_ids.append(evidence_id)
+
+        if contradiction_ids:
+            if upstream_supported:
+                claim_id = upstream_supported[0][0].attributes.get("claim_id") or "threat_activity:detection"
+                findings.append(AgentFinding(
+                    finding_id="context-threat-claim-refuted",
+                    statement=(
+                        "Observed or analyst-supplied contextual evidence explicitly "
+                        "contradicts malicious threat activity for the primary detection claim."
+                    ),
+                    status=FindingStatus.REFUTED,
+                    evidence_ids=_unique(tuple(contradiction_ids)),
+                    attributes={
+                        "decision_target": "threat_activity",
+                        "claim_id": claim_id,
+                        "claim_role": "contextual_refutation",
+                    },
+                ))
+            return
+
+        if not upstream_supported or conflicts:
+            return
+
+        upstream_finding, upstream_sources = upstream_supported[0]
+        claim_id = upstream_finding.attributes.get("claim_id") or "threat_activity:detection"
+        context_factual_ids: list[str] = []
+        for cat in ("endpoint", "identity", "asset", "software", "vulnerability", "security_event_context"):
+            detail = category_details.get(cat, {})
+            context_factual_ids.extend(detail.get("observed_evidence_ids", ()))
+            context_factual_ids.extend(detail.get("analyst_supplied_evidence_ids", ()))
+        context_factual_ids = list(_unique(tuple(context_factual_ids)))
+        if not context_factual_ids:
+            return
+
+        disjoint_ids = [
+            eid for eid in context_factual_ids
+            if evidence_by_id[eid].source_id not in upstream_sources
+        ]
+        if disjoint_ids:
+            chosen_ids = tuple(disjoint_ids)
+        else:
+            has_endpoint_or_identity = bool(
+                category_details.get("endpoint", {}).get("observed_evidence_ids")
+                or category_details.get("endpoint", {}).get("analyst_supplied_evidence_ids")
+                or category_details.get("identity", {}).get("observed_evidence_ids")
+                or category_details.get("identity", {}).get("analyst_supplied_evidence_ids")
+            )
+            if not has_endpoint_or_identity:
+                return
+            chosen_ids = tuple(context_factual_ids)
+
+        findings.append(AgentFinding(
+            finding_id="context-threat-claim-corroborated",
+            statement=upstream_finding.statement,
+            status=FindingStatus.SUPPORTED,
+            evidence_ids=chosen_ids,
+            attributes={
+                "decision_target": "threat_activity",
+                "claim_id": claim_id,
+                "claim_role": "contextual_corroboration",
+                "independent_sources": bool(disjoint_ids),
+            },
+        ))

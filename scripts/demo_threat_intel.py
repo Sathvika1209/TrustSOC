@@ -21,6 +21,11 @@ from retrieval_artifacts import (
     MODEL_NAME,
     build_or_reuse_index,
 )
+from decision.contracts import (
+    evidence_support_issue,
+    investigation_context_from_alert,
+    is_factual_evidence_eligible,
+)
 from decision.provenance import (
     build_sample_provenance,
     copy_provenance,
@@ -188,9 +193,47 @@ def create_soc_alert(row, alert_id, evidence_provenance=None):
 
 
 
-def build_retrieval_query(alert):
+def _eligible_alert_view(alert, context=None):
+    cleaned = scrub_label_keys(alert)
+    provenance = cleaned.get("evidence_provenance")
+    has_provenance = isinstance(provenance, Mapping) and bool(provenance)
+    if context is None and not has_provenance:
+        return cleaned
+
+    resolved_context = context
+    if resolved_context is None:
+        context_input = dict(cleaned)
+        if not context_input.get("investigation_id") and not context_input.get("alert_id"):
+            context_input["alert_id"] = "transient-alert"
+        resolved_context = investigation_context_from_alert(context_input)
+
+    view = {}
+    for meta_key in ("alert_id", "investigation_id", "source_type", "source_system", "evidence_provenance"):
+        if meta_key in cleaned:
+            view[meta_key] = cleaned[meta_key]
+
+    for item in resolved_context.evidence:
+        if not is_factual_evidence_eligible(item):
+            continue
+        field_path = item.provenance.get("field_path")
+        if not isinstance(field_path, str) or not field_path.strip():
+            continue
+        parts = field_path.split(".")
+        target = view
+        for part in parts[:-1]:
+            child = target.get(part)
+            if not isinstance(child, dict):
+                child = {}
+                target[part] = child
+            target = child
+        target[parts[-1]] = item.value
+    return view
+
+
+def build_retrieval_query(alert, *, context=None):
     if not isinstance(alert, Mapping):
         raise TypeError("Alert must be a mapping.")
+    alert = _eligible_alert_view(alert, context=context)
 
     def section(name):
         value = alert.get(name, {})
@@ -335,11 +378,11 @@ def _is_missing(value):
     return isinstance(missing, (bool, np.bool_)) and bool(missing)
 
 
-def inspect_alert_evidence(alert):
+def inspect_alert_evidence(alert, *, context=None):
     if not isinstance(alert, Mapping):
         raise TypeError("Alert must be a mapping.")
 
-    cleaned_alert = scrub_label_keys(alert)
+    cleaned_alert = _eligible_alert_view(alert, context=context)
 
     evidence_categories = {
         "network_flow": [
@@ -475,8 +518,200 @@ def load_detection_evidence():
 
 
 
-def validate_mitre_evidence(alert, evidence, detection_evidence=None):
-    inventory = inspect_alert_evidence(alert)
+_BENIGN_DISPOSITIONS = frozenset({
+    "false_positive",
+    "benign",
+    "authorized",
+    "authorized_activity",
+    "expected_maintenance",
+})
+_CONTRADICTION_STR_FIELDS = frozenset({
+    "verdict",
+    "disposition",
+    "resolution",
+    "assessment",
+    "status",
+    "classification",
+    "conclusion",
+})
+_CONTRADICTION_BOOL_FIELDS = frozenset({
+    "allowlisted",
+    "authorized",
+    "authorized_activity",
+    "false_positive",
+    "benign",
+})
+_NON_TRIVIAL_DATA_COMPONENTS = frozenset({
+    "Process Creation",
+    "Process Metadata",
+    "Process Termination",
+    "Process Access",
+    "Process Modification",
+    "Command Execution",
+    "Script Execution",
+    "OS API Execution",
+    "Module Load",
+    "File Creation",
+    "File Modification",
+    "File Access",
+    "File Metadata",
+    "File Deletion",
+    "Windows Registry Key Modification",
+    "User Account Authentication",
+    "Logon Session Creation",
+    "Logon Session Metadata",
+    "User Account Modification",
+    "Service Creation",
+    "Network Traffic Content",
+    "Application Log Content",
+})
+
+
+def _evidence_index(resolved_context):
+    eligible = [
+        item for item in resolved_context.evidence
+        if is_factual_evidence_eligible(item)
+    ]
+    by_path = {}
+    for item in eligible:
+        field_path = item.provenance.get("field_path")
+        if isinstance(field_path, str) and field_path:
+            by_path.setdefault(field_path, []).append(item)
+    return eligible, by_path
+
+
+def _matching_evidence_ids(eligible, predicate):
+    return [item.evidence_id for item in eligible if predicate(item)]
+
+
+def _component_satisfaction(eligible):
+    def has_prefix(*prefixes):
+        return _matching_evidence_ids(
+            eligible,
+            lambda item: any(
+                (item.provenance.get("field_path") or "").startswith(prefix)
+                for prefix in prefixes
+            ),
+        )
+
+    def has_endpoint_key(*keys):
+        return _matching_evidence_ids(
+            eligible,
+            lambda item: any(
+                (item.provenance.get("field_path") or "").split(".")[-1] in keys
+                for _ in (0,)
+            )
+            and (item.provenance.get("field_path") or "").startswith(
+                ("endpoint_events.", "process.", "process_tree.")
+            ),
+        )
+
+    process_ids = has_prefix("process.", "process_tree.") + has_endpoint_key(
+        "process_name", "process_id", "image_path", "parent_process", "parent_process_name"
+    )
+    command_ids = has_prefix("command_line.") + _matching_evidence_ids(
+        eligible,
+        lambda item: (item.provenance.get("field_path") or "")
+        in {"process.command_line", "endpoint_events.command_line"},
+    )
+    module_ids = has_endpoint_key("module_load", "loaded_modules", "dlls", "module_path")
+    file_ids = has_endpoint_key(
+        "file_creation", "file_modification", "file_access", "file_deletion",
+        "file_hash", "file_path", "image_path", "file_name",
+    )
+    registry_ids = has_endpoint_key("registry", "registry_events", "registry_key")
+    api_ids = has_endpoint_key("api_calls", "os_api", "api_call")
+    auth_ids = has_prefix("authentication_events.")
+    user_ids = has_prefix("user.", "account.") + auth_ids
+    network_flow_ids = has_prefix("flow.", "connection.", "traffic.", "service.")
+    network_content_ids = has_prefix("packet_characteristics.") + _matching_evidence_ids(
+        eligible,
+        lambda item: (item.provenance.get("field_path") or "").startswith(
+            ("endpoint_events.network_content", "endpoint_events.http", "endpoint_events.payload")
+        ),
+    )
+    app_log_ids = _matching_evidence_ids(
+        eligible,
+        lambda item: (item.provenance.get("field_path") or "")
+        in {"security_event_context.description", "source_alert"}
+        or (item.provenance.get("field_path") or "").startswith("source_alert."),
+    )
+
+    return {
+        "Process Creation": process_ids,
+        "Process Metadata": process_ids,
+        "Process Termination": process_ids,
+        "Process Access": process_ids,
+        "Process Modification": process_ids,
+        "Command Execution": command_ids,
+        "Script Execution": command_ids,
+        "OS API Execution": api_ids or (process_ids if command_ids else []),
+        "Module Load": module_ids,
+        "File Creation": file_ids,
+        "File Modification": file_ids,
+        "File Access": file_ids,
+        "File Metadata": file_ids,
+        "File Deletion": file_ids,
+        "Windows Registry Key Modification": registry_ids,
+        "User Account Authentication": auth_ids,
+        "Logon Session Creation": auth_ids,
+        "Logon Session Metadata": auth_ids,
+        "User Account Modification": auth_ids,
+        "User Account Metadata": user_ids,
+        "Network Traffic Flow": network_flow_ids,
+        "Network Connection Creation": network_flow_ids,
+        "Network Traffic Content": network_content_ids,
+        "Application Log Content": app_log_ids,
+    }
+
+
+def _contradiction_evidence_ids(eligible):
+    ids = []
+    for item in eligible:
+        field_path = item.provenance.get("field_path") or ""
+        leaf = field_path.split(".")[-1].casefold()
+        value = item.value
+        if (
+            leaf in _CONTRADICTION_STR_FIELDS
+            and isinstance(value, str)
+            and value.strip().casefold() in _BENIGN_DISPOSITIONS
+        ):
+            ids.append(item.evidence_id)
+        elif leaf in _CONTRADICTION_BOOL_FIELDS and value is True:
+            ids.append(item.evidence_id)
+    return list(dict.fromkeys(ids))
+
+
+def _detection_signal_evidence_ids(eligible):
+    signal_leaves = {
+        "detection_name",
+        "signature",
+        "rule_id",
+        "rule_name",
+        "detection_reason",
+    }
+    ids = []
+    for item in eligible:
+        field_path = item.provenance.get("field_path") or ""
+        category = item.provenance.get("category")
+        leaf = field_path.split(".")[-1]
+        if category == "security_event_context" and leaf in signal_leaves:
+            ids.append(item.evidence_id)
+    return list(dict.fromkeys(ids))
+
+
+def validate_mitre_evidence(alert, evidence, detection_evidence=None, *, context=None):
+    resolved_context = context
+    cleaned = scrub_label_keys(alert)
+    if resolved_context is None:
+        provenance = cleaned.get("evidence_provenance")
+        if isinstance(provenance, Mapping) and provenance:
+            ctx_input = dict(cleaned)
+            if not ctx_input.get("investigation_id") and not ctx_input.get("alert_id"):
+                ctx_input["alert_id"] = "transient-alert"
+            resolved_context = investigation_context_from_alert(ctx_input)
+
+    inventory = inspect_alert_evidence(alert, context=resolved_context)
 
     missing_context = [
         category
@@ -484,7 +719,27 @@ def validate_mitre_evidence(alert, evidence, detection_evidence=None):
         if not details["present"]
     ]
 
+    eligible, _ = (
+        _evidence_index(resolved_context)
+        if resolved_context is not None
+        else ([], {})
+    )
+    component_map = _component_satisfaction(eligible) if eligible else {}
+    detection_ids = _detection_signal_evidence_ids(eligible)
+    contradiction_ids = _contradiction_evidence_ids(eligible)
+    detection_source_ids = {
+        item.source_id for item in eligible if item.evidence_id in detection_ids
+    }
+    contradiction_sources = {
+        item.source_id for item in eligible if item.evidence_id in contradiction_ids
+    }
+    same_source_contradiction = bool(
+        not detection_source_ids or (contradiction_sources & detection_source_ids)
+    )
+    item_by_id = {item.evidence_id: item for item in eligible}
+
     candidates = []
+    all_satisfied_evidence_ids = []
 
     for item in evidence:
         technique_id = item.get("technique_id")
@@ -497,15 +752,64 @@ def validate_mitre_evidence(alert, evidence, detection_evidence=None):
         strategies = detection_record.get("detection_strategies", [])
 
         analytics = []
+        satisfied_analytics = []
+        candidate_satisfied_ids = []
         for strategy in strategies:
             for analytic in strategy.get("analytics", []):
+                log_sources = analytic.get("log_sources", [])
                 analytics.append({
                     "analytic_id": analytic.get("analytic_id"),
                     "name": analytic.get("name"),
                     "description": analytic.get("description", ""),
                     "platforms": analytic.get("platforms", []),
-                    "log_sources": analytic.get("log_sources", []),
+                    "log_sources": log_sources,
                 })
+                required_components = [
+                    ls.get("data_component")
+                    for ls in log_sources
+                    if isinstance(ls, Mapping) and ls.get("data_component")
+                ]
+                if not required_components or not eligible:
+                    continue
+                if not any(
+                    comp in _NON_TRIVIAL_DATA_COMPONENTS
+                    for comp in required_components
+                ):
+                    continue
+                matched_for_analytic = []
+                all_matched = True
+                for comp in required_components:
+                    ids_for_comp = component_map.get(comp, [])
+                    if not ids_for_comp:
+                        all_matched = False
+                        break
+                    matched_for_analytic.extend(ids_for_comp)
+                if all_matched:
+                    satisfied_analytics.append(
+                        analytic.get("name") or analytic.get("analytic_id") or "matched_analytic"
+                    )
+                    candidate_satisfied_ids.extend(matched_for_analytic)
+
+        telemetry_matched = bool(satisfied_analytics)
+        if telemetry_matched and detection_ids and (
+            not contradiction_ids or not same_source_contradiction
+        ):
+            all_satisfied_evidence_ids.extend(candidate_satisfied_ids)
+            applicability = "candidate_telemetry_matched"
+            reason = (
+                "Semantic retrieval returned this candidate and supplied alert "
+                "telemetry satisfies at least one linked detection analytic's "
+                "required data components alongside an explicit detection "
+                "signal; analyst confirmation is still required."
+            )
+        else:
+            applicability = "insufficient_information"
+            reason = (
+                "Semantic retrieval returned this candidate. Its linked "
+                "detection guidance is reference material, not proof that "
+                "the described behavior occurred. The available alert "
+                "does not establish technique applicability."
+            )
 
         candidates.append({
             "source": item.get("source", "MITRE ATT&CK"),
@@ -513,7 +817,7 @@ def validate_mitre_evidence(alert, evidence, detection_evidence=None):
             "technique_name": item.get("name"),
             "retrieval_distance": item.get("distance"),
             "retrieval_status": "candidate_retrieved",
-            "applicability": "insufficient_information",
+            "applicability": applicability,
             "investigation_priority": "unassessed",
             "investigation_hint": get_investigation_hint(technique_id),
             "detection_guidance": {
@@ -523,19 +827,74 @@ def validate_mitre_evidence(alert, evidence, detection_evidence=None):
                     for strategy in strategies
                 ],
                 "analytics": analytics,
+                "telemetry_requirements_satisfied": telemetry_matched,
+                "satisfied_analytics": satisfied_analytics,
             },
-            "reason": (
-                "Semantic retrieval returned this candidate. Its linked "
-                "detection guidance is reference material, not proof that "
-                "the described behavior occurred. The available alert "
-                "does not establish technique applicability."
-            ),
+            "reason": reason,
         })
+
+    threat_claims = []
+    if contradiction_ids:
+        if same_source_contradiction:
+            threat_claims.append({
+                "finding_id": "threat-activity-contradicted",
+                "claim_id": "threat_activity:detection",
+                "status": "refuted",
+                "statement": (
+                    "Observed or analyst-supplied evidence explicitly contradicts "
+                    "malicious threat activity for the primary detection claim."
+                ),
+                "evidence_ids": list(dict.fromkeys(contradiction_ids)),
+            })
+        elif detection_ids and all_satisfied_evidence_ids:
+            detection_source_ev_ids = [
+                eid for eid in (*detection_ids, *all_satisfied_evidence_ids)
+                if eid in item_by_id and item_by_id[eid].source_id in detection_source_ids
+            ]
+            cited = list(dict.fromkeys(
+                detection_source_ev_ids or (*detection_ids, *all_satisfied_evidence_ids)
+            ))
+            threat_claims.append({
+                "finding_id": "threat-activity-detection",
+                "claim_id": "threat_activity:detection",
+                "status": "supported",
+                "statement": (
+                    "Observed security detection context and corroborating telemetry "
+                    "satisfy ATT&CK analytic data requirements for threat-activity "
+                    "investigation."
+                ),
+                "evidence_ids": cited,
+            })
+    elif detection_ids and all_satisfied_evidence_ids:
+        same_source_ev_ids = [
+            eid for eid in all_satisfied_evidence_ids
+            if eid in item_by_id and item_by_id[eid].source_id in detection_source_ids
+        ]
+        # Prefer detection-source evidence when it already satisfies telemetry so an
+        # independent secondary sensor can still corroborate separately.
+        analytic_cited = same_source_ev_ids if same_source_ev_ids else all_satisfied_evidence_ids
+        cited = list(dict.fromkeys((*detection_ids, *analytic_cited)))
+        threat_claims.append({
+            "finding_id": "threat-activity-detection",
+            "claim_id": "threat_activity:detection",
+            "status": "supported",
+            "statement": (
+                "Observed security detection context and corroborating telemetry "
+                "satisfy ATT&CK analytic data requirements for threat-activity "
+                "investigation."
+            ),
+            "evidence_ids": cited,
+        })
+
+    if threat_claims:
+        overall_assessment = "completed" if not missing_context else "partial"
+    else:
+        overall_assessment = "insufficient_information"
 
     return {
         "alert_id": alert.get("alert_id"),
         "agent": "Threat Intelligence Agent",
-        "overall_assessment": "insufficient_information",
+        "overall_assessment": overall_assessment,
         "observed_telemetry": {
             category: details["present"]
             for category, details in inventory.items()
@@ -545,6 +904,7 @@ def validate_mitre_evidence(alert, evidence, detection_evidence=None):
         ),
         "missing_context": missing_context,
         "mitre_candidates": candidates,
+        "threat_claims": threat_claims,
     }
 
 

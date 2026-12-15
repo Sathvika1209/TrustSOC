@@ -26,6 +26,7 @@ from decision.contracts import (
     FindingStatus,
     InvestigationContext,
     ReportStatus,
+    evidence_support_issue,
 )
 
 
@@ -581,13 +582,20 @@ class DecisionIntelligenceAgent:
             has_field_path = isinstance(
                 evidence.provenance.get("field_path"), str
             )
+            confirmed_source = DecisionIntelligenceAgent._confirmed_source_identity(
+                evidence
+            )
+            has_valid_source = (
+                confirmed_source is not None
+                or evidence.kind not in _ELIGIBLE_EVIDENCE_KINDS
+            )
             provenance_by_id[evidence_id] = {
                 "status": (
                     "inconsistent"
                     if issue
                     else (
                         "complete"
-                        if has_category and has_field_path
+                        if has_category and has_field_path and has_valid_source
                         else "partial"
                     )
                 ),
@@ -595,6 +603,7 @@ class DecisionIntelligenceAgent:
                 "source_name": evidence.source_name,
                 "has_category": has_category,
                 "has_field_path": has_field_path,
+                "has_valid_source": has_valid_source,
                 "factual_support_eligible": factual_support_eligible,
                 "eligibility_issue": issue["code"] if issue else None,
             }
@@ -617,51 +626,39 @@ class DecisionIntelligenceAgent:
             "inferred_and_reference_evidence_are_not_direct_support": True,
         }
 
+    _evidence_support_issue = staticmethod(evidence_support_issue)
+
     @staticmethod
-    def _evidence_support_issue(
-        evidence: EvidenceItem,
-    ) -> dict[str, Any] | None:
-        if evidence.kind not in _ELIGIBLE_EVIDENCE_KINDS:
-            return None
-
-        provenance_parts = [evidence.provenance]
-        for key in ("category_provenance", "field_provenance"):
-            nested = evidence.provenance.get(key)
-            if isinstance(nested, Mapping):
-                provenance_parts.append(nested)
-
-        allowed_kinds = {kind.value for kind in EvidenceKind}
-        declared_kinds = set()
-        source_statuses = set()
-        for provenance in provenance_parts:
-            for key in ("kind", "evidence_kind", "status"):
-                value = provenance.get(key)
-                if isinstance(value, str) and value in allowed_kinds:
-                    declared_kinds.add(value)
-            availability = provenance.get("availability")
-            if isinstance(availability, str) and availability in (
-                allowed_kinds | {"unavailable", "not_supplied"}
-            ):
-                declared_kinds.add(availability)
-            source = provenance.get("source")
-            if isinstance(source, Mapping):
-                status = source.get("status")
-                if isinstance(status, str) and status.strip():
-                    source_statuses.add(status)
-
-        expected_kind = evidence.kind.value
-        if source_statuses != {expected_kind} or (
-            declared_kinds and declared_kinds != {expected_kind}
+    def _confirmed_source_identity(evidence: EvidenceItem) -> str | None:
+        if (
+            evidence.kind not in _ELIGIBLE_EVIDENCE_KINDS
+            or evidence_support_issue(evidence) is not None
         ):
-            return {
-                "code": (
-                    "missing_provenance_source_status"
-                    if not source_statuses
-                    else "evidence_kind_provenance_mismatch"
-                ),
-                "provenance_source_statuses": sorted(source_statuses),
-            }
-        return None
+            return None
+        source_id = evidence.source_id.strip() if isinstance(evidence.source_id, str) else ""
+        if not source_id or source_id.casefold() in {"unknown", "unavailable", "none", "null"}:
+            return None
+        field_prov = evidence.provenance.get("field_provenance")
+        cat_prov = evidence.provenance.get("category_provenance")
+        sources_in_precedence = (
+            evidence.provenance.get("source"),
+            field_prov.get("source") if isinstance(field_prov, Mapping) else None,
+            cat_prov.get("source") if isinstance(cat_prov, Mapping) else None,
+        )
+        effective_source = next(
+            (src for src in sources_in_precedence if isinstance(src, Mapping)),
+            None,
+        )
+        if not isinstance(effective_source, Mapping):
+            return None
+        raw_val = effective_source.get("value")
+        if not isinstance(raw_val, str) or raw_val.strip().casefold() in {
+            "", "unknown", "unavailable", "none", "null",
+        }:
+            return None
+        if raw_val.strip() != source_id:
+            return None
+        return source_id
 
     @staticmethod
     def _find_evidence_conflicts(
@@ -1143,15 +1140,25 @@ class DecisionIntelligenceAgent:
         ]
         corroborated_claims: dict[tuple[str, str], Mapping[str, Any]] = {}
         for index, left in enumerate(supported_claims):
-            left_sources = {
-                evidence_by_id[evidence_id].source_id
+            left_sources_list = [
+                DecisionIntelligenceAgent._confirmed_source_identity(
+                    evidence_by_id[evidence_id]
+                )
                 for evidence_id in left["evidence_ids"]
-            }
+            ]
+            if not left_sources_list or any(src is None for src in left_sources_list):
+                continue
+            left_sources = {src for src in left_sources_list if src is not None}
             for right in supported_claims[index + 1:]:
-                right_sources = {
-                    evidence_by_id[evidence_id].source_id
+                right_sources_list = [
+                    DecisionIntelligenceAgent._confirmed_source_identity(
+                        evidence_by_id[evidence_id]
+                    )
                     for evidence_id in right["evidence_ids"]
-                }
+                ]
+                if not right_sources_list or any(src is None for src in right_sources_list):
+                    continue
+                right_sources = {src for src in right_sources_list if src is not None}
                 if (
                     left["agent_id"] != right["agent_id"]
                     and left_sources.isdisjoint(right_sources)
@@ -1173,8 +1180,14 @@ class DecisionIntelligenceAgent:
             for evidence_id in claim["evidence_ids"]
         ))
         source_ids = {
-            evidence_by_id[evidence_id].source_id
+            src
             for evidence_id in claim_evidence_ids
+            for src in (
+                DecisionIntelligenceAgent._confirmed_source_identity(
+                    evidence_by_id[evidence_id]
+                ),
+            )
+            if src is not None
         }
         supporting_agents = {
             claim["agent_id"] for claim in evidence_claims
@@ -1250,8 +1263,9 @@ class DecisionIntelligenceAgent:
         if report is None:
             return unassessed, []
         raw = report.metadata.get("risk_assessment")
-        if report.status is not ReportStatus.COMPLETED or not isinstance(
-            raw, Mapping
+        if (
+            report.status is ReportStatus.FAILED
+            or not isinstance(raw, Mapping)
         ):
             return unassessed, [
                 "Risk priority was left unassessed because the Risk Assessment "
@@ -1273,52 +1287,119 @@ class DecisionIntelligenceAgent:
                 "were malformed."
             ]
 
-        ratings = []
-        evidence_ids = []
-        dimension_summaries = {}
-        conflicted_dimensions = []
-        risk_evidence_conflicts = []
-        conflict_evidence_ids = {
-            observation["evidence_id"]
-            for conflict in structured_conflicts
-            for observation in conflict["observations"]
-        }
+        assessed_ratings: dict[str, int] = {}
+        evidence_ids: list[str] = []
+        dimension_summaries: dict[str, dict[str, Any]] = {}
+        conflicted_dimensions: list[str] = []
+        risk_evidence_conflicts: list[Mapping[str, Any]] = []
+        partial_limitations: list[str] = []
+        any_missing_or_invalid = False
         evidence_by_id = {
             item.evidence_id: item for item in report.evidence
         }
         for dimension in _RISK_DIMENSIONS:
             detail = dimensions.get(dimension)
-            if not isinstance(detail, Mapping) or detail.get("status") != "assessed":
-                return unassessed, [
-                    "Risk priority was left unassessed because one or more "
-                    "dimensions were missing or conflicted."
+            if not isinstance(detail, Mapping):
+                any_missing_or_invalid = True
+                dimension_summaries[dimension] = {
+                    "status": "unassessed",
+                    "rating": None,
+                    "evidence_ids": [],
+                }
+                partial_limitations.append(
+                    f"Risk dimension {dimension} was malformed and left unassessed."
+                )
+                continue
+            dim_status = detail.get("status")
+            if dim_status == "unassessed":
+                any_missing_or_invalid = True
+                dimension_summaries[dimension] = {
+                    "status": "unassessed",
+                    "rating": None,
+                    "evidence_ids": [],
+                }
+                continue
+            if dim_status == "conflicted":
+                raw_ids = detail.get("evidence_ids")
+                valid_ids = [
+                    evidence_map[eid]
+                    for eid in (raw_ids if isinstance(raw_ids, list) else [])
+                    if eid in evidence_by_id
+                    and evidence_map[eid] in eligible_evidence_ids
                 ]
+                conflicted_dimensions.append(dimension)
+                evidence_ids.extend(valid_ids)
+                entry: dict[str, Any] = {
+                    "status": "conflicted",
+                    "rating": None,
+                    "evidence_ids": list(_unique(valid_ids)),
+                }
+                competing = detail.get("competing_ratings")
+                if isinstance(competing, list):
+                    entry["competing_ratings"] = [
+                        val for val in competing
+                        if not isinstance(val, bool) and isinstance(val, int) and 1 <= val <= 5
+                    ]
+                dimension_summaries[dimension] = entry
+                continue
+            if dim_status != "assessed":
+                any_missing_or_invalid = True
+                dimension_summaries[dimension] = {
+                    "status": "unassessed",
+                    "rating": None,
+                    "evidence_ids": [],
+                }
+                partial_limitations.append(
+                    f"Risk dimension {dimension} had unrecognized status {dim_status!r}."
+                )
+                continue
             rating = detail.get("rating")
             if (
                 isinstance(rating, bool)
                 or not isinstance(rating, int)
                 or not 1 <= rating <= 5
             ):
-                return unassessed, [
+                any_missing_or_invalid = True
+                dimension_summaries[dimension] = {
+                    "status": "unassessed",
+                    "rating": None,
+                    "evidence_ids": [],
+                }
+                partial_limitations.append(
                     f"Risk priority was left unassessed because {dimension} "
                     "was not a valid 1-5 ordinal rating."
-                ]
+                )
+                continue
             raw_ids = detail.get("evidence_ids")
             if not isinstance(raw_ids, list) or not raw_ids:
-                return unassessed, [
+                any_missing_or_invalid = True
+                dimension_summaries[dimension] = {
+                    "status": "unassessed",
+                    "rating": None,
+                    "evidence_ids": [],
+                }
+                partial_limitations.append(
                     f"Risk priority was left unassessed because {dimension} "
                     "had no evidence references."
-                ]
-            for evidence_id in raw_ids:
-                evidence = evidence_by_id.get(evidence_id)
-                if (
-                    evidence is None
-                    or evidence_map[evidence_id] not in eligible_evidence_ids
-                ):
-                    return unassessed, [
-                        f"Risk priority was left unassessed because {dimension} "
-                        "referenced missing or ineligible evidence."
-                    ]
+                )
+                continue
+            missing_or_ineligible = [
+                eid for eid in raw_ids
+                if evidence_by_id.get(eid) is None
+                or evidence_map[eid] not in eligible_evidence_ids
+            ]
+            if missing_or_ineligible:
+                any_missing_or_invalid = True
+                dimension_summaries[dimension] = {
+                    "status": "unassessed",
+                    "rating": None,
+                    "evidence_ids": [],
+                }
+                partial_limitations.append(
+                    f"Risk priority was left unassessed because {dimension} "
+                    "referenced missing or ineligible evidence."
+                )
+                continue
             mapped_ids = [evidence_map[evidence_id] for evidence_id in raw_ids]
             dimension_conflicts = [
                 conflict for conflict in structured_conflicts
@@ -1328,7 +1409,6 @@ class DecisionIntelligenceAgent:
                 )
             ]
             evidence_ids.extend(mapped_ids)
-            ratings.append(rating)
             if dimension_conflicts:
                 conflicted_dimensions.append(dimension)
                 dimension_summaries[dimension] = {
@@ -1345,6 +1425,7 @@ class DecisionIntelligenceAgent:
                     if conflict not in risk_evidence_conflicts:
                         risk_evidence_conflicts.append(conflict)
             else:
+                assessed_ratings[dimension] = rating
                 dimension_summaries[dimension] = {
                     "status": "assessed",
                     "rating": rating,
@@ -1365,9 +1446,29 @@ class DecisionIntelligenceAgent:
             }, [
                 "Risk priority was left unassessed because supporting evidence "
                 "for the following dimensions is conflicted: "
-                f"{', '.join(conflicted_dimensions)}."
+                f"{', '.join(conflicted_dimensions)}.",
+                *partial_limitations,
             ]
 
+        if (
+            report.status is not ReportStatus.COMPLETED
+            or any_missing_or_invalid
+            or len(assessed_ratings) != len(_RISK_DIMENSIONS)
+        ):
+            return {
+                **unassessed,
+                "rationale": (
+                    "Priority was left unassessed because one or more risk "
+                    "dimensions were missing, invalid, or unassessed."
+                ),
+                "evidence_ids": list(_unique(evidence_ids)),
+                "dimensions": dimension_summaries,
+            }, list(_unique(tuple(partial_limitations or [
+                "Risk priority was left unassessed because one or more "
+                "dimensions were missing or conflicted."
+            ])))
+
+        ratings = [assessed_ratings[dimension] for dimension in _RISK_DIMENSIONS]
         risk_index = raw.get("risk_index")
         expected_index = ratings[0] * ratings[1] * ratings[2]
         if (
@@ -1375,13 +1476,21 @@ class DecisionIntelligenceAgent:
             or not isinstance(risk_index, int)
             or risk_index != expected_index
         ):
-            return unassessed, [
+            return {
+                **unassessed,
+                "evidence_ids": list(_unique(evidence_ids)),
+                "dimensions": dimension_summaries,
+            }, [
                 "Risk priority was left unassessed because its ordinal index "
                 "did not match the supplied dimensions."
             ]
         expected_priority = _priority_for(risk_index)
         if raw.get("priority") != expected_priority:
-            return unassessed, [
+            return {
+                **unassessed,
+                "evidence_ids": list(_unique(evidence_ids)),
+                "dimensions": dimension_summaries,
+            }, [
                 "Risk priority was left unassessed because its label did not "
                 "match the documented ordinal bands."
             ]

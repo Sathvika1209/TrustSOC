@@ -10,6 +10,7 @@ from enum import Enum
 import ipaddress
 import json
 import math
+import re
 
 from typing import Any
 from uuid import uuid4
@@ -76,6 +77,77 @@ _WORKFLOW_TO_NETWORK_FIELD = {
     f"{group}.{alias}": source_key
     for source_key, (group, alias) in _CICIDS_WORKFLOW_FIELDS.items()
 }
+_CVE_PATTERN = re.compile(r"^CVE-\d{4}-\d{4,}$", re.IGNORECASE)
+
+
+def normalize_cve_values(value: Any) -> tuple[Any, bool]:
+    """Validate and normalize scalar/sequence/mapping CVE values without fabricating facts."""
+    if value is None:
+        return None, False
+    if isinstance(value, bool):
+        return None, True
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            return None, False
+        if _CVE_PATTERN.fullmatch(cleaned):
+            return cleaned.upper(), False
+        return None, True
+    if isinstance(value, Mapping):
+        cleaned_map: dict[str, Any] = {}
+        had_invalid = False
+        for key, child in value.items():
+            norm_child, child_invalid = normalize_cve_values(child)
+            if child_invalid:
+                had_invalid = True
+            if norm_child is not None:
+                cleaned_map[str(key)] = norm_child
+        return (cleaned_map or None), had_invalid
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        cleaned_list: list[Any] = []
+        had_invalid = False
+        for item in value:
+            norm_item, item_invalid = normalize_cve_values(item)
+            if item_invalid:
+                had_invalid = True
+            if norm_item is not None:
+                cleaned_list.append(norm_item)
+        return (cleaned_list or None), had_invalid
+    return None, True
+
+
+def _sanitize_evidence_group_value(key: str, value: Any) -> tuple[Any, bool]:
+    """Preserve valid mappings, sequences, or scalars for top-level alert groups."""
+    if key == "cve_id":
+        return normalize_cve_values(value)
+    if value is None:
+        return None, False
+    if isinstance(value, Mapping):
+        return deepcopy(dict(value)), False
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        cleaned_items: list[Any] = []
+        had_invalid = False
+        for item in value:
+            cleaned_item, item_invalid = _sanitize_evidence_group_value(
+                f"{key}[]", item
+            )
+            if item_invalid:
+                had_invalid = True
+            if cleaned_item is not None:
+                cleaned_items.append(cleaned_item)
+        return (cleaned_items or None), had_invalid
+    if isinstance(value, bool):
+        if key in {"software", "software_version", "affected_product"} or key.endswith("[]"):
+            return None, True
+        return value, False
+    if isinstance(value, str):
+        cleaned = value.strip()
+        return (cleaned if cleaned else None), False
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and not math.isfinite(value):
+            return None, True
+        return value, False
+    return None, True
 
 
 def normalize_severity(value: Any) -> NormalizedSeverity | None:
@@ -392,11 +464,13 @@ class CanonicalSOCAlert:
         from decision.provenance import scrub_label_keys
 
         payload = (
-            deepcopy(dict(self.raw_event))
+            scrub_label_keys(dict(self.raw_event))
             if isinstance(self.raw_event, Mapping)
             else {}
         )
         alert: dict[str, Any] = {}
+        runtime_invalid_fields: list[str] = []
+        runtime_warnings: list[dict[str, Any]] = []
         for key in (
             "service",
             "flow",
@@ -425,8 +499,18 @@ class CanonicalSOCAlert:
             "security_event_context",
         ):
             value = payload.get(key)
-            if isinstance(value, Mapping):
-                alert[key] = deepcopy(dict(value))
+            cleaned_value, had_invalid = _sanitize_evidence_group_value(key, value)
+            if had_invalid:
+                if key not in self.invalid_fields and key not in runtime_invalid_fields:
+                    runtime_invalid_fields.append(key)
+                    runtime_warnings.append({
+                        "code": f"invalid_{key}",
+                        "field": key,
+                        "message": f"Canonical field {key!r} failed validation and was not treated as an observed fact.",
+                        "severity": "warning",
+                    })
+            if cleaned_value is not None:
+                alert[key] = cleaned_value
 
         service = alert.setdefault("service", {})
         flow = alert.setdefault("flow", {})
@@ -550,7 +634,7 @@ class CanonicalSOCAlert:
         grouped_fields: dict[str, dict[str, Any]] = {}
         for group, value in alert.items():
             category = category_for_group.get(group)
-            if category is None or not isinstance(value, Mapping):
+            if category is None or value is None:
                 continue
             flattened = _flatten_values(value, group)
             grouped_fields.setdefault(category, {}).update(flattened)
@@ -560,6 +644,11 @@ class CanonicalSOCAlert:
             current = provenance.get(category)
             if not isinstance(current, Mapping):
                 current = {}
+            explicit_category_source = (
+                deepcopy(dict(current["source"]))
+                if isinstance(current.get("source"), Mapping)
+                else None
+            )
             entry = dict(current)
             entry.setdefault("category", category)
             entry.setdefault("availability", "observed")
@@ -571,20 +660,50 @@ class CanonicalSOCAlert:
             if not isinstance(fields, Mapping):
                 fields = {}
             merged_fields = dict(fields)
-            for path in grouped_fields.get(category, {}):
-                field_meta = self._field_provenance_for(path)
-                merged_fields.setdefault(path, {
-                    "status": "observed",
-                    "source": {"status": "observed", "value": source_id},
-                    "source_field": field_meta.get("source_field", path),
-                    "source_type": field_meta.get("source_type", self.source_type),
-                    "transformation": field_meta.get(
-                        "transformation", "source field preserved"
-                    ),
-                })
-            entry["fields"] = merged_fields
+            if entry.get("availability") == "observed":
+                for path in grouped_fields.get(category, {}):
+                    field_meta = self._field_provenance_for(path)
+                    field_source = (
+                        deepcopy(dict(field_meta["source"]))
+                        if isinstance(field_meta.get("source"), Mapping)
+                        else deepcopy(explicit_category_source)
+                        if explicit_category_source is not None
+                        else {"status": "observed", "value": source_id}
+                    )
+                    field_status = (
+                        field_meta["status"]
+                        if isinstance(field_meta.get("status"), str)
+                        and field_meta["status"].strip()
+                        else "observed"
+                    )
+                    merged_fields.setdefault(path, {
+                        "status": field_status,
+                        "source": field_source,
+                        "source_field": field_meta.get("source_field", path),
+                        "source_type": field_meta.get("source_type", self.source_type),
+                        "transformation": field_meta.get(
+                            "transformation", "source field preserved"
+                        ),
+                    })
+            if merged_fields or "fields" in entry:
+                entry["fields"] = merged_fields
             provenance[category] = entry
-        provenance["canonical_event"] = self.to_dict()
+        canonical_snapshot = self.to_dict()
+        if runtime_invalid_fields or runtime_warnings:
+            quality = canonical_snapshot["data_quality"]
+            quality["invalid_fields"] = list(dict.fromkeys((
+                *quality["invalid_fields"],
+                *runtime_invalid_fields,
+            )))
+            existing_warning_keys = {
+                (item.get("code"), item.get("field"))
+                for item in quality["warnings"]
+                if isinstance(item, Mapping)
+            }
+            for warning in runtime_warnings:
+                if (warning["code"], warning["field"]) not in existing_warning_keys:
+                    quality["warnings"].append(warning)
+        provenance["canonical_event"] = canonical_snapshot
         alert.update({
             "alert_id": self.event_id or self.ingestion_id,
             "investigation_id": payload.get("investigation_id")
@@ -617,7 +736,7 @@ class CanonicalSOCAlert:
             "security_event_context.description": ("description",),
             "security_event_context.evidence_references": ("evidence_references",),
         }
-        candidates = list(direct_aliases.get(path, ()))
+        candidates = [path, *direct_aliases.get(path, ())]
         remapped_network = _WORKFLOW_TO_NETWORK_FIELD.get(path)
         if remapped_network is not None:
             candidates.append(f"network_telemetry.{remapped_network}")
@@ -636,7 +755,6 @@ class CanonicalSOCAlert:
                 candidates.append(
                     f"endpoint_telemetry.{path.removeprefix('endpoint_events.')}"
                 )
-        candidates.append(path)
         for key in candidates:
             entry = self.field_provenance.get(key)
             if isinstance(entry, Mapping):

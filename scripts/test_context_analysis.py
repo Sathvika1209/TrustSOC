@@ -478,6 +478,71 @@ class ContextAnalysisTests(unittest.TestCase):
                 NOW,
             )
 
+    def test_fix1_all_valid_categories_have_no_unclassified_context_gap(self):
+        evidence_items = (
+            item("net-1"),
+            item("endpoint-1", category="endpoint_telemetry", field_path="process.name", value="worker.exe"),
+            item("identity-1", category="identity_telemetry", field_path="user.account_name", value="alice"),
+            item("asset-1", category="asset_and_vulnerability_context", field_path="asset.hostname", value="host-01"),
+            item("software-1", category="asset_and_vulnerability_context", field_path="software.name", value="product-a"),
+            item("vulnerability-1", category="asset_and_vulnerability_context", field_path="cve_id", value="CVE-2026-1234"),
+            item("event-1", category="security_event_context", field_path="event_type", value="alert"),
+        )
+        context = InvestigationContext(investigation_id="ALERT-FULL", evidence=evidence_items)
+        report = self.agent.analyze(context, timestamp=NOW)
+
+        self.assertEqual(report.status, ReportStatus.COMPLETED)
+        self.assertEqual(report.missing_information, ())
+        self.assertNotIn("unclassified_context", report.metadata["context_categories"])
+        self.assertFalse(any(f.finding_id == "context-unclassified_context-gap" for f in report.findings))
+
+    def test_fix1_actual_and_mixed_unclassified_evidence_are_reported(self):
+        unclassified_only = InvestigationContext(
+            investigation_id="ALERT-UNC",
+            evidence=(item("unc-1", category="asset_and_vulnerability_context", field_path="custom.tag", value="x"),),
+        )
+        unc_report = self.agent.analyze(unclassified_only, timestamp=NOW)
+        self.assertIn("unclassified_context", unc_report.metadata["context_categories"])
+        self.assertEqual(unc_report.metadata["context_categories"]["unclassified_context"]["state"], "available")
+        self.assertTrue(any("kept unclassified" in msg for msg in unc_report.limitations))
+
+        mixed = InvestigationContext(
+            investigation_id="ALERT-MIXED",
+            evidence=(
+                item("net-1"),
+                item("unc-1", category="asset_and_vulnerability_context", field_path="custom.tag", value="x"),
+            ),
+        )
+        mixed_report = self.agent.analyze(mixed, timestamp=NOW)
+        self.assertEqual(mixed_report.metadata["context_categories"]["network_flow"]["state"], "available")
+        self.assertEqual(mixed_report.metadata["context_categories"]["unclassified_context"]["state"], "available")
+        self.assertNotIn("unclassified context", mixed_report.missing_information)
+
+    def test_fix1_provenance_ineligible_unclassified_and_empty_context(self):
+        ineligible_ctx = InvestigationContext(
+            investigation_id="ALERT-INELIG",
+            evidence=(
+                item(
+                    "unc-bad",
+                    category="asset_and_vulnerability_context",
+                    field_path="custom.tag",
+                    value="x",
+                    provenance_source_status="inferred",
+                ),
+            ),
+        )
+        inelig_report = self.agent.analyze(ineligible_ctx, timestamp=NOW)
+        self.assertEqual(
+            inelig_report.metadata["context_categories"]["unclassified_context"]["state"],
+            "evidence_excluded",
+        )
+        self.assertIn("unclassified context", inelig_report.missing_information)
+
+        empty_report = self.agent.analyze(InvestigationContext(investigation_id="ALERT-EMPTY"), timestamp=NOW)
+        self.assertEqual(empty_report.status, ReportStatus.INSUFFICIENT_INFORMATION)
+        self.assertNotIn("unclassified_context", empty_report.metadata["context_categories"])
+        self.assertNotIn("unclassified context", empty_report.missing_information)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

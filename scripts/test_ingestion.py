@@ -787,6 +787,133 @@ class CanonicalHandoffTests(unittest.TestCase):
             "source field preserved",
         )
 
+    def test_fix2_scalar_and_sequence_vulnerability_software_preserve_valid_and_reject_invalid(self):
+        event = normalize_event({
+            "event_id": "vuln-1",
+            "timestamp": "2026-12-15T05:00:00Z",
+            "severity": "High",
+            "cve_id": ["cve-2026-1234", "CVE-2025-9999"],
+            "affected_product": "Windows 11",
+            "software_version": ["10.0.22631", "  "],
+            "software": "PowerShell",
+            "Label": "SECRET_VULN_LABEL",
+        }, source_type="generic_siem_json")
+        workflow = event.to_workflow_alert()
+        context = investigation_context_from_alert(workflow)
+        by_path = {item.provenance.get("field_path"): item for item in context.evidence}
+
+        self.assertEqual(by_path["cve_id"].value, ["CVE-2026-1234", "CVE-2025-9999"])
+        self.assertEqual(by_path["cve_id"].kind, EvidenceKind.OBSERVED)
+        self.assertEqual(by_path["affected_product"].value, "Windows 11")
+        self.assertEqual(by_path["software_version"].value, ["10.0.22631"])
+        self.assertEqual(by_path["software"].value, "PowerShell")
+        self.assertNotIn("SECRET_VULN_LABEL", json.dumps(context.to_dict()))
+
+        context_report = ContextAnalysisAgent().analyze(context)
+        cats = context_report.metadata["context_categories"]
+        self.assertEqual(cats["vulnerability"]["state"], "available")
+        self.assertEqual(cats["software"]["state"], "available")
+
+        malformed = normalize_event({
+            "event_id": "vuln-bad",
+            "severity": "Low",
+            "cve_id": "not-a-valid-cve",
+            "affected_product": True,
+            "software_version": "   ",
+        }, source_type="generic_siem_json")
+        bad_context = investigation_context_from_alert(malformed.to_workflow_alert())
+        bad_paths = {item.provenance.get("field_path") for item in bad_context.evidence}
+        self.assertNotIn("cve_id", bad_paths)
+        self.assertNotIn("affected_product", bad_paths)
+        self.assertNotIn("software_version", bad_paths)
+        self.assertIn("invalid_field:cve_id", bad_context.missing_information)
+        self.assertIn("invalid_field:affected_product", bad_context.missing_information)
+
+        ineligible = {
+            "alert_id": "vuln-inelig",
+            "cve_id": "CVE-2026-5555",
+            "evidence_provenance": {
+                "asset_and_vulnerability_context": {
+                    "category": "asset_and_vulnerability_context",
+                    "availability": "inferred",
+                    "source": {"status": "inferred", "value": "heuristic"},
+                }
+            },
+        }
+        inelig_ctx = investigation_context_from_alert(ineligible)
+        self.assertEqual(inelig_ctx.evidence[0].kind, EvidenceKind.INFERRED)
+        inelig_report = ContextAnalysisAgent().analyze(inelig_ctx)
+        self.assertEqual(
+            inelig_report.metadata["context_categories"]["vulnerability"]["state"],
+            "inferred_only",
+        )
+
+    def test_fix6_single_event_keeps_one_source_while_distinct_declared_sources_survive(self):
+        # 1. Single sensor with many fields keeps event-level source identity.
+        single_source = normalize_event(
+            {
+                "event_id": "evt-single-src",
+                "timestamp": "2026-12-15T06:00:00Z",
+                "source_system": "splunk-siem",
+                "severity": "high",
+                "detection_name": "Suspicious PowerShell",
+                "process_name": "powershell.exe",
+                "command_line": "powershell -enc AAAA",
+                "hostname": "ws-10",
+                "username": "alice",
+                "src_ip": "10.0.0.10",
+                "dst_ip": "198.51.100.20",
+                "dst_port": 443,
+            },
+            source_type="generic_siem_json",
+        )
+        single_ctx = investigation_context_from_alert(single_source.to_workflow_alert())
+        self.assertGreater(len(single_ctx.evidence), 3)
+        self.assertEqual({item.source_id for item in single_ctx.evidence}, {"evt-single-src"})
+
+        # 3. Explicitly declared per-category & per-field independent sources survive.
+        multi_source = normalize_event(
+            {
+                "event_id": "evt-multi-src",
+                "timestamp": "2026-12-15T06:00:00Z",
+                "severity": "high",
+                "detection_name": "Lateral movement detected",
+                "endpoint_telemetry": {"process": {"name": "psexec.exe"}},
+                "host": {"hostname": "srv-2"},
+                "src_ip": "10.0.0.10",
+                "dst_ip": "10.0.0.25",
+                "dst_port": 445,
+                "evidence_provenance": {
+                    "endpoint_telemetry": {
+                        "category": "endpoint_telemetry",
+                        "availability": "observed",
+                        "source": {"status": "observed", "value": "edr-sensor-1"},
+                    },
+                    "network_flow": {
+                        "category": "network_flow",
+                        "availability": "observed",
+                        "source": {"status": "observed", "value": "zeek-sensor-2"},
+                    },
+                },
+            },
+            source_type="generic_siem_json",
+        )
+        multi_source.field_provenance["security_event_context.detection_name"] = {
+            "source": {"status": "observed", "value": "siem-correlator-3"},
+            "source_field": "detection_name",
+            "source_type": "generic_siem_json",
+            "transformation": "source field preserved",
+        }
+        multi_ctx = investigation_context_from_alert(multi_source.to_workflow_alert())
+        source_by_path = {
+            item.provenance.get("field_path"): item.source_id
+            for item in multi_ctx.evidence
+        }
+        self.assertEqual(source_by_path["process.name"], "edr-sensor-1")
+        self.assertEqual(source_by_path["flow.destination_ip"], "zeek-sensor-2")
+        self.assertEqual(source_by_path["security_event_context.detection_name"], "siem-correlator-3")
+        self.assertEqual(source_by_path["security_event_context.severity"], "evt-multi-src")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
