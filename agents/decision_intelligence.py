@@ -1313,11 +1313,20 @@ class DecisionIntelligenceAgent:
             dim_status = detail.get("status")
             if dim_status == "unassessed":
                 any_missing_or_invalid = True
-                dimension_summaries[dimension] = {
+                entry = {
                     "status": "unassessed",
                     "rating": None,
                     "evidence_ids": [],
                 }
+                if isinstance(detail.get("rationale"), str) and detail["rationale"].strip():
+                    entry["rationale"] = detail["rationale"]
+                rules = [
+                    r for r in detail.get("rules", ())
+                    if isinstance(r, str) and r.strip()
+                ] if isinstance(detail.get("rules"), list) else []
+                if rules:
+                    entry["rules"] = rules
+                dimension_summaries[dimension] = entry
                 continue
             if dim_status == "conflicted":
                 raw_ids = detail.get("evidence_ids")
@@ -1340,6 +1349,14 @@ class DecisionIntelligenceAgent:
                         val for val in competing
                         if not isinstance(val, bool) and isinstance(val, int) and 1 <= val <= 5
                     ]
+                if isinstance(detail.get("rationale"), str) and detail["rationale"].strip():
+                    entry["rationale"] = detail["rationale"]
+                rules = [
+                    r for r in detail.get("rules", ())
+                    if isinstance(r, str) and r.strip()
+                ] if isinstance(detail.get("rules"), list) else []
+                if rules:
+                    entry["rules"] = rules
                 dimension_summaries[dimension] = entry
                 continue
             if dim_status != "assessed":
@@ -1411,7 +1428,7 @@ class DecisionIntelligenceAgent:
             evidence_ids.extend(mapped_ids)
             if dimension_conflicts:
                 conflicted_dimensions.append(dimension)
-                dimension_summaries[dimension] = {
+                entry = {
                     "status": "conflicted",
                     "rating": None,
                     "evidence_ids": list(_unique(mapped_ids)),
@@ -1421,16 +1438,35 @@ class DecisionIntelligenceAgent:
                         for observation in conflict["observations"]
                     ))),
                 }
+                if isinstance(detail.get("rationale"), str) and detail["rationale"].strip():
+                    entry["rationale"] = detail["rationale"]
+                rules = [
+                    r for r in detail.get("rules", ())
+                    if isinstance(r, str) and r.strip()
+                ] if isinstance(detail.get("rules"), list) else []
+                if rules:
+                    entry["rules"] = rules
+                dimension_summaries[dimension] = entry
                 for conflict in dimension_conflicts:
                     if conflict not in risk_evidence_conflicts:
                         risk_evidence_conflicts.append(conflict)
             else:
                 assessed_ratings[dimension] = rating
-                dimension_summaries[dimension] = {
+                summary = {
                     "status": "assessed",
                     "rating": rating,
                     "evidence_ids": list(_unique(mapped_ids)),
                 }
+                if isinstance(detail.get("rationale"), str) and detail["rationale"].strip():
+                    summary["rationale"] = detail["rationale"]
+                if isinstance(detail.get("rules"), list):
+                    rules = [
+                        r for r in detail["rules"]
+                        if isinstance(r, str) and r.strip()
+                    ]
+                    if rules:
+                        summary["rules"] = rules
+                dimension_summaries[dimension] = summary
 
         if conflicted_dimensions:
             return {
@@ -1455,14 +1491,21 @@ class DecisionIntelligenceAgent:
             or any_missing_or_invalid
             or len(assessed_ratings) != len(_RISK_DIMENSIONS)
         ):
-            return {
-                **unassessed,
-                "rationale": (
+            partial_rationale = (
+                raw.get("rationale")
+                if isinstance(raw.get("rationale"), str) and raw["rationale"].strip()
+                else (
                     "Priority was left unassessed because one or more risk "
                     "dimensions were missing, invalid, or unassessed."
-                ),
+                )
+            )
+            return {
+                **unassessed,
+                "rationale": partial_rationale,
                 "evidence_ids": list(_unique(evidence_ids)),
                 "dimensions": dimension_summaries,
+                "conflicted_dimensions": [],
+                "evidence_conflicts": [],
             }, list(_unique(tuple(partial_limitations or [
                 "Risk priority was left unassessed because one or more "
                 "dimensions were missing or conflicted."

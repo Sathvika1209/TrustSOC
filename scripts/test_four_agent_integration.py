@@ -416,6 +416,87 @@ class RealFourAgentIntegrationTests(unittest.TestCase):
         self.assertTrue(decision["human_review"]["required"])
         self.assertEqual(decision["recommended_action"]["action"], "review_conflicting_evidence")
 
+    def test_scenario_e_complete_evidence_backed_risk_assessment_and_rationale_traceability(self):
+        alert = _base_full_context_payload(
+            "e2e-complete-risk-1",
+            evidence_provenance={
+                "security_event_context": {
+                    "category": "security_event_context",
+                    "availability": "observed",
+                    "source": {"status": "observed", "value": "edr-sensor-1"},
+                },
+                "endpoint_telemetry": {
+                    "category": "endpoint_telemetry",
+                    "availability": "observed",
+                    "source": {"status": "observed", "value": "edr-sensor-1"},
+                },
+                "identity_telemetry": {
+                    "category": "identity_telemetry",
+                    "availability": "observed",
+                    "source": {"status": "observed", "value": "idp-sensor-2"},
+                },
+                "asset_and_vulnerability_context": {
+                    "category": "asset_and_vulnerability_context",
+                    "availability": "observed",
+                    "source": {"status": "observed", "value": "cmdb-sensor-2"},
+                },
+                "network_flow": {
+                    "category": "network_flow",
+                    "availability": "observed",
+                    "source": {"status": "observed", "value": "zeek-sensor-2"},
+                },
+            },
+        )
+        alert["host"] = {"hostname": "db-01", "criticality": "critical"}
+        profiles = {
+            "threat_intelligence": AgentReliabilityProfile(
+                agent_id="threat_intelligence",
+                tier=ReliabilityTier.ESTABLISHED,
+                basis="Evaluation history",
+                sample_count=15,
+                profile_version="v1",
+                reliability_index=80,
+            ),
+            "context_analysis": AgentReliabilityProfile(
+                agent_id="context_analysis",
+                tier=ReliabilityTier.MODERATE,
+                basis="Evaluation history",
+                sample_count=8,
+                profile_version="v1",
+                reliability_index=60,
+            ),
+        }
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "feedback_complete_risk.sqlite3"
+            store = FeedbackStore(db_path)
+            store.close()
+            result = self._run_workflow(
+                alert, reliability_profiles=profiles, db_path=db_path,
+            )
+
+        risk_report = result["specialist_reports"]["risk_assessment"]
+        ra = risk_report.metadata["risk_assessment"]
+        self.assertEqual(risk_report.status, ReportStatus.COMPLETED)
+        self.assertEqual(ra["dimensions"]["severity"]["rating"], 4)
+        self.assertEqual(ra["dimensions"]["likelihood"]["rating"], 4)
+        self.assertEqual(ra["dimensions"]["impact"]["rating"], 5)
+        self.assertEqual(ra["risk_index"], 80)
+        self.assertEqual(ra["priority"], "critical")
+        self.assertEqual(ra["assessed_dimensions"], ["severity", "likelihood", "impact"])
+        self.assertEqual(ra["missing_dimensions"], [])
+        self.assertIn("multi_source_corroborated_threat_claim", ra["dimensions"]["likelihood"]["rules"])
+        self.assertIn("explicit_impact_or_asset_criticality", ra["dimensions"]["impact"]["rules"])
+        self.assertTrue(ra["dimensions"]["likelihood"]["rationale"])
+        self.assertTrue(ra["dimensions"]["impact"]["rationale"])
+
+        decision = result["decision_report"].metadata["decision"]
+        self.assertEqual(decision["investigation_priority"]["priority"], "critical")
+        self.assertEqual(decision["investigation_priority"]["risk_index"], 80)
+        self.assertEqual(decision["confidence_assessment"]["level"], "high")
+        self.assertTrue(decision["investigation_priority"]["dimensions"]["likelihood"]["rationale"])
+        self.assertTrue(decision["investigation_priority"]["dimensions"]["impact"]["rationale"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

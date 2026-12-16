@@ -1459,6 +1459,113 @@ class DecisionIntelligenceTests(unittest.TestCase):
         self.assertEqual(ref_res["confidence_assessment"]["independent_source_count"], 1)
         self.assertEqual(ref_res["confidence_assessment"]["level"], "low")
 
+    def test_audit_finding4_partial_and_conflicted_risk_preserve_rationale_rules_and_keys(self):
+        sev_ev = evidence(
+            "sev-4", "high", category="security_event_context", field_path="security_event_context.severity",
+            source_id="edr-1",
+        )
+        crit_hi = evidence(
+            "crit-hi", "critical", category="asset_and_vulnerability_context", field_path="asset.criticality",
+            source_id="cmdb-1",
+        )
+        crit_lo = evidence(
+            "crit-lo", "low", category="asset_and_vulnerability_context", field_path="asset.criticality",
+            source_id="netbox-1",
+        )
+        partial_risk = make_report(
+            "risk_assessment",
+            status=ReportStatus.PARTIAL,
+            evidence_items=(sev_ev,),
+            metadata={
+                "risk_assessment": {
+                    "risk_index_method": "severity * likelihood * impact",
+                    "risk_index_interpretation": "uncalibrated_ordinal_index",
+                    "risk_index": None,
+                    "priority": "unassessed",
+                    "rationale": "Risk index and priority remained unassessed because missing dimensions remain: likelihood, impact.",
+                    "dimensions": {
+                        "severity": {
+                            "status": "assessed",
+                            "rating": 4,
+                            "evidence_ids": ["sev-4"],
+                            "rationale": "Mapped eligible observed severity to 4/5.",
+                            "rules": ["observed_severity_scale", 123, ""],
+                        },
+                        "likelihood": {
+                            "status": "unassessed",
+                            "rating": None,
+                            "evidence_ids": [],
+                            "rationale": "Likelihood remained unassessed because specialist threat-activity claims are conflicted.",
+                        },
+                        "impact": {
+                            "status": "unassessed",
+                            "rating": None,
+                            "evidence_ids": [],
+                            "rationale": "Impact is unassessed because no valid evidence-backed rule input was available.",
+                        },
+                    },
+                }
+            },
+        )
+        res_partial = self.agent.decide(
+            InvestigationContext(investigation_id="ALERT-1", evidence=(sev_ev,)),
+            (partial_risk,),
+            timestamp=NOW,
+        ).metadata["decision"]["investigation_priority"]
+        self.assertEqual(res_partial["priority"], "unassessed")
+        self.assertEqual(res_partial["conflicted_dimensions"], [])
+        self.assertEqual(res_partial["evidence_conflicts"], [])
+        self.assertIn("missing dimensions remain", res_partial["rationale"])
+        self.assertEqual(res_partial["dimensions"]["severity"]["rules"], ["observed_severity_scale"])
+        self.assertIn("conflicted", res_partial["dimensions"]["likelihood"]["rationale"])
+        self.assertIn("unassessed", res_partial["dimensions"]["impact"]["rationale"])
+
+        conflicted_risk = make_report(
+            "risk_assessment",
+            status=ReportStatus.PARTIAL,
+            evidence_items=(sev_ev, crit_hi, crit_lo),
+            metadata={
+                "risk_assessment": {
+                    "risk_index_method": "severity * likelihood * impact",
+                    "risk_index_interpretation": "uncalibrated_ordinal_index",
+                    "risk_index": None,
+                    "priority": "unassessed",
+                    "dimensions": {
+                        "severity": {
+                            "status": "assessed",
+                            "rating": 4,
+                            "evidence_ids": ["sev-4"],
+                            "rationale": "Severity 4/5.",
+                            "rules": ["observed_severity_scale"],
+                        },
+                        "likelihood": {
+                            "status": "unassessed",
+                            "rating": None,
+                            "evidence_ids": [],
+                            "rationale": "No likelihood evidence.",
+                        },
+                        "impact": {
+                            "status": "conflicted",
+                            "rating": None,
+                            "evidence_ids": ["crit-hi", "crit-lo"],
+                            "competing_ratings": [2, 5],
+                            "rationale": "Conflicting impact evidence produced competing ordinal ratings (2, 5).",
+                            "rules": ["explicit_impact_or_asset_criticality", None],
+                        },
+                    },
+                }
+            },
+        )
+        res_conf = self.agent.decide(
+            InvestigationContext(investigation_id="ALERT-1", evidence=(sev_ev, crit_hi, crit_lo)),
+            (conflicted_risk,),
+            timestamp=NOW,
+        ).metadata["decision"]["investigation_priority"]
+        self.assertEqual(res_conf["conflicted_dimensions"], ["impact"])
+        self.assertIn("competing ordinal ratings", res_conf["dimensions"]["impact"]["rationale"])
+        self.assertEqual(res_conf["dimensions"]["impact"]["rules"], ["explicit_impact_or_asset_criticality"])
+        self.assertIn("No likelihood evidence", res_conf["dimensions"]["likelihood"]["rationale"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -13,6 +13,10 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import demo_threat_intel as demo  # noqa: E402
+from agents.cve_enrichment import (  # noqa: E402
+    assess_cve_corpus_suitability,
+    load_cve_documents,
+)
 from decision.contracts import (  # noqa: E402
     RetrievalArtifactError,
     RetrievalEmbeddingError,
@@ -70,6 +74,21 @@ class ThreatIntelAgent:
                 "Threat intelligence detection reference artifacts are unavailable or invalid."
             ) from error
 
+        self.cve_documents = None
+        try:
+            pilot_docs = load_cve_documents()
+            self.cve_corpus_status = assess_cve_corpus_suitability(pilot_docs)
+            if not self.cve_corpus_status["suitable"]:
+                logger.warning(
+                    "Pilot NVD CVE corpus excluded from runtime retrieval: %s",
+                    "; ".join(self.cve_corpus_status["blockers"]),
+                )
+        except RetrievalArtifactError:
+            self.cve_corpus_status = {
+                "suitable": False,
+                "blockers": ["Pilot NVD CVE corpus is unavailable or unreadable."],
+            }
+
     def load_alert(self, sample_number, data_path=None):
         if data_path is None:
             return demo.load_sample_alert(sample_number)
@@ -112,5 +131,9 @@ class ThreatIntelAgent:
             raise RetrievalServiceError() from error
 
         return demo.validate_mitre_evidence(
-            alert, evidence, self.detection_evidence
+            alert,
+            evidence,
+            self.detection_evidence,
+            cve_documents=getattr(self, "cve_documents", None),
+            cve_corpus_status=getattr(self, "cve_corpus_status", None),
         )

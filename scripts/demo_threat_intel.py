@@ -22,6 +22,7 @@ from retrieval_artifacts import (
     MODEL_NAME,
     build_or_reuse_index,
 )
+from agents.cve_enrichment import match_cve_candidates
 from decision.contracts import (
     RetrievalArtifactError,
     RetrievalEmbeddingError,
@@ -777,7 +778,15 @@ def _detection_signal_evidence_ids(eligible):
     return list(dict.fromkeys(ids))
 
 
-def validate_mitre_evidence(alert, evidence, detection_evidence=None, *, context=None):
+def validate_mitre_evidence(
+    alert,
+    evidence,
+    detection_evidence=None,
+    *,
+    context=None,
+    cve_documents=None,
+    cve_corpus_status=None,
+):
     resolved_context = context
     cleaned = scrub_label_keys(alert)
     if resolved_context is None:
@@ -968,6 +977,13 @@ def validate_mitre_evidence(alert, evidence, detection_evidence=None, *, context
     else:
         overall_assessment = "insufficient_information"
 
+    cve_result = match_cve_candidates(
+        cleaned,
+        cve_documents=cve_documents,
+        context=resolved_context,
+        cve_corpus_status=cve_corpus_status,
+    )
+
     return {
         "alert_id": alert.get("alert_id"),
         "agent": "Threat Intelligence Agent",
@@ -981,6 +997,12 @@ def validate_mitre_evidence(alert, evidence, detection_evidence=None, *, context
         ),
         "missing_context": missing_context,
         "mitre_candidates": candidates,
+        "cve_candidates": cve_result["candidates"],
+        "cve_enrichment": {
+            "status": cve_result["status"],
+            "corpus_suitable": cve_result["corpus_suitable"],
+            "blockers": cve_result["blockers"],
+        },
         "threat_claims": threat_claims,
     }
 

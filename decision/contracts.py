@@ -1027,6 +1027,58 @@ def adapt_legacy_threat_intel_report(
             attributes={"technique_id": technique_id},
         ))
 
+    raw_cve_candidates = report.get("cve_candidates", [])
+    if raw_cve_candidates is None:
+        raw_cve_candidates = []
+    if not isinstance(raw_cve_candidates, Sequence) or isinstance(
+        raw_cve_candidates, (str, bytes)
+    ):
+        raise TypeError("cve_candidates must be a sequence.")
+    for index, candidate in enumerate(raw_cve_candidates):
+        if not isinstance(candidate, Mapping):
+            raise TypeError("Each CVE candidate must be a mapping.")
+        candidate_value = _json_copy(dict(candidate), "CVE candidate")
+        cve_id = str(candidate.get("cve_id") or f"cve-{index}")
+        candidate_source = str(candidate.get("source") or "NVD")
+        evidence_id = f"retrieved-cve-reference:{index}:{cve_id}"
+        evidence.append(EvidenceItem(
+            evidence_id=evidence_id,
+            kind=EvidenceKind.RETRIEVED_REFERENCE,
+            value=candidate_value,
+            source_id=cve_id,
+            source_name=candidate_source,
+            provenance={
+                "investigation_id": context.investigation_id,
+                "alert_id": context.alert_id,
+                "retrieval_status": candidate.get(
+                    "retrieval_status", "candidate_retrieved"
+                ),
+                "match_classification": candidate.get("match_classification"),
+                "published": candidate.get("published"),
+                "last_modified": candidate.get("last_modified"),
+                "reference_type": "NVD CVE candidate",
+            },
+            relevance=(
+                str(
+                    candidate.get("reason")
+                    or "Retrieved NVD CVE reference; remains unverified on target asset."
+                )
+            ),
+        ))
+        findings.append(AgentFinding(
+            finding_id=f"cve-candidate-{index}",
+            statement=(
+                f"Retrieved NVD CVE candidate {cve_id} ({candidate.get('match_classification', 'reference')}); "
+                "it remains a reference candidate and does not confirm vulnerability applicability."
+            ),
+            status=FindingStatus.CANDIDATE,
+            evidence_ids=(evidence_id,),
+            attributes={
+                "cve_id": cve_id,
+                "match_classification": candidate.get("match_classification"),
+            },
+        ))
+
     raw_status = report.get("overall_assessment")
     try:
         status = ReportStatus(raw_status)
@@ -1108,6 +1160,7 @@ def adapt_legacy_threat_intel_report(
         "evidence_provenance",
         "missing_context",
         "mitre_candidates",
+        "cve_candidates",
         "threat_claims",
         "conflicts",
         "limitations",
