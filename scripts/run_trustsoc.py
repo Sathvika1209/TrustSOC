@@ -20,6 +20,7 @@ from agents.decision_intelligence import DecisionIntelligenceAgent  # noqa: E402
 from decision.contracts import (  # noqa: E402
     AgentReport,
     InvestigationContext,
+    RetrievalServiceError,
     adapt_legacy_threat_intel_report,
     investigation_context_from_alert,
 )
@@ -359,22 +360,26 @@ def main():
     if args.sample < 1 or args.top_k < 1:
         parser.error("--sample and --top-k must be at least 1.")
 
-    if args.legacy:
-        agent = ThreatIntelAgent()
-        _, _, decision = run_pipeline(
-            agent, args.sample, args.top_k, args.file
-        )
-        if args.json:
-            print(json.dumps(decision, indent=2, default=str))
-        else:
-            print(render_decision_text(decision))
-        return
+    try:
+        if args.legacy:
+            agent = ThreatIntelAgent()
+            _, _, decision = run_pipeline(
+                agent, args.sample, args.top_k, args.file
+            )
+            if args.json:
+                print(json.dumps(decision, indent=2, default=str))
+            else:
+                print(render_decision_text(decision))
+            return
 
-    result = run_full_workflow(
-        sample_number=args.sample,
-        top_k=args.top_k,
-        data_path=args.file,
-    )
+        result = run_full_workflow(
+            sample_number=args.sample,
+            top_k=args.top_k,
+            data_path=args.file,
+        )
+    except RetrievalServiceError as error:
+        sys.stderr.write(f"error ({error.code}): {error.public_message}\n")
+        raise SystemExit(2) from error
     decision = result["decision_report"]
 
     if args.json:

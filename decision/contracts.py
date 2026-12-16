@@ -1140,3 +1140,59 @@ def adapt_legacy_threat_intel_report(
         limitations=tuple(limitations),
         metadata=metadata,
     )
+
+
+class RetrievalServiceError(RuntimeError):
+    """Expected failure when a required threat-intelligence retrieval dependency is unavailable."""
+
+    code = "retrieval_unavailable"
+    category = "retrieval_unavailable"
+    public_message = "Threat intelligence retrieval service is unavailable."
+
+    def __init__(
+        self,
+        message: str | None = None,
+        *,
+        code: str | None = None,
+        category: str | None = None,
+        public_message: str | None = None,
+    ) -> None:
+        if code is not None:
+            self.code = code
+        if category is not None:
+            self.category = category
+        if public_message is not None:
+            self.public_message = public_message
+        super().__init__(message or self.public_message)
+
+    def to_public_dict(self) -> dict[str, str]:
+        return {
+            "code": self.code,
+            "category": self.category,
+            "message": self.public_message,
+            "retrieval_status": "unavailable",
+        }
+
+
+class RetrievalArtifactError(RetrievalServiceError):
+    code = "retrieval_artifact_invalid"
+    category = "artifact_error"
+    public_message = "Threat intelligence retrieval artifacts are invalid or corrupted."
+
+
+class RetrievalModelError(RetrievalServiceError):
+    code = "retrieval_model_unavailable"
+    category = "model_unavailable"
+    public_message = "Threat intelligence embedding model is unavailable."
+
+
+class RetrievalEmbeddingError(RetrievalServiceError):
+    code = "retrieval_embedding_failed"
+    category = "embedding_failed"
+    public_message = "Threat intelligence query embedding failed."
+
+
+class RetrievalIndexError(RetrievalServiceError):
+    code = "retrieval_index_failed"
+    category = "index_failed"
+    public_message = "Threat intelligence index search failed."

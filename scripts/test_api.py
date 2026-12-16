@@ -25,6 +25,10 @@ from decision.contracts import (  # noqa: E402
     FindingStatus,
     InvestigationContext,
     ReportStatus,
+    RetrievalArtifactError,
+    RetrievalEmbeddingError,
+    RetrievalIndexError,
+    RetrievalModelError,
 )
 from decision.provenance import build_sample_provenance  # noqa: E402
 from feedback.models import DecisionAuditRecord, report_fingerprint  # noqa: E402
@@ -863,6 +867,142 @@ class TrustSOCAPITests(unittest.TestCase):
         )
         self.assertEqual(claim_after_expiry.status_code, 200, claim_after_expiry.text)
         self.assertEqual(claim_after_expiry.json()["review"]["status"], "ASSIGNED")
+
+    def test_sensitive_endpoints_require_authentication_and_least_privilege(self):
+        seeded = self.submit_alert("API-AUTH-SEED-1").json()
+        decision_id = seeded["decision_id"]
+
+        unauth = TestClient(self.app)
+        try:
+            self.assertEqual(unauth.get("/health").status_code, 200)
+            self.assertEqual(unauth.get("/auth/me").status_code, 401)
+            self.assertEqual(
+                unauth.post("/alerts", json={"alert": self.alert("UNAUTH-1"), "top_k": 2}).status_code,
+                401,
+            )
+            self.assertEqual(unauth.get("/decisions").status_code, 401)
+            self.assertEqual(unauth.get(f"/decisions/{decision_id}").status_code, 401)
+            self.assertEqual(unauth.get("/reliability").status_code, 401)
+            self.assertEqual(unauth.get("/reviews").status_code, 401)
+            self.assertEqual(unauth.get(f"/reviews/{decision_id}").status_code, 401)
+            self.assertEqual(unauth.get("/analysts").status_code, 401)
+            self.assertEqual(unauth.get("/notifications").status_code, 401)
+        finally:
+            unauth.close()
+
+        # Least privilege: authenticated user with non-analyst role cannot access analyst endpoints.
+        import hashlib
+        import secrets
+        salt = secrets.token_bytes(16)
+        pw_hash = hashlib.scrypt(b"viewer-password", salt=salt, n=2**14, r=8, p=1).hex()
+        store = FeedbackStore(self.database_path)
+        try:
+            store.put_analyst(
+                "viewer-1",
+                "viewer",
+                salt.hex(),
+                pw_hash,
+                datetime.now(timezone.utc).isoformat(),
+            )
+        finally:
+            store.close()
+
+        viewer_client = TestClient(self.app)
+        viewer_client.headers["Authorization"] = "Basic " + base64.b64encode(
+            b"viewer-1:viewer-password"
+        ).decode("ascii")
+        try:
+            me = viewer_client.get("/auth/me")
+            self.assertEqual(me.status_code, 200)
+            self.assertEqual(me.json(), {"analyst_id": "viewer-1", "role": "viewer"})
+            self.assertEqual(
+                viewer_client.post("/alerts", json={"alert": self.alert("VIEWER-1"), "top_k": 2}).status_code,
+                403,
+            )
+            self.assertEqual(viewer_client.get("/decisions").status_code, 403)
+            self.assertEqual(viewer_client.get(f"/decisions/{decision_id}").status_code, 403)
+            self.assertEqual(viewer_client.get("/reliability").status_code, 403)
+            self.assertEqual(viewer_client.get("/reviews").status_code, 403)
+            self.assertEqual(viewer_client.get(f"/reviews/{decision_id}").status_code, 403)
+            self.assertEqual(viewer_client.get(f"/reviews/{decision_id}/history").status_code, 403)
+            self.assertEqual(viewer_client.get("/notifications").status_code, 403)
+            self.assertEqual(viewer_client.get("/analysts").status_code, 403)
+            self.assertEqual(
+                viewer_client.post(
+                    f"/reviews/{decision_id}/claim",
+                    json={"idempotency_key": "viewer-claim"},
+                ).status_code,
+                403,
+            )
+        finally:
+            viewer_client.close()
+
+        # Reviewer remains barred from manager-only endpoints.
+        self.assertEqual(self.client.get("/analysts").status_code, 403)
+        self.assertEqual(self.manager_client.get("/analysts").status_code, 200)
+
+    def test_retrieval_failures_return_sanitized_503_and_persist_nothing(self):
+        cases = (
+            (
+                RetrievalModelError("Model load failed at /srv/secret/hf-cache/weights.bin"),
+                "retrieval_model_unavailable",
+                "model_unavailable",
+            ),
+            (
+                RetrievalEmbeddingError("Encode failed for token buffer /tmp/private"),
+                "retrieval_embedding_failed",
+                "embedding_failed",
+            ),
+            (
+                RetrievalIndexError("FAISS search crashed on C:\\internal\\mitre.faiss"),
+                "retrieval_index_failed",
+                "index_failed",
+            ),
+            (
+                RetrievalArtifactError("FAISS manifest corrupt at /var/lib/trustsoc/mitre_attack.current.json"),
+                "retrieval_artifact_invalid",
+                "artifact_error",
+            ),
+        )
+        for index, (exc, expected_code, expected_category) in enumerate(cases):
+            with self.subTest(expected_code=expected_code):
+                def failing_runner(*, alert, top_k, feedback_database_path, _err=exc):
+                    raise _err
+
+                app = create_app(
+                    Path(self.temporary_directory.name) / f"fail_{index}.sqlite",
+                    workflow_runner=failing_runner,
+                    analyst_config={
+                        "analyst-1": {"password": "analyst-password", "role": "reviewer"},
+                    },
+                )
+                client = TestClient(app)
+                client.headers["Authorization"] = self.client.headers["Authorization"]
+                try:
+                    response = client.post(
+                        "/alerts",
+                        json={"alert": self.alert(f"FAIL-ALERT-{index}"), "top_k": 3},
+                    )
+                    self.assertEqual(response.status_code, 503)
+                    detail = response.json()["detail"]
+                    self.assertEqual(detail["code"], expected_code)
+                    self.assertEqual(detail["category"], expected_category)
+                    self.assertEqual(detail["retrieval_status"], "unavailable")
+                    serialized = json.dumps(response.json())
+                    self.assertNotIn("/srv/secret", serialized)
+                    self.assertNotIn("/tmp/private", serialized)
+                    self.assertNotIn("mitre.faiss", serialized)
+                    self.assertNotIn("mitre_attack.current.json", serialized)
+
+                    # No misleading persisted decision or review record created on failure.
+                    listing = client.get("/decisions")
+                    self.assertEqual(listing.status_code, 200)
+                    self.assertEqual(listing.json()["total"], 0)
+                    reviews = client.get("/reviews")
+                    self.assertEqual(reviews.status_code, 200)
+                    self.assertEqual(reviews.json()["total"], 0)
+                finally:
+                    client.close()
 
 
 if __name__ == "__main__":

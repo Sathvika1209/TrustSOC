@@ -17,11 +17,17 @@ import pandas as pd
 import faiss
 from sentence_transformers import SentenceTransformer
 from retrieval_artifacts import (
+    ArtifactError,
     DOCS_PATH as SHARED_DOCS_PATH,
     MODEL_NAME,
     build_or_reuse_index,
 )
 from decision.contracts import (
+    RetrievalArtifactError,
+    RetrievalEmbeddingError,
+    RetrievalIndexError,
+    RetrievalModelError,
+    RetrievalServiceError,
     evidence_support_issue,
     investigation_context_from_alert,
     is_factual_evidence_eligible,
@@ -71,38 +77,94 @@ DETECTION_EVIDENCE_PATH = (
 
 def load_mitre_documents():
     if not MITRE_DOCS_PATH.exists():
-        raise FileNotFoundError(
-            f"MITRE documents not found: {MITRE_DOCS_PATH}"
+        raise RetrievalArtifactError(
+            f"MITRE documents not found: {MITRE_DOCS_PATH}",
+            public_message="Threat intelligence knowledge-base corpus is unavailable.",
         )
 
-    with open(MITRE_DOCS_PATH, "r", encoding="utf-8") as file:
-        documents = json.load(file)
+    try:
+        with open(MITRE_DOCS_PATH, "r", encoding="utf-8") as file:
+            documents = json.load(file)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise RetrievalArtifactError(
+            f"MITRE documents could not be loaded: {error}",
+        ) from error
 
-    if not documents:
-        raise ValueError("The MITRE document collection is empty.")
+    if not isinstance(documents, list) or not documents:
+        raise RetrievalArtifactError(
+            "The MITRE document collection is empty or malformed.",
+        )
 
     return documents
 
 
 
 def build_mitre_index(documents, model):
-    return build_or_reuse_index(faiss, documents, model, MODEL_NAME)
+    if model is None or not hasattr(model, "encode"):
+        raise RetrievalModelError("Embedding model is unavailable for index initialization.")
+    try:
+        return build_or_reuse_index(faiss, documents, model, MODEL_NAME)
+    except ArtifactError as error:
+        raise RetrievalArtifactError(str(error)) from error
+    except (OSError, RuntimeError, ValueError) as error:
+        raise RetrievalIndexError(
+            f"Could not initialize FAISS retrieval index: {error}",
+            public_message="Threat intelligence retrieval index could not be initialized.",
+        ) from error
 
 
 def retrieve_mitre_evidence(query, documents, model, index, top_k=5):
-    if top_k < 1:
+    if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1:
         raise ValueError("top_k must be at least 1.")
+    if not isinstance(documents, list) or not documents:
+        raise RetrievalArtifactError(
+            "MITRE document corpus is missing or empty.",
+            public_message="Threat intelligence knowledge-base corpus is unavailable.",
+        )
+    if model is None or not hasattr(model, "encode"):
+        raise RetrievalModelError()
+    if index is None or not hasattr(index, "search"):
+        raise RetrievalIndexError(
+            "Retrieval index is unavailable.",
+            public_message="Threat intelligence retrieval index is unavailable.",
+        )
 
-    query_embedding = model.encode(
-        [query],
-        convert_to_numpy=True
-    )
-    query_embedding = np.asarray(query_embedding, dtype="float32")
+    try:
+        query_embedding = model.encode(
+            [query],
+            convert_to_numpy=True
+        )
+        query_embedding = np.asarray(query_embedding, dtype="float32")
+    except RetrievalServiceError:
+        raise
+    except (RuntimeError, OSError, ValueError) as error:
+        raise RetrievalEmbeddingError(f"Query encoding failed: {error}") from error
 
-    distances, indices = index.search(
-        query_embedding,
-        min(top_k, len(documents))
-    )
+    if query_embedding is None:
+        raise RetrievalEmbeddingError("Embedding model returned no embedding vector.")
+    if getattr(query_embedding, "size", None) == 0:
+        raise RetrievalEmbeddingError("Embedding model returned an empty embedding vector.")
+    isfinite = getattr(np, "isfinite", None)
+    all_fn = getattr(np, "all", None)
+    if callable(isfinite) and callable(all_fn) and hasattr(query_embedding, "ndim"):
+        try:
+            if not bool(all_fn(isfinite(query_embedding))):
+                raise RetrievalEmbeddingError("Embedding vector contained non-finite values.")
+        except TypeError:
+            pass
+
+    try:
+        distances, indices = index.search(
+            query_embedding,
+            min(top_k, len(documents))
+        )
+    except RetrievalServiceError:
+        raise
+    except (RuntimeError, OSError, ValueError) as error:
+        raise RetrievalIndexError(f"FAISS index search failed: {error}") from error
+
+    if len(distances) == 0 or len(indices) == 0:
+        return []
 
     results = []
 
@@ -113,7 +175,12 @@ def retrieve_mitre_evidence(query, documents, model, index, top_k=5):
         if document_index < 0:
             continue
 
-        document = documents[int(document_index)]
+        idx_int = int(document_index)
+        if idx_int >= len(documents):
+            raise RetrievalArtifactError(
+                f"FAISS index returned out-of-range document index {idx_int} for corpus size {len(documents)}."
+            )
+        document = documents[idx_int]
 
         results.append({
             "rank": rank,
@@ -491,24 +558,34 @@ def _read_csv_headers(path):
 def load_detection_evidence():
     """Load structured MITRE detection guidance indexed by technique ID."""
     if not DETECTION_EVIDENCE_PATH.exists():
-        raise FileNotFoundError(
-            "Detection evidence file not found: "
-            f"{DETECTION_EVIDENCE_PATH}"
+        raise RetrievalArtifactError(
+            f"Detection evidence file not found: {DETECTION_EVIDENCE_PATH}",
+            public_message="Threat intelligence detection reference artifacts are unavailable.",
         )
 
-    with DETECTION_EVIDENCE_PATH.open("r", encoding="utf-8") as file:
-        records = json.load(file)
+    try:
+        with DETECTION_EVIDENCE_PATH.open("r", encoding="utf-8") as file:
+            records = json.load(file)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise RetrievalArtifactError(
+            f"Detection evidence could not be loaded: {error}",
+        ) from error
+
+    if not isinstance(records, list):
+        raise RetrievalArtifactError("Detection evidence file is malformed.")
 
     evidence_by_technique = {}
 
     for record in records:
+        if not isinstance(record, Mapping):
+            raise RetrievalArtifactError("Detection evidence entry is malformed.")
         technique_id = record.get("technique_id")
 
         if not technique_id:
             continue
 
         if technique_id in evidence_by_technique:
-            raise ValueError(
+            raise RetrievalArtifactError(
                 f"Duplicate detection evidence for {technique_id}"
             )
 

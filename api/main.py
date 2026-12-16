@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import hashlib
 import hmac
 import json
+import logging
 import os
 from pathlib import Path
 import secrets
@@ -23,7 +24,7 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from agents.context_analysis import ContextAnalysisAgent
 from agents.decision_intelligence import DecisionIntelligenceAgent
 from agents.risk_assessment import RiskAssessmentAgent
-from decision.contracts import EvidenceItem
+from decision.contracts import EvidenceItem, RetrievalServiceError
 from feedback.models import (
     Action,
     AnalystFeedbackEvent,
@@ -53,6 +54,9 @@ PROJECT_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_DATABASE_PATH = (
     PROJECT_DIR / "data" / "trustsoc_feedback.sqlite3"
 )
+ANALYST_ROLES = frozenset({"reviewer", "review_manager", "admin"})
+MANAGER_ROLES = frozenset({"review_manager", "admin"})
+logger = logging.getLogger(__name__)
 
 WorkflowRunner = Callable[..., Mapping[str, Any]]
 
@@ -502,6 +506,21 @@ def create_app(
             raise unauthorized
         return {"analyst_id": analyst["analyst_id"], "role": analyst["role"]}
 
+    def require_roles(allowed_roles: frozenset[str]):
+        def dependency(
+            actor: dict[str, Any] = Depends(authenticated_analyst),
+        ) -> dict[str, Any]:
+            if actor.get("role") not in allowed_roles:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Analyst role is not permitted to perform this operation.",
+                )
+            return actor
+        return dependency
+
+    analyst_access = Depends(require_roles(ANALYST_ROLES))
+    manager_access = Depends(require_roles(MANAGER_ROLES))
+
     def review_service(store: FeedbackStore) -> ReviewService:
         return ReviewService(
             store,
@@ -522,7 +541,10 @@ def create_app(
         return {"status": "ok", "database": "available"}
 
     @app.post("/alerts", status_code=status.HTTP_201_CREATED)
-    def submit_alert(submission: AlertSubmission) -> dict[str, Any]:
+    def submit_alert(
+        submission: AlertSubmission,
+        actor: dict[str, Any] = analyst_access,
+    ) -> dict[str, Any]:
         if submission.alert is None and submission.payload is None:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -572,6 +594,16 @@ def create_app(
                 top_k=submission.top_k,
                 feedback_database_path=app.state.database_path,
             )
+        except RetrievalServiceError as error:
+            logger.exception(
+                "Threat intelligence retrieval failure during alert submission by %s (%s).",
+                actor["analyst_id"],
+                error.code,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=error.to_public_dict(),
+            ) from error
         except (TypeError, ValueError) as error:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -602,6 +634,7 @@ def create_app(
     def list_decisions(
         limit: int = Query(default=100, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
+        actor: dict[str, Any] = analyst_access,
     ) -> dict[str, Any]:
         store = FeedbackStore(app.state.database_path)
         try:
@@ -633,7 +666,10 @@ def create_app(
         }
 
     @app.get("/decisions/{identifier}")
-    def get_decision(identifier: str) -> dict[str, Any]:
+    def get_decision(
+        identifier: str,
+        actor: dict[str, Any] = analyst_access,
+    ) -> dict[str, Any]:
         store = FeedbackStore(app.state.database_path)
         try:
             record = store.get_decision(identifier)
@@ -676,7 +712,7 @@ def create_app(
     def submit_feedback(
         decision_id: str,
         submission: FeedbackSubmission,
-        actor: dict[str, Any] = Depends(authenticated_analyst),
+        actor: dict[str, Any] = analyst_access,
     ) -> JSONResponse:
         event = _make_feedback_event(decision_id, submission)
         if event.analyst_id != actor["analyst_id"]:
@@ -748,10 +784,8 @@ def create_app(
 
     @app.get("/analysts")
     def list_analysts(
-        actor: dict[str, Any] = Depends(authenticated_analyst),
+        actor: dict[str, Any] = manager_access,
     ) -> dict[str, Any]:
-        if actor["role"] not in {"review_manager", "admin"}:
-            raise HTTPException(status_code=403, detail="A review manager role is required.")
         store = FeedbackStore(app.state.database_path)
         try:
             analysts = store.list_analysts()
@@ -762,7 +796,7 @@ def create_app(
     @app.get("/reviews")
     def list_reviews(
         include_resolved: bool = Query(default=False),
-        actor: dict[str, Any] = Depends(authenticated_analyst),
+        actor: dict[str, Any] = analyst_access,
     ) -> dict[str, Any]:
         store = FeedbackStore(app.state.database_path)
         try:
@@ -818,7 +852,7 @@ def create_app(
     @app.get("/reviews/{decision_id}")
     def get_review_detail(
         decision_id: str,
-        actor: dict[str, Any] = Depends(authenticated_analyst),
+        actor: dict[str, Any] = analyst_access,
     ) -> dict[str, Any]:
         store = FeedbackStore(app.state.database_path)
         try:
@@ -847,7 +881,7 @@ def create_app(
     @app.get("/reviews/{decision_id}/history")
     def get_review_history(
         decision_id: str,
-        actor: dict[str, Any] = Depends(authenticated_analyst),
+        actor: dict[str, Any] = analyst_access,
     ) -> dict[str, Any]:
         result = get_review_detail(decision_id, actor)
         return {"decision_id": decision_id, "history": result["history"]}
@@ -856,7 +890,7 @@ def create_app(
     def assign_review(
         decision_id: str,
         submission: ReviewAssignment,
-        actor: dict[str, Any] = Depends(authenticated_analyst),
+        actor: dict[str, Any] = manager_access,
     ) -> dict[str, Any]:
         store = FeedbackStore(app.state.database_path)
         try:
@@ -876,7 +910,7 @@ def create_app(
     def claim_review(
         decision_id: str,
         submission: ReviewLifecycleRequest,
-        actor: dict[str, Any] = Depends(authenticated_analyst),
+        actor: dict[str, Any] = analyst_access,
     ) -> dict[str, Any]:
         store = FeedbackStore(app.state.database_path)
         try:
@@ -895,7 +929,7 @@ def create_app(
     def start_review(
         decision_id: str,
         submission: ReviewLifecycleRequest,
-        actor: dict[str, Any] = Depends(authenticated_analyst),
+        actor: dict[str, Any] = analyst_access,
     ) -> dict[str, Any]:
         store = FeedbackStore(app.state.database_path)
         try:
@@ -914,7 +948,7 @@ def create_app(
     def submit_review_decision(
         decision_id: str,
         submission: FeedbackSubmission,
-        actor: dict[str, Any] = Depends(authenticated_analyst),
+        actor: dict[str, Any] = analyst_access,
     ) -> JSONResponse:
         event = _make_feedback_event(decision_id, submission)
         if event.analyst_id != actor["analyst_id"]:
@@ -949,7 +983,7 @@ def create_app(
 
     @app.get("/notifications")
     def get_notifications(
-        actor: dict[str, Any] = Depends(authenticated_analyst),
+        actor: dict[str, Any] = analyst_access,
     ) -> dict[str, Any]:
         store = FeedbackStore(app.state.database_path)
         try:
@@ -963,7 +997,7 @@ def create_app(
     @app.post("/notifications/{notification_id}/read")
     def mark_notification_read(
         notification_id: str,
-        actor: dict[str, Any] = Depends(authenticated_analyst),
+        actor: dict[str, Any] = analyst_access,
     ) -> dict[str, bool]:
         store = FeedbackStore(app.state.database_path)
         try:
@@ -977,7 +1011,9 @@ def create_app(
         return {"read": True}
 
     @app.get("/reliability")
-    def get_reliability_profiles() -> dict[str, Any]:
+    def get_reliability_profiles(
+        actor: dict[str, Any] = analyst_access,
+    ) -> dict[str, Any]:
         store = FeedbackStore(app.state.database_path)
         try:
             profiles = FeedbackService(store).get_reliability_profiles()
