@@ -3,12 +3,34 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#090e18" />
+    <meta name="theme-color" content="#0b1018" />
     <meta
       name="description"
       content="TrustSOC analyst dashboard for evidence-led security investigations."
     />
     <title>TrustSOC | Security Operations</title>
+    <script>
+      (function () {
+        var theme = "dark";
+        try {
+          var saved = window.localStorage.getItem("trustsoc-theme");
+          if (saved === "light" || saved === "dark") {
+            theme = saved;
+          } else if (
+            window.matchMedia &&
+            window.matchMedia("(prefers-color-scheme: light)").matches
+          ) {
+            theme = "light";
+          }
+        } catch (e) {}
+        document.documentElement.setAttribute("data-theme", theme);
+        document.documentElement.style.colorScheme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) {
+          meta.setAttribute("content", theme === "light" ? "#f3f5f8" : "#0b1018");
+        }
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

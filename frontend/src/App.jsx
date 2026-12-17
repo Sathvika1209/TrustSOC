@@ -17,6 +17,13 @@ import {
   submitReviewDecision,
 } from "./api.js";
 import DecisionDetails from "./components/DecisionDetails.jsx";
+import { normalizeDecisionPhase3 } from "./challenges.js";
+import {
+  applyTheme,
+  persistTheme,
+  resolveInitialTheme,
+  toggleThemeValue,
+} from "./theme.js";
 
 const AGENTS = [
   ["threat_intelligence", "Threat Intelligence"],
@@ -36,7 +43,23 @@ function StatusBadge({ value }) {
   return <span className={`status-badge status-${String(value || "unknown").toLowerCase()}`}>{label}</span>;
 }
 
-function AnalystLogin({ onAuthenticated }) {
+function ThemeToggle({ theme, onToggle }) {
+  const nextLabel = theme === "light" ? "Dark theme" : "Light theme";
+  return (
+    <button
+      type="button"
+      className="theme-toggle"
+      onClick={onToggle}
+      aria-label={`Switch to ${nextLabel.toLowerCase()}`}
+      title={`Switch to ${nextLabel.toLowerCase()}`}
+    >
+      <span aria-hidden="true">{theme === "light" ? "☾" : "☀"}</span>
+      <span>{nextLabel}</span>
+    </button>
+  );
+}
+
+function AnalystLogin({ onAuthenticated, theme, onToggleTheme }) {
   const [analystId, setAnalystId] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
@@ -59,6 +82,9 @@ function AnalystLogin({ onAuthenticated }) {
 
   return (
     <main className="login-shell">
+      <div className="login-topbar">
+        <ThemeToggle theme={theme} onToggle={onToggleTheme} />
+      </div>
       <form className="login-panel" onSubmit={submit}>
         <div className="brand-mark" aria-hidden="true">◈</div>
         <div className="eyebrow">TRUSTSOC ANALYST ACCESS</div>
@@ -182,6 +208,7 @@ function NewAlertDialog({ onClose, onCreated }) {
 }
 
 function App() {
+  const [theme, setTheme] = useState(() => resolveInitialTheme());
   const [analyst, setAnalyst] = useState(null);
   const [health, setHealth] = useState("checking");
   const [healthError, setHealthError] = useState("");
@@ -353,8 +380,26 @@ function App() {
     setNotifications([]);
   }
 
+  useEffect(() => {
+    applyTheme(theme);
+  }, [theme]);
+
+  function handleToggleTheme() {
+    setTheme((current) => {
+      const next = toggleThemeValue(current);
+      persistTheme(next);
+      return next;
+    });
+  }
+
   if (!analyst) {
-    return <AnalystLogin onAuthenticated={setAnalyst} />;
+    return (
+      <AnalystLogin
+        onAuthenticated={setAnalyst}
+        theme={theme}
+        onToggleTheme={handleToggleTheme}
+      />
+    );
   }
 
   return (
@@ -386,6 +431,7 @@ function App() {
         <header className="topbar">
           <div className="breadcrumb">Security Operations <span>/</span> Overview</div>
           <div className="topbar-actions">
+            <ThemeToggle theme={theme} onToggle={handleToggleTheme} />
             <div className={`connection-pill ${health}`}><span className="health-dot" />{health === "online" ? "Connected" : health === "checking" ? "Connecting" : "Disconnected"}</div>
             <button className="button button-secondary refresh-button" onClick={() => refreshDashboard()} disabled={refreshing}>
               <span className={refreshing ? "refresh-icon spinning" : "refresh-icon"}>↻</span>
@@ -429,18 +475,35 @@ function App() {
           {reviewError ? <div className="subtle-error">{reviewError}</div> : reviewQueue.length ? (
             <div className="table-scroll">
               <table className="investigation-table review-queue-table">
-                <thead><tr><th>INVESTIGATION</th><th>PRIORITY</th><th>CONFIDENCE</th><th>REVIEW STATUS</th><th>ASSIGNED ANALYST</th><th>EVIDENCE / CONFLICTS</th><th>DUE</th></tr></thead>
-                <tbody>{reviewQueue.map((item) => (
+                <thead><tr><th>INVESTIGATION</th><th>PRIORITY</th><th>CONFIDENCE</th><th>REVIEW STATUS</th><th>ASSIGNED ANALYST</th><th>EVIDENCE / CHALLENGES</th><th>DUE</th></tr></thead>
+                <tbody>{reviewQueue.map((item) => {
+                  const phase3 = normalizeDecisionPhase3(item);
+                  const blockingCount = phase3.blockingChallengeIds.length;
+                  const reopenedCount = phase3.reopenedChallengeIds.length;
+                  const totalChallenges = phase3.counts.total;
+                  return (
                   <tr key={item.decision_id} className={selectedId === item.decision_id ? "selected-row" : ""} onClick={() => { setSelectedId(item.decision_id); setOpenReview(true); }} tabIndex={0} onKeyDown={(event) => { if (event.key === "Enter") { setSelectedId(item.decision_id); setOpenReview(true); } }}>
                     <td><strong className="id-text">{item.investigation_id}</strong><span className="subline">{item.decision_id}</span></td>
                     <td><StatusBadge value={item.priority || "unassessed"} /></td>
                     <td><StatusBadge value={item.confidence || "unassessed"} /></td>
-                    <td><StatusBadge value={item.status} />{item.overdue && <span className="overdue-mark">Overdue</span>}</td>
+                    <td>
+                      <StatusBadge value={item.status} />
+                      {item.overdue && <span className="overdue-mark">Overdue</span>}
+                      {reopenedCount > 0 && <span className="overdue-mark">Reopened ({reopenedCount})</span>}
+                    </td>
                     <td>{item.assigned_analyst_id || "Unassigned"}</td>
-                    <td>{item.evidence_count} items · {item.conflicts.length} conflicts</td>
+                    <td>
+                      <span>{item.evidence_count} items · {item.conflicts.length} conflicts</span>
+                      {totalChallenges > 0 && (
+                        <span className="subline">
+                          {blockingCount > 0 ? `${blockingCount} blocking challenge${blockingCount === 1 ? "" : "s"}` : `${totalChallenges} challenge${totalChallenges === 1 ? "" : "s"} resolved/advisory`}
+                        </span>
+                      )}
+                    </td>
                     <td className="timestamp-cell">{formatTime(item.due_at)}</td>
                   </tr>
-                ))}</tbody>
+                  );
+                })}</tbody>
               </table>
             </div>
           ) : <div className="empty-state compact-empty">No open reviews are assigned or available to this analyst.</div>}
@@ -480,13 +543,30 @@ function App() {
           ) : (
             <div className="table-scroll">
               <table className="investigation-table">
-                <thead><tr><th>INVESTIGATION / ALERT</th><th>DECISION</th><th>REVIEW</th><th>AGENT ACTIVITY</th><th>CREATED</th><th /></tr></thead>
+                <thead><tr><th>INVESTIGATION / ALERT</th><th>DECISION</th><th>SUFFICIENCY &amp; CHALLENGES</th><th>REVIEW</th><th>AGENT ACTIVITY</th><th>CREATED</th><th /></tr></thead>
                 <tbody>
-                  {visibleDecisions.map((item) => (
+                  {visibleDecisions.map((item) => {
+                    const phase3 = normalizeDecisionPhase3(item);
+                    const overallStatus = phase3.evidenceSufficiency?.overall?.status;
+                    return (
                     <tr key={item.decision_id} className={selectedId === item.decision_id ? "selected-row" : ""} onClick={() => { setSelectedId(item.decision_id); setOpenReview(false); }} tabIndex={0} onKeyDown={(event) => { if (event.key === "Enter") { setSelectedId(item.decision_id); setOpenReview(false); } }}>
                       <td><strong className="id-text">{item.investigation_id || "Investigation"}</strong><span className="subline">{item.alert_id || item.decision_id}</span></td>
                       <td><StatusBadge value={item.decision_status} /></td>
-                      <td><StatusBadge value={item.review_status} /></td>
+                      <td>
+                        {overallStatus ? <StatusBadge value={overallStatus} /> : <span className="muted">Legacy record</span>}
+                        {phase3.counts.total > 0 && (
+                          <span className="subline">
+                            {phase3.blockingChallengeIds.length > 0
+                              ? `${phase3.blockingChallengeIds.length} blocking · ${phase3.counts.total} total`
+                              : `${phase3.counts.total} challenge${phase3.counts.total === 1 ? "" : "s"}`}
+                            {phase3.reopenedChallengeIds.length > 0 ? ` · ${phase3.reopenedChallengeIds.length} reopened` : ""}
+                          </span>
+                        )}
+                      </td>
+                      <td>
+                        <StatusBadge value={item.review_status} />
+                        {phase3.reopenedChallengeIds.length > 0 && <span className="overdue-mark">Reopened</span>}
+                      </td>
                       <td>
                         <div className="agent-dots" title={AGENTS.map(([id, name]) => `${name}: ${item.agent_activity?.[id] || "missing"}`).join(" · ")}>
                           {AGENTS.map(([id, name]) => <span key={id} className={`agent-dot dot-${item.agent_activity?.[id] || "missing"}`} aria-label={`${name}: ${item.agent_activity?.[id] || "missing"}`} />)}
@@ -495,7 +575,8 @@ function App() {
                       <td className="timestamp-cell">{formatTime(item.created_at)}</td>
                       <td className="row-arrow">›</td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
