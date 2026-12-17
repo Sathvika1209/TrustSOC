@@ -28,6 +28,7 @@ from decision.contracts import EvidenceItem, RetrievalServiceError
 from feedback.models import (
     Action,
     AnalystFeedbackEvent,
+    ChallengeResolution,
     DecisionAuditRecord,
     FindingAssessment,
     report_fingerprint,
@@ -86,6 +87,7 @@ class FeedbackSubmission(BaseModel):
     requested_evidence: list[str] = Field(default_factory=list)
     finding_assessments: list[dict[str, Any]] = Field(default_factory=list)
     analyst_evidence: list[dict[str, Any]] = Field(default_factory=list)
+    challenge_resolutions: list[dict[str, Any]] = Field(default_factory=list)
     supersedes_feedback_id: str | None = None
     revision: int = Field(default=0, ge=0)
 
@@ -142,15 +144,64 @@ class LocalWorkflowRunner:
             )
 
 
+def _challenge_projection_fields(
+    decision_metadata: Mapping[str, Any],
+    review_record: Mapping[str, Any] | None = None,
+    challenge_projection: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    raw_challenges = decision_metadata.get("independent_challenges", [])
+    independent_challenges = (
+        list(raw_challenges)
+        if isinstance(raw_challenges, (list, tuple))
+        else []
+    )
+    source = (
+        review_record
+        if review_record is not None
+        else (challenge_projection or {})
+    )
+    raw_resolutions = source.get(
+        "challenge_resolutions", source.get("challenges", [])
+    )
+    challenge_resolutions = (
+        list(raw_resolutions)
+        if isinstance(raw_resolutions, (list, tuple))
+        else []
+    )
+    return {
+        "evidence_sufficiency": decision_metadata.get("evidence_sufficiency"),
+        "independent_challenges": independent_challenges,
+        "challenge_resolutions": challenge_resolutions,
+        "blocking_challenge_ids": list(
+            source.get("blocking_challenge_ids", [])
+        ),
+        "reopened_challenge_ids": list(
+            source.get("reopened_challenge_ids", [])
+        ),
+        "unresolved_material_challenge_ids": list(
+            source.get("unresolved_material_challenge_ids", [])
+        ),
+        "has_unresolved_material_challenges": bool(
+            source.get("has_unresolved_material_challenges", False)
+        ),
+    }
+
+
 def _decision_payload(
     record: DecisionAuditRecord,
     feedback_events: tuple[dict[str, Any], ...] = (),
     review_record: Mapping[str, Any] | None = None,
     review_history: tuple[dict[str, Any], ...] = (),
+    challenge_projection: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     decision = record.decision_report
     decision_data = decision.to_dict()
     decision_metadata = decision.metadata.get("decision", {})
+    projection_fields = _challenge_projection_fields(
+        decision_metadata,
+        review_record=review_record,
+        challenge_projection=challenge_projection,
+    )
     specialist_reports = {
         report.agent_id: report for report in record.source_reports
     }
@@ -217,6 +268,7 @@ def _decision_payload(
             "trust_weighted_consensus"
         ),
         "agent_reliability": decision_metadata.get("agent_reliability"),
+        **projection_fields,
         "feedback_events": list(feedback_events),
         "review_history": list(review_history),
         "conflicts": {
@@ -289,6 +341,14 @@ def _decision_payload(
                 (review_record.get("feedback_id") if review_record is not None else None)
                 or (latest_feedback["feedback_id"] if latest_feedback else None)
             ),
+            "blocking_challenge_ids": projection_fields["blocking_challenge_ids"],
+            "reopened_challenge_ids": projection_fields["reopened_challenge_ids"],
+            "unresolved_material_challenge_ids": projection_fields[
+                "unresolved_material_challenge_ids"
+            ],
+            "has_unresolved_material_challenges": projection_fields[
+                "has_unresolved_material_challenges"
+            ],
         },
     }
 
@@ -316,8 +376,14 @@ def _decision_summary(
     record: DecisionAuditRecord,
     feedback_events: tuple[dict[str, Any], ...],
     review_record: Mapping[str, Any] | None = None,
+    challenge_projection: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     decision_metadata = record.decision_report.metadata.get("decision", {})
+    projection_fields = _challenge_projection_fields(
+        decision_metadata,
+        review_record=review_record,
+        challenge_projection=challenge_projection,
+    )
     review = decision_metadata.get("human_review", {})
     review_status, _ = _review_state(review, feedback_events)
     if review_record is not None:
@@ -356,6 +422,7 @@ def _decision_summary(
                 record.decision_report.status.value
             ),
         },
+        **projection_fields,
     }
 
 
@@ -381,6 +448,10 @@ def _make_feedback_event(
             analyst_evidence=tuple(
                 EvidenceItem.from_dict(item)
                 for item in submission.analyst_evidence
+            ),
+            challenge_resolutions=tuple(
+                ChallengeResolution.from_dict(item)
+                for item in submission.challenge_resolutions
             ),
             supersedes_feedback_id=submission.supersedes_feedback_id,
             revision=submission.revision,
@@ -642,10 +713,13 @@ def create_app(
             lifecycle = review_service(store)
             for record in records:
                 lifecycle.ensure_review(record)
-            lifecycle.process_time_events()
+            reviews_by_id = {
+                item["decision_id"]: item
+                for item in lifecycle.list_reviews()
+            }
             summaries = []
             for record in records:
-                review = store.get_review(record.decision_id)
+                review = reviews_by_id.get(record.decision_id)
                 summaries.append(_decision_summary(
                     record,
                     store.list_feedback_events(record.decision_id),
@@ -773,6 +847,21 @@ def create_app(
                 "duplicate": receipt.duplicate if receipt else True,
                 "updated_agents": list(receipt.updated_agents) if receipt else [],
                 "review_status": review["status"],
+                "challenge_resolutions": list(
+                    review.get("challenge_resolutions", [])
+                ),
+                "blocking_challenge_ids": list(
+                    review.get("blocking_challenge_ids", [])
+                ),
+                "reopened_challenge_ids": list(
+                    review.get("reopened_challenge_ids", [])
+                ),
+                "unresolved_material_challenge_ids": list(
+                    review.get("unresolved_material_challenge_ids", [])
+                ),
+                "has_unresolved_material_challenges": bool(
+                    review.get("has_unresolved_material_challenges", False)
+                ),
             },
         )
 
@@ -815,7 +904,11 @@ def create_app(
             for review in lifecycle.list_reviews():
                 if not review["required"]:
                     continue
-                if not include_resolved and review["status"] == ReviewState.RESOLVED.value:
+                if (
+                    not include_resolved
+                    and review["status"] == ReviewState.RESOLVED.value
+                    and not review.get("reopened_challenge_ids")
+                ):
                     continue
                 if actor["role"] not in {"review_manager", "admin"} and (
                     review["assigned_analyst_id"] not in {None, actor["analyst_id"]}
@@ -829,6 +922,7 @@ def create_app(
                 confidence = metadata.get("confidence_assessment", {})
                 evidence_count = len(record.context.evidence) + len(record.decision_report.evidence)
                 evidence_count += sum(len(report.evidence) for report in record.source_reports)
+                raw_challenges = metadata.get("independent_challenges", [])
                 reviews.append({
                     **review,
                     "priority": priority.get("priority") if isinstance(priority, Mapping) else None,
@@ -836,6 +930,12 @@ def create_app(
                     "evidence_count": evidence_count,
                     "conflicts": list(record.decision_report.conflicts),
                     "recommended_action": metadata.get("recommended_action", {}).get("action"),
+                    "evidence_sufficiency": metadata.get("evidence_sufficiency"),
+                    "independent_challenges": (
+                        list(raw_challenges)
+                        if isinstance(raw_challenges, (list, tuple))
+                        else []
+                    ),
                     "decision_created_at": record.created_at.isoformat(),
                     "overdue": bool(
                         review.get("due_at")
@@ -965,10 +1065,12 @@ def create_app(
             )
         except ReviewAuthorizationError as error:
             raise HTTPException(status_code=403, detail=str(error)) from error
+        except ReviewError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
         except IdempotencyConflictError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
-        except (ReviewError, ValueError) as error:
-            raise HTTPException(status_code=409, detail=str(error)) from error
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
         finally:
             store.close()
         return JSONResponse(

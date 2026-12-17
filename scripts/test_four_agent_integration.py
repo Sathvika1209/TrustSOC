@@ -197,6 +197,15 @@ class RealFourAgentIntegrationTests(unittest.TestCase):
         self.assertEqual(decision["recommended_action"]["action"], "collect_missing_context")
         self.assertTrue(decision["human_review"]["required"])
         self.assertIn("endpoint_telemetry", context_report.missing_information)
+        self.assertEqual(
+            decision["evidence_sufficiency"]["overall"]["status"],
+            "insufficient",
+        )
+        self.assertTrue(any(
+            c["category"] == "missing_critical_context"
+            and c["materiality"] == "material"
+            for c in decision["independent_challenges"]
+        ))
 
     def test_scenario_b_evidence_rich_single_source_activates_consensus_without_inflation(self):
         alert = _base_full_context_payload("e2e-single-rich-1")
@@ -252,6 +261,19 @@ class RealFourAgentIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(decision["confidence_assessment"]["independent_source_count"], 1)
         self.assertEqual(decision["confidence_assessment"]["level"], "low")
+        self.assertEqual(
+            decision["evidence_sufficiency"]["claims"][0]["status"],
+            "sufficient",
+        )
+        self.assertEqual(
+            decision["evidence_sufficiency"]["overall"]["status"],
+            "insufficient",
+        )
+        self.assertTrue(any(
+            c["category"] == "shared_source_dependence"
+            and c["materiality"] == "material"
+            for c in decision["independent_challenges"]
+        ))
 
     def test_scenario_c_independent_corroboration_uses_real_source_provenance(self):
         # Source 1 (edr-sensor-1): security detection + endpoint telemetry
@@ -332,6 +354,27 @@ class RealFourAgentIntegrationTests(unittest.TestCase):
             sorted(confidence["supporting_agents"]),
             ["context_analysis", "threat_intelligence"],
         )
+        self.assertEqual(confidence["unresolved_material_challenge_count"], 0)
+        self.assertEqual(
+            decision["evidence_sufficiency"]["claims"][0]["status"],
+            "sufficient",
+        )
+        self.assertEqual(
+            decision["evidence_sufficiency"]["risk_dimensions"]["impact"]["status"],
+            "insufficient",
+        )
+        self.assertEqual(
+            decision["evidence_sufficiency"]["overall"]["status"],
+            "insufficient",
+        )
+        self.assertIn(
+            "unassessed_risk_dimension:impact",
+            decision["evidence_sufficiency"]["overall"]["missing_requirements"],
+        )
+        self.assertTrue(all(
+            c["materiality"] == "advisory"
+            for c in decision["independent_challenges"]
+        ))
 
     def test_scenario_d_conflicting_evidence_preserves_disagreement_and_human_review(self):
         # edr-sensor-1 supports detection + T1016; cmdb-change-control (disjoint source) asserts allowlisted maintenance.
@@ -415,6 +458,19 @@ class RealFourAgentIntegrationTests(unittest.TestCase):
         self.assertEqual(decision["confidence_assessment"]["level"], "insufficient_evidence")
         self.assertTrue(decision["human_review"]["required"])
         self.assertEqual(decision["recommended_action"]["action"], "review_conflicting_evidence")
+        self.assertEqual(
+            decision["evidence_sufficiency"]["claims"][0]["status"],
+            "conflicting",
+        )
+        self.assertEqual(
+            decision["evidence_sufficiency"]["overall"]["status"],
+            "conflicting",
+        )
+        self.assertTrue(any(
+            c["category"] == "contradictory_evidence"
+            and c["materiality"] == "material"
+            for c in decision["independent_challenges"]
+        ))
 
     def test_scenario_e_complete_evidence_backed_risk_assessment_and_rationale_traceability(self):
         alert = _base_full_context_payload(
@@ -496,6 +552,19 @@ class RealFourAgentIntegrationTests(unittest.TestCase):
         self.assertEqual(decision["confidence_assessment"]["level"], "high")
         self.assertTrue(decision["investigation_priority"]["dimensions"]["likelihood"]["rationale"])
         self.assertTrue(decision["investigation_priority"]["dimensions"]["impact"]["rationale"])
+        for dim in ("severity", "likelihood", "impact"):
+            self.assertEqual(
+                decision["evidence_sufficiency"]["risk_dimensions"][dim]["status"],
+                "sufficient",
+            )
+        self.assertEqual(
+            decision["evidence_sufficiency"]["overall"]["status"],
+            "sufficient",
+        )
+        self.assertEqual(
+            decision["confidence_assessment"]["unresolved_material_challenge_count"],
+            0,
+        )
 
 
 if __name__ == "__main__":

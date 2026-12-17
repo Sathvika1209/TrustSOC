@@ -6,6 +6,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
+import hashlib
 import json
 import math
 import re
@@ -1249,3 +1250,285 @@ class RetrievalIndexError(RetrievalServiceError):
     code = "retrieval_index_failed"
     category = "index_failed"
     public_message = "Threat intelligence index search failed."
+
+
+class EvidenceSufficiencyStatus(str, Enum):
+    SUFFICIENT = "sufficient"
+    INSUFFICIENT = "insufficient"
+    CONFLICTING = "conflicting"
+    UNVERIFIABLE = "unverifiable"
+
+
+class ChallengeCategory(str, Enum):
+    CONTRADICTORY_EVIDENCE = "contradictory_evidence"
+    PLAUSIBLE_BENIGN_ALTERNATIVE = "plausible_benign_alternative"
+    SHARED_SOURCE_DEPENDENCE = "shared_source_dependence"
+    CONCLUSION_EXCEEDS_EVIDENCE = "conclusion_exceeds_evidence"
+    UNVERIFIED_REFERENCE_OR_INFERENCE = "unverified_reference_or_inference"
+    MISSING_CRITICAL_CONTEXT = "missing_critical_context"
+
+
+class ChallengeMateriality(str, Enum):
+    MATERIAL = "material"
+    ADVISORY = "advisory"
+
+
+_VALID_TARGET_SCOPES = frozenset({
+    "claim",
+    "risk_dimension",
+    "investigation",
+    "specialist_report",
+})
+
+
+def build_challenge_id(
+    *,
+    category: ChallengeCategory | str,
+    target_scope: str,
+    target_id: str,
+    challenged_assumption: str,
+    affected_conclusion: str,
+    challenged_finding_refs: Sequence[str] = (),
+    supporting_evidence_ids: Sequence[str] = (),
+    missing_context_categories: Sequence[str] = (),
+) -> str:
+    """Build a deterministic, collision-safe challenge identifier."""
+    category_enum = _enum_value(category, ChallengeCategory, "category")
+    scope_text = _require_text(target_scope, "target_scope").strip()
+    target_text = _require_text(target_id, "target_id").strip()
+    assumption_text = " ".join(
+        _require_text(challenged_assumption, "challenged_assumption").split()
+    )
+    conclusion_text = " ".join(
+        _require_text(affected_conclusion, "affected_conclusion").split()
+    )
+    payload = {
+        "category": category_enum.value,
+        "target_scope": scope_text,
+        "target_id": target_text,
+        "challenged_assumption": assumption_text,
+        "affected_conclusion": conclusion_text,
+        "challenged_finding_refs": sorted(
+            set(_string_tuple(challenged_finding_refs, "challenged_finding_refs"))
+        ),
+        "supporting_evidence_ids": sorted(
+            set(_string_tuple(supporting_evidence_ids, "supporting_evidence_ids"))
+        ),
+        "missing_context_categories": sorted(
+            set(
+                _string_tuple(
+                    missing_context_categories,
+                    "missing_context_categories",
+                )
+            )
+        ),
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode(
+        "utf-8"
+    )
+    digest = hashlib.sha256(encoded).hexdigest()[:16]
+    return f"ch-{category_enum.value}-{scope_text}-{digest}"
+
+
+@dataclass(frozen=True)
+class SufficiencyAssessment:
+    target_scope: str
+    target_id: str
+    status: EvidenceSufficiencyStatus | str
+    rationale: str
+    supporting_evidence_ids: tuple[str, ...] = ()
+    contradicting_evidence_ids: tuple[str, ...] = ()
+    ineligible_evidence_ids: tuple[str, ...] = ()
+    missing_requirements: tuple[str, ...] = ()
+    independent_source_count: int = 0
+    blocking_challenge_ids: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        scope = _require_text(self.target_scope, "target_scope").strip()
+        if scope not in _VALID_TARGET_SCOPES:
+            raise ValueError(
+                "target_scope must be one of: "
+                + ", ".join(sorted(_VALID_TARGET_SCOPES))
+                + "."
+            )
+        object.__setattr__(self, "target_scope", scope)
+        object.__setattr__(
+            self, "target_id", _require_text(self.target_id, "target_id").strip()
+        )
+        object.__setattr__(
+            self,
+            "status",
+            _enum_value(self.status, EvidenceSufficiencyStatus, "status"),
+        )
+        object.__setattr__(
+            self, "rationale", _require_text(self.rationale, "rationale")
+        )
+        for field_name in (
+            "supporting_evidence_ids",
+            "contradicting_evidence_ids",
+            "ineligible_evidence_ids",
+            "missing_requirements",
+            "blocking_challenge_ids",
+        ):
+            values = tuple(
+                dict.fromkeys(_string_tuple(getattr(self, field_name), field_name))
+            )
+            object.__setattr__(self, field_name, values)
+        if (
+            not isinstance(self.independent_source_count, int)
+            or isinstance(self.independent_source_count, bool)
+            or self.independent_source_count < 0
+        ):
+            raise ValueError(
+                "independent_source_count must be a non-negative integer."
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "target_scope": self.target_scope,
+            "target_id": self.target_id,
+            "status": self.status.value,
+            "rationale": self.rationale,
+            "supporting_evidence_ids": list(self.supporting_evidence_ids),
+            "contradicting_evidence_ids": list(self.contradicting_evidence_ids),
+            "ineligible_evidence_ids": list(self.ineligible_evidence_ids),
+            "missing_requirements": list(self.missing_requirements),
+            "independent_source_count": self.independent_source_count,
+            "blocking_challenge_ids": list(self.blocking_challenge_ids),
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> "SufficiencyAssessment":
+        return cls(
+            target_scope=payload.get("target_scope"),
+            target_id=payload.get("target_id"),
+            status=payload.get("status"),
+            rationale=payload.get("rationale"),
+            supporting_evidence_ids=payload.get("supporting_evidence_ids", ()),
+            contradicting_evidence_ids=payload.get("contradicting_evidence_ids", ()),
+            ineligible_evidence_ids=payload.get("ineligible_evidence_ids", ()),
+            missing_requirements=payload.get("missing_requirements", ()),
+            independent_source_count=payload.get("independent_source_count", 0),
+            blocking_challenge_ids=payload.get("blocking_challenge_ids", ()),
+        )
+
+
+@dataclass(frozen=True)
+class ChallengeRecord:
+    category: ChallengeCategory | str
+    materiality: ChallengeMateriality | str
+    target_scope: str
+    target_id: str
+    affected_conclusion: str
+    challenged_assumption: str
+    materiality_rationale: str
+    challenged_finding_refs: tuple[str, ...] = ()
+    supporting_evidence_ids: tuple[str, ...] = ()
+    missing_context_categories: tuple[str, ...] = ()
+    challenge_id: str = ""
+
+    def __post_init__(self) -> None:
+        category = _enum_value(self.category, ChallengeCategory, "category")
+        materiality = _enum_value(
+            self.materiality, ChallengeMateriality, "materiality"
+        )
+        scope = _require_text(self.target_scope, "target_scope").strip()
+        if scope not in _VALID_TARGET_SCOPES:
+            raise ValueError(
+                "target_scope must be one of: "
+                + ", ".join(sorted(_VALID_TARGET_SCOPES))
+                + "."
+            )
+        target_id = _require_text(self.target_id, "target_id").strip()
+        affected_conclusion = _require_text(
+            self.affected_conclusion, "affected_conclusion"
+        )
+        challenged_assumption = _require_text(
+            self.challenged_assumption, "challenged_assumption"
+        )
+        materiality_rationale = _require_text(
+            self.materiality_rationale, "materiality_rationale"
+        )
+        finding_refs = tuple(
+            dict.fromkeys(
+                _string_tuple(
+                    self.challenged_finding_refs, "challenged_finding_refs"
+                )
+            )
+        )
+        evidence_ids = tuple(
+            dict.fromkeys(
+                _string_tuple(
+                    self.supporting_evidence_ids, "supporting_evidence_ids"
+                )
+            )
+        )
+        missing_categories = tuple(
+            dict.fromkeys(
+                _string_tuple(
+                    self.missing_context_categories,
+                    "missing_context_categories",
+                )
+            )
+        )
+        if not evidence_ids and not missing_categories:
+            raise ValueError(
+                "ChallengeRecord must cite supporting_evidence_ids or "
+                "missing_context_categories."
+            )
+        challenge_id = (
+            _require_text(self.challenge_id, "challenge_id").strip()
+            if isinstance(self.challenge_id, str) and self.challenge_id.strip()
+            else build_challenge_id(
+                category=category,
+                target_scope=scope,
+                target_id=target_id,
+                challenged_assumption=challenged_assumption,
+                affected_conclusion=affected_conclusion,
+                challenged_finding_refs=finding_refs,
+                supporting_evidence_ids=evidence_ids,
+                missing_context_categories=missing_categories,
+            )
+        )
+        object.__setattr__(self, "category", category)
+        object.__setattr__(self, "materiality", materiality)
+        object.__setattr__(self, "target_scope", scope)
+        object.__setattr__(self, "target_id", target_id)
+        object.__setattr__(self, "affected_conclusion", affected_conclusion)
+        object.__setattr__(self, "challenged_assumption", challenged_assumption)
+        object.__setattr__(self, "materiality_rationale", materiality_rationale)
+        object.__setattr__(self, "challenged_finding_refs", finding_refs)
+        object.__setattr__(self, "supporting_evidence_ids", evidence_ids)
+        object.__setattr__(self, "missing_context_categories", missing_categories)
+        object.__setattr__(self, "challenge_id", challenge_id)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "challenge_id": self.challenge_id,
+            "category": self.category.value,
+            "materiality": self.materiality.value,
+            "target_scope": self.target_scope,
+            "target_id": self.target_id,
+            "affected_conclusion": self.affected_conclusion,
+            "challenged_assumption": self.challenged_assumption,
+            "materiality_rationale": self.materiality_rationale,
+            "challenged_finding_refs": list(self.challenged_finding_refs),
+            "supporting_evidence_ids": list(self.supporting_evidence_ids),
+            "missing_context_categories": list(self.missing_context_categories),
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> "ChallengeRecord":
+        return cls(
+            challenge_id=payload.get("challenge_id", ""),
+            category=payload.get("category"),
+            materiality=payload.get("materiality"),
+            target_scope=payload.get("target_scope"),
+            target_id=payload.get("target_id"),
+            affected_conclusion=payload.get("affected_conclusion"),
+            challenged_assumption=payload.get("challenged_assumption"),
+            materiality_rationale=payload.get("materiality_rationale"),
+            challenged_finding_refs=payload.get("challenged_finding_refs", ()),
+            supporting_evidence_ids=payload.get("supporting_evidence_ids", ()),
+            missing_context_categories=payload.get("missing_context_categories", ()),
+        )

@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 
 from fastapi.testclient import TestClient
 
@@ -31,7 +32,14 @@ from decision.contracts import (  # noqa: E402
     RetrievalModelError,
 )
 from decision.provenance import build_sample_provenance  # noqa: E402
-from feedback.models import DecisionAuditRecord, report_fingerprint  # noqa: E402
+from feedback.models import (  # noqa: E402
+    Action,
+    AnalystFeedbackEvent,
+    ChallengeResolution,
+    ChallengeResolutionStatus,
+    DecisionAuditRecord,
+    report_fingerprint,
+)
 from feedback.reviews import ReviewService  # noqa: E402
 from feedback.service import FeedbackService  # noqa: E402
 from feedback.store import FeedbackStore  # noqa: E402
@@ -231,8 +239,7 @@ class TrustSOCAPITests(unittest.TestCase):
         )
 
     def test_feedback_validation_idempotency_and_corrections(self):
-        decision_response = self.submit_alert()
-        decision_id = decision_response.json()["decision_id"]
+        decision_id = self._seed_required_unchallenged_decision("API-LEGACY-FB-1")
         assigned = self.manager_client.post(
             f"/reviews/{decision_id}/assign",
             json={"analyst_id": "analyst-1", "idempotency_key": "api-assign-1"},
@@ -420,9 +427,159 @@ class TrustSOCAPITests(unittest.TestCase):
         self.assertEqual(missing_decision.status_code, 404)
         self.assertEqual(missing_feedback_decision.status_code, 404)
 
+    def _seed_required_unchallenged_decision(self, decision_id: str) -> str:
+        now = datetime.now(timezone.utc)
+        ev_a = EvidenceItem(
+            evidence_id=f"{decision_id}-ev-a",
+            kind=EvidenceKind.OBSERVED,
+            value={"command_line": "custom_beacon.exe --c2"},
+            source_id="siem-a",
+            source_name="SIEM",
+            provenance={
+                "category": "endpoint_telemetry",
+                "field_path": "process.command_line",
+                "source": {"status": "observed", "value": "siem-a"},
+            },
+            relevance="Observed command line.",
+        )
+        ev_b = EvidenceItem(
+            evidence_id=f"{decision_id}-ev-b",
+            kind=EvidenceKind.OBSERVED,
+            value={"auth": "token_replay"},
+            source_id="idp-b",
+            source_name="IdP",
+            provenance={
+                "category": "identity_telemetry",
+                "field_path": "authentication_events.status",
+                "source": {"status": "observed", "value": "idp-b"},
+            },
+            relevance="Observed IdP anomaly.",
+        )
+        ev_net = EvidenceItem(
+            evidence_id=f"{decision_id}-ev-net",
+            kind=EvidenceKind.OBSERVED,
+            value=443,
+            source_id="fw-c",
+            source_name="Firewall",
+            provenance={
+                "category": "network_flow",
+                "field_path": "flow.destination_port",
+                "source": {"status": "observed", "value": "fw-c"},
+            },
+            relevance="Observed port.",
+        )
+        risk_evs = (
+            EvidenceItem(
+                evidence_id=f"{decision_id}-risk-sev",
+                kind=EvidenceKind.OBSERVED,
+                value="high",
+                source_id="risk-s",
+                source_name="Risk",
+                provenance={"category": "security_event_context", "field_path": "alert.severity", "source": {"status": "observed", "value": "risk-s"}},
+                relevance="High severity.",
+            ),
+            EvidenceItem(
+                evidence_id=f"{decision_id}-risk-like",
+                kind=EvidenceKind.OBSERVED,
+                value=True,
+                source_id="risk-l",
+                source_name="Risk",
+                provenance={"category": "security_event_context", "field_path": "security_event_context.exploitation_confirmed", "source": {"status": "observed", "value": "risk-l"}},
+                relevance="Confirmed exploitation.",
+            ),
+            EvidenceItem(
+                evidence_id=f"{decision_id}-risk-imp",
+                kind=EvidenceKind.OBSERVED,
+                value="critical",
+                source_id="risk-i",
+                source_name="Risk",
+                provenance={"category": "asset_and_vulnerability_context", "field_path": "asset.criticality", "source": {"status": "observed", "value": "risk-i"}},
+                relevance="Critical asset.",
+            ),
+        )
+        inv_id = f"INV-{decision_id}"
+        threat = AgentReport(
+            investigation_id=inv_id,
+            agent_id="threat_intelligence",
+            agent_version="1.0.0",
+            timestamp=now,
+            status=ReportStatus.COMPLETED,
+            findings=(AgentFinding(
+                finding_id=f"{decision_id}-claim-a",
+                statement="Corroborated command execution claim.",
+                status=FindingStatus.SUPPORTED,
+                evidence_ids=(ev_a.evidence_id,),
+                attributes={"decision_target": "threat_activity", "claim_id": f"{decision_id}-c1"},
+            ),),
+            evidence=(ev_a,),
+        )
+        ctx_report = AgentReport(
+            investigation_id=inv_id,
+            agent_id="context_analysis",
+            agent_version="1.0.0",
+            timestamp=now,
+            status=ReportStatus.COMPLETED,
+            findings=(AgentFinding(
+                finding_id=f"{decision_id}-claim-b",
+                statement="Corroborated command execution claim.",
+                status=FindingStatus.SUPPORTED,
+                evidence_ids=(ev_b.evidence_id,),
+                attributes={"decision_target": "threat_activity", "claim_id": f"{decision_id}-c1"},
+            ),),
+            evidence=(ev_b, ev_net),
+        )
+        risk = AgentReport(
+            investigation_id=inv_id,
+            agent_id="risk_assessment",
+            agent_version="1.0.0",
+            timestamp=now,
+            status=ReportStatus.COMPLETED,
+            findings=tuple(
+                AgentFinding(
+                    finding_id=f"{decision_id}-risk-{dim}",
+                    statement=f"High {dim}.",
+                    status=FindingStatus.SUPPORTED,
+                    evidence_ids=(item.evidence_id,),
+                )
+                for dim, item in zip(("severity", "likelihood", "impact"), risk_evs)
+            ),
+            evidence=risk_evs,
+            metadata={"risk_assessment": {
+                "dimensions": {
+                    dim: {"status": "assessed", "rating": 4, "evidence_ids": [item.evidence_id]}
+                    for dim, item in zip(("severity", "likelihood", "impact"), risk_evs)
+                },
+                "risk_index": 64,
+                "risk_index_method": "severity * likelihood * impact",
+                "priority": "high",
+                "risk_index_interpretation": "uncalibrated_ordinal_index",
+            }},
+        )
+        ctx = InvestigationContext(
+            investigation_id=inv_id,
+            alert_id=inv_id,
+            evidence=(ev_a, ev_b, ev_net, *risk_evs),
+        )
+        decision = DecisionIntelligenceAgent().decide(
+            ctx, (threat, ctx_report, risk), timestamp=now,
+        )
+        record = DecisionAuditRecord(
+            decision_id=decision_id,
+            created_at=now,
+            context=ctx,
+            source_reports=(threat, ctx_report, risk),
+            decision_report=decision,
+        )
+        store = FeedbackStore(self.database_path)
+        try:
+            FeedbackService(store).record_decision(record)
+            ReviewService(store).ensure_review(record, now=now)
+        finally:
+            store.close()
+        return decision_id
+
     def test_review_authorization_queue_notifications_and_persisted_history(self):
-        decision = self.submit_alert().json()
-        decision_id = decision["decision_id"]
+        decision_id = self._seed_required_unchallenged_decision("API-AUTH-REVIEW-1")
         unauthenticated = TestClient(self.app)
         self.assertEqual(unauthenticated.get("/reviews").status_code, 401)
         unauthenticated.close()
@@ -631,7 +788,7 @@ class TrustSOCAPITests(unittest.TestCase):
         ev_b = EvidenceItem(
             evidence_id="nr-ev-b",
             kind=EvidenceKind.OBSERVED,
-            value={"process": "cmd.exe"},
+            value={"process": "custom_process.exe"},
             source_id="edr-b",
             source_name="EDR",
             provenance={"category": "endpoint_telemetry", "field_path": "process.name",
@@ -1003,6 +1160,388 @@ class TrustSOCAPITests(unittest.TestCase):
                     self.assertEqual(reviews.json()["total"], 0)
                 finally:
                     client.close()
+
+    @staticmethod
+    def _supporting_analyst_evidence(prefix: str = "api-ev") -> list[dict[str, Any]]:
+        return [
+            {
+                "evidence_id": f"{prefix}-ep",
+                "kind": "analyst_supplied",
+                "value": "custom_beacon.exe --c2",
+                "source_id": "analyst:analyst-1",
+                "source_name": "SOC Analyst",
+                "provenance": {
+                    "category": "endpoint_telemetry",
+                    "field_path": "process.command_line",
+                    "source": {"status": "analyst_supplied", "value": "analyst:analyst-1"},
+                },
+                "relevance": "Analyst verified process command line.",
+            },
+            {
+                "evidence_id": f"{prefix}-id",
+                "kind": "analyst_supplied",
+                "value": "anomalous_token_replay",
+                "source_id": "analyst:analyst-1",
+                "source_name": "SOC Analyst",
+                "provenance": {
+                    "category": "identity_telemetry",
+                    "field_path": "authentication_events.status",
+                    "source": {"status": "analyst_supplied", "value": "analyst:analyst-1"},
+                },
+                "relevance": "Analyst verified IdP token anomaly.",
+            },
+            {
+                "evidence_id": f"{prefix}-asset",
+                "kind": "analyst_supplied",
+                "value": "critical",
+                "source_id": "analyst:analyst-1",
+                "source_name": "SOC Analyst",
+                "provenance": {
+                    "category": "asset_and_vulnerability_context",
+                    "field_path": "asset.criticality",
+                    "source": {"status": "analyst_supplied", "value": "analyst:analyst-1"},
+                },
+                "relevance": "Analyst verified CMDB asset criticality.",
+            },
+            {
+                "evidence_id": f"{prefix}-sec",
+                "kind": "analyst_supplied",
+                "value": "high",
+                "source_id": "analyst:analyst-1",
+                "source_name": "SOC Analyst",
+                "provenance": {
+                    "category": "security_event_context",
+                    "field_path": "alert.severity",
+                    "source": {"status": "analyst_supplied", "value": "analyst:analyst-1"},
+                },
+                "relevance": "Analyst verified SIEM severity.",
+            },
+        ]
+
+    def test_phase3c1_challenge_projections_resolutions_and_validation_http_codes(self):
+        created_resp = self.submit_alert("API-CHAL-1")
+        self.assertEqual(created_resp.status_code, 201, created_resp.text)
+        created = created_resp.json()
+        decision_id = created["decision_id"]
+
+        for key in (
+            "evidence_sufficiency",
+            "independent_challenges",
+            "challenge_resolutions",
+            "blocking_challenge_ids",
+            "reopened_challenge_ids",
+            "unresolved_material_challenge_ids",
+            "has_unresolved_material_challenges",
+        ):
+            self.assertIn(key, created)
+        self.assertTrue(created["has_unresolved_material_challenges"])
+        self.assertTrue(created["blocking_challenge_ids"])
+        self.assertEqual(
+            created["review_status"]["blocking_challenge_ids"],
+            created["blocking_challenge_ids"],
+        )
+        blocking_id = created["blocking_challenge_ids"][0]
+
+        # Active queue & decision list/detail expose live projections
+        queue = self.manager_client.get("/reviews").json()
+        queue_item = next(
+            item for item in queue["reviews"] if item["decision_id"] == decision_id
+        )
+        self.assertEqual(queue_item["blocking_challenge_ids"], [blocking_id])
+        self.assertTrue(queue_item["has_unresolved_material_challenges"])
+        self.assertIn("evidence_sufficiency", queue_item)
+        self.assertIn("independent_challenges", queue_item)
+
+        listing = self.client.get("/decisions").json()
+        summary = next(
+            item for item in listing["decisions"] if item["decision_id"] == decision_id
+        )
+        self.assertEqual(summary["blocking_challenge_ids"], [blocking_id])
+        self.assertTrue(summary["has_unresolved_material_challenges"])
+
+        detail = self.client.get(f"/reviews/{decision_id}").json()
+        self.assertEqual(detail["review"]["blocking_challenge_ids"], [blocking_id])
+        self.assertEqual(detail["decision"]["blocking_challenge_ids"], [blocking_id])
+
+        # Assign and start review
+        self.assertEqual(
+            self.manager_client.post(
+                f"/reviews/{decision_id}/assign",
+                json={"analyst_id": "analyst-1", "idempotency_key": "c1-assign"},
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post(
+                f"/reviews/{decision_id}/start",
+                json={"idempotency_key": "c1-start"},
+            ).status_code,
+            200,
+        )
+
+        # APPROVE and MODIFY remain blocked with 409 while material challenge is unresolved
+        for action in ("approve", "modify"):
+            blocked_resp = self.client.post(
+                f"/reviews/{decision_id}/decision",
+                json={
+                    "idempotency_key": f"c1-blocked-{action}",
+                    "analyst_id": "analyst-1",
+                    "action": action,
+                    "rationale": "Attempting approval before challenge resolution.",
+                    "selected_action": "retain_for_monitoring",
+                },
+            )
+            self.assertEqual(blocked_resp.status_code, 409)
+
+        # Invalid/malformed analyst_evidence or challenge_resolutions return 422 on both endpoints
+        bad_evidence_payload = {
+            "idempotency_key": "c1-bad-ev",
+            "analyst_id": "analyst-1",
+            "action": "request_more_evidence",
+            "rationale": "Invalid inferred resolution proof.",
+            "analyst_evidence": [{
+                "evidence_id": "bad-inferred",
+                "kind": "inferred",
+                "value": "guessed",
+                "source_id": "analyst:analyst-1",
+                "source_name": "SOC Analyst",
+                "provenance": {
+                    "category": "identity_telemetry",
+                    "field_path": "user.username",
+                    "source": {"status": "inferred", "value": "analyst:analyst-1"},
+                },
+                "relevance": "Inferred guess.",
+            }],
+            "challenge_resolutions": [{
+                "challenge_id": blocking_id,
+                "status": "resolved_with_evidence",
+                "rationale": "Attempting resolution with inferred evidence.",
+                "supporting_evidence_ids": ["bad-inferred"],
+            }],
+        }
+        for endpoint in (
+            f"/decisions/{decision_id}/feedback",
+            f"/reviews/{decision_id}/decision",
+        ):
+            self.assertEqual(
+                self.client.post(endpoint, json=bad_evidence_payload).status_code,
+                422,
+            )
+            self.assertEqual(
+                self.client.post(
+                    endpoint,
+                    json={
+                        "idempotency_key": "c1-bad-res-shape",
+                        "analyst_id": "analyst-1",
+                        "action": "request_more_evidence",
+                        "rationale": "Unknown challenge ID.",
+                        "challenge_resolutions": [{
+                            "challenge_id": "ch-nonexistent",
+                            "status": "acknowledged_by_analyst",
+                            "rationale": "Does not exist.",
+                        }],
+                    },
+                ).status_code,
+                422,
+            )
+            # Malformed challenge_resolutions missing required fields -> 422
+            self.assertEqual(
+                self.client.post(
+                    endpoint,
+                    json={
+                        "idempotency_key": "c1-missing-ch-fields",
+                        "analyst_id": "analyst-1",
+                        "action": "request_more_evidence",
+                        "rationale": "Missing status and rationale inside challenge_resolutions.",
+                        "challenge_resolutions": [{"challenge_id": blocking_id}],
+                    },
+                ).status_code,
+                422,
+            )
+            # Malformed analyst_evidence missing required fields -> 422
+            self.assertEqual(
+                self.client.post(
+                    endpoint,
+                    json={
+                        "idempotency_key": "c1-missing-ev-fields",
+                        "analyst_id": "analyst-1",
+                        "action": "request_more_evidence",
+                        "rationale": "Missing required EvidenceItem fields.",
+                        "analyst_evidence": [{"evidence_id": "incomplete-ev", "kind": "analyst_supplied"}],
+                    },
+                ).status_code,
+                422,
+            )
+
+        # Submit valid analyst_evidence + challenge_resolutions and approve cleanly
+        analyst_evs = self._supporting_analyst_evidence("c1-ok")
+        approve_payload = {
+            "feedback_id": "fb-c1-approve",
+            "idempotency_key": "c1-approve-ok",
+            "analyst_id": "analyst-1",
+            "action": "approve",
+            "rationale": "Resolved missing context gaps with verified analyst telemetry.",
+            "selected_action": "retain_for_monitoring",
+            "analyst_evidence": analyst_evs,
+            "challenge_resolutions": [{
+                "challenge_id": blocking_id,
+                "status": "resolved_with_evidence",
+                "rationale": "All missing context categories supplied.",
+                "supporting_evidence_ids": [item["evidence_id"] for item in analyst_evs],
+            }],
+        }
+        approved_resp = self.client.post(
+            f"/decisions/{decision_id}/feedback",
+            json=approve_payload,
+        )
+        self.assertEqual(approved_resp.status_code, 201, approved_resp.text)
+        approved = approved_resp.json()
+        self.assertEqual(approved["review_status"], "RESOLVED")
+        self.assertFalse(approved["has_unresolved_material_challenges"])
+        self.assertEqual(approved["blocking_challenge_ids"], [])
+
+        fetched = self.client.get(f"/decisions/{decision_id}").json()
+        self.assertFalse(fetched["has_unresolved_material_challenges"])
+        self.assertEqual(fetched["blocking_challenge_ids"], [])
+        self.assertEqual(fetched["review_status"]["status"], "RESOLVED")
+
+    def test_phase3c1_correction_reopens_resolved_review_in_queue_and_processes_time_events(self):
+        created = self.submit_alert("API-REOPEN-1").json()
+        decision_id = created["decision_id"]
+        blocking_id = created["blocking_challenge_ids"][0]
+
+        self.assertEqual(
+            self.manager_client.post(
+                f"/reviews/{decision_id}/assign",
+                json={"analyst_id": "analyst-1", "idempotency_key": "reopen-assign-1"},
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post(
+                f"/reviews/{decision_id}/start",
+                json={"idempotency_key": "reopen-start-1"},
+            ).status_code,
+            200,
+        )
+        analyst_evs = self._supporting_analyst_evidence("reopen-ok")
+        self.assertEqual(
+            self.client.post(
+                f"/reviews/{decision_id}/decision",
+                json={
+                    "feedback_id": "fb-reopen-initial",
+                    "idempotency_key": "reopen-approve-1",
+                    "analyst_id": "analyst-1",
+                    "action": "approve",
+                    "rationale": "Initial complete resolution.",
+                    "selected_action": "retain_for_monitoring",
+                    "analyst_evidence": analyst_evs,
+                    "challenge_resolutions": [{
+                        "challenge_id": blocking_id,
+                        "status": "resolved_with_evidence",
+                        "rationale": "Resolved all missing categories.",
+                        "supporting_evidence_ids": [item["evidence_id"] for item in analyst_evs],
+                    }],
+                },
+            ).status_code,
+            201,
+        )
+
+        # Resolved review leaves active queue until reopened
+        initial_queue = self.manager_client.get("/reviews").json()["reviews"]
+        self.assertFalse(any(item["decision_id"] == decision_id for item in initial_queue))
+
+        # Direct superseding correction reopens the material challenge on the resolved decision
+        store = FeedbackStore(self.database_path)
+        try:
+            FeedbackService(store).record_feedback(
+                AnalystFeedbackEvent(
+                    feedback_id="fb-reopen-correction",
+                    idempotency_key="reopen-corr-key",
+                    decision_id=decision_id,
+                    analyst_id="analyst-1",
+                    recorded_at=datetime.now(timezone.utc),
+                    action=Action.REQUEST_MORE_EVIDENCE,
+                    rationale="Retracted prior resolution for audit.",
+                    supersedes_feedback_id="fb-reopen-initial",
+                    revision=1,
+                    challenge_resolutions=(
+                        ChallengeResolution(
+                            challenge_id=blocking_id,
+                            status=ChallengeResolutionStatus.ACKNOWLEDGED_BY_ANALYST,
+                            rationale="Prior asset tag invalid.",
+                        ),
+                    ),
+                )
+            )
+        finally:
+            store.close()
+
+        # GET /reviews reconciles reopened state, exposes it in active queue, and records history
+        reopened_queue = self.manager_client.get("/reviews").json()["reviews"]
+        reopened_item = next(
+            item for item in reopened_queue if item["decision_id"] == decision_id
+        )
+        self.assertEqual(reopened_item["status"], "ASSIGNED")
+        self.assertTrue(reopened_item["has_unresolved_material_challenges"])
+        self.assertEqual(reopened_item["reopened_challenge_ids"], [blocking_id])
+        self.assertEqual(reopened_item["blocking_challenge_ids"], [blocking_id])
+
+        history = self.manager_client.get(f"/reviews/{decision_id}/history").json()["history"]
+        self.assertEqual(history[-1]["event"], "review_reopened")
+        self.assertEqual(history[-1]["from_state"], "RESOLVED")
+        self.assertEqual(history[-1]["to_state"], "ASSIGNED")
+
+        # Start and attempt MODIFY while reopened -> still blocked with 409
+        self.assertEqual(
+            self.client.post(
+                f"/reviews/{decision_id}/start",
+                json={"idempotency_key": "reopen-start-2"},
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post(
+                f"/reviews/{decision_id}/decision",
+                json={
+                    "idempotency_key": "reopen-mod-blocked",
+                    "analyst_id": "analyst-1",
+                    "action": "modify",
+                    "rationale": "Cannot modify while reopened challenge is unresolved.",
+                    "selected_action": "retain_for_monitoring",
+                },
+            ).status_code,
+            409,
+        )
+
+        # Time-based expiry still processes the reopened review
+        past = (datetime.now(timezone.utc) - timedelta(hours=100)).isoformat().replace("+00:00", "Z")
+        past_due = (datetime.now(timezone.utc) - timedelta(hours=80)).isoformat().replace("+00:00", "Z")
+        store = FeedbackStore(self.database_path)
+        try:
+            review = store.get_review(decision_id)
+            review["due_at"] = past_due
+            review["expires_at"] = past
+            with store.transaction():
+                store.update_review(decision_id, review)
+        finally:
+            store.close()
+
+        expired_detail = self.manager_client.get(f"/reviews/{decision_id}").json()
+        self.assertEqual(expired_detail["review"]["status"], "EXPIRED")
+        self.assertEqual(expired_detail["history"][-1]["to_state"], "EXPIRED")
+        self.assertEqual(
+            self.client.post(
+                f"/reviews/{decision_id}/decision",
+                json={
+                    "idempotency_key": "reopen-after-expiry",
+                    "analyst_id": "analyst-1",
+                    "action": "reject",
+                    "rationale": "Too late.",
+                },
+            ).status_code,
+            409,
+        )
 
 
 if __name__ == "__main__":

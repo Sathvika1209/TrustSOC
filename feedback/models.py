@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -46,6 +46,12 @@ class EvaluationBasis(str, Enum):
     RISK_RATING_ACCURACY = "risk_rating_accuracy"
     RECOMMENDATION_QUALITY = "recommendation_quality"
     RETRIEVAL_RELEVANCE = "retrieval_relevance"
+
+
+class ChallengeResolutionStatus(str, Enum):
+    UNRESOLVED = "unresolved"
+    ACKNOWLEDGED_BY_ANALYST = "acknowledged_by_analyst"
+    RESOLVED_WITH_EVIDENCE = "resolved_with_evidence"
 
 
 def _text(value: Any, name: str) -> str:
@@ -152,6 +158,67 @@ class FindingAssessment:
 
 
 @dataclass(frozen=True)
+class ChallengeResolution:
+    challenge_id: str
+    status: ChallengeResolutionStatus | str
+    rationale: str
+    supporting_evidence_ids: tuple[str, ...] = ()
+    target_scope: str | None = None
+    target_id: str | None = None
+    provenance_notes: str | None = None
+
+    def __post_init__(self) -> None:
+        _text(self.challenge_id, "challenge_id")
+        object.__setattr__(
+            self,
+            "status",
+            _enum(self.status, ChallengeResolutionStatus, "status"),
+        )
+        _text(self.rationale, "rationale")
+        evidence_ids = _string_tuple(
+            self.supporting_evidence_ids, "supporting_evidence_ids"
+        )
+        object.__setattr__(self, "supporting_evidence_ids", evidence_ids)
+        if (
+            self.status is ChallengeResolutionStatus.RESOLVED_WITH_EVIDENCE
+            and not evidence_ids
+        ):
+            raise ValueError(
+                "resolved_with_evidence requires non-empty "
+                "supporting_evidence_ids."
+            )
+        if self.target_scope is not None:
+            _text(self.target_scope, "target_scope")
+        if self.target_id is not None:
+            _text(self.target_id, "target_id")
+        if self.provenance_notes is not None:
+            _text(self.provenance_notes, "provenance_notes")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "challenge_id": self.challenge_id,
+            "status": self.status.value,
+            "rationale": self.rationale,
+            "supporting_evidence_ids": list(self.supporting_evidence_ids),
+            "target_scope": self.target_scope,
+            "target_id": self.target_id,
+            "provenance_notes": self.provenance_notes,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "ChallengeResolution":
+        return cls(
+            challenge_id=data["challenge_id"],
+            status=data["status"],
+            rationale=data["rationale"],
+            supporting_evidence_ids=data.get("supporting_evidence_ids", ()),
+            target_scope=data.get("target_scope"),
+            target_id=data.get("target_id"),
+            provenance_notes=data.get("provenance_notes"),
+        )
+
+
+@dataclass(frozen=True)
 class AnalystFeedbackEvent:
     feedback_id: str
     idempotency_key: str
@@ -166,6 +233,7 @@ class AnalystFeedbackEvent:
     analyst_evidence: tuple[EvidenceItem, ...] = ()
     supersedes_feedback_id: str | None = None
     revision: int = 0
+    challenge_resolutions: tuple[ChallengeResolution, ...] = ()
 
     def __post_init__(self) -> None:
         for name in (
@@ -227,6 +295,19 @@ class AnalystFeedbackEvent:
                 raise ValueError("A correction must have a positive revision.")
         elif self.revision != 0:
             raise ValueError("A non-correction event must have revision 0.")
+        resolutions = tuple(self.challenge_resolutions)
+        if not all(
+            isinstance(item, ChallengeResolution) for item in resolutions
+        ):
+            raise TypeError(
+                "challenge_resolutions must contain ChallengeResolution "
+                "instances."
+            )
+        if len({item.challenge_id for item in resolutions}) != len(resolutions):
+            raise ValueError(
+                "A challenge may be addressed only once per feedback event."
+            )
+        object.__setattr__(self, "challenge_resolutions", resolutions)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -247,6 +328,9 @@ class AnalystFeedbackEvent:
             ],
             "supersedes_feedback_id": self.supersedes_feedback_id,
             "revision": self.revision,
+            "challenge_resolutions": [
+                item.to_dict() for item in self.challenge_resolutions
+            ],
         }
 
     @classmethod
@@ -274,12 +358,18 @@ class AnalystFeedbackEvent:
             ),
             supersedes_feedback_id=data.get("supersedes_feedback_id"),
             revision=data.get("revision", 0),
+            challenge_resolutions=tuple(
+                ChallengeResolution.from_dict(item)
+                for item in data.get("challenge_resolutions", ())
+            ),
         )
 
     def fingerprint_payload(self) -> dict[str, Any]:
         payload = self.to_dict()
         for key in ("feedback_id", "idempotency_key", "recorded_at", "revision"):
             payload.pop(key)
+        if not payload.get("challenge_resolutions"):
+            payload.pop("challenge_resolutions", None)
         return payload
 
 

@@ -646,12 +646,12 @@ class FeedbackStore:
     def feedback_rows(self, decision_id: str | None = None) -> tuple[sqlite3.Row, ...]:
         if decision_id is None:
             rows = self._connection.execute(
-                "SELECT * FROM feedback_events ORDER BY created_at, feedback_id"
+                "SELECT * FROM feedback_events ORDER BY created_at, rowid"
             ).fetchall()
         else:
             rows = self._connection.execute(
                 "SELECT * FROM feedback_events WHERE decision_id = ? "
-                "ORDER BY created_at, feedback_id",
+                "ORDER BY created_at, rowid",
                 (decision_id,),
             ).fetchall()
         for row in rows:
@@ -808,7 +808,7 @@ class FeedbackStore:
             LEFT JOIN feedback_events AS parent
               ON parent.supersedes_feedback_id = child.feedback_id
             WHERE child.decision_id = ?
-            ORDER BY child.created_at, child.feedback_id
+            ORDER BY child.created_at, child.rowid
             """,
             (decision_id,),
         ).fetchall()

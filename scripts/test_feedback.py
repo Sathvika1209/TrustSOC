@@ -29,6 +29,8 @@ from decision.contracts import (  # noqa: E402
 from feedback.models import (  # noqa: E402
     Action,
     AnalystFeedbackEvent,
+    ChallengeResolution,
+    ChallengeResolutionStatus,
     DecisionAuditRecord,
     EvaluationBasis,
     FindingAssessment,
@@ -1268,6 +1270,1565 @@ class FeedbackSubsystemTests(unittest.TestCase):
             len(self.service.list_feedback_events(record.decision_id)),
             5,
         )
+
+    def test_phase3b_challenge_resolution_contract_and_historical_deserialization(self):
+        res = ChallengeResolution(
+            challenge_id="ch-missing_critical_context-investigation-abc123",
+            status=ChallengeResolutionStatus.RESOLVED_WITH_EVIDENCE,
+            rationale="Supplied verified IdP login evidence.",
+            supporting_evidence_ids=("analyst-id-1",),
+            target_scope="investigation",
+            target_id="INV-1",
+            provenance_notes="Exported from corporate SSO audit log.",
+        )
+        self.assertEqual(ChallengeResolution.from_dict(res.to_dict()), res)
+        with self.assertRaisesRegex(ValueError, "supporting_evidence_ids"):
+            ChallengeResolution(
+                challenge_id="ch-1",
+                status=ChallengeResolutionStatus.RESOLVED_WITH_EVIDENCE,
+                rationale="No evidence supplied.",
+            )
+
+        # Historical AnalystFeedbackEvent without challenge_resolutions deserializes cleanly
+        legacy_event_dict = {
+            "feedback_id": "legacy-fb-1",
+            "idempotency_key": "legacy-key-1",
+            "decision_id": "DEC-1",
+            "analyst_id": "analyst-1",
+            "recorded_at": NOW.isoformat().replace("+00:00", "Z"),
+            "action": "approve",
+            "rationale": "Legacy event.",
+            "selected_action": "monitor",
+            "requested_evidence": [],
+            "finding_assessments": [],
+            "analyst_evidence": [],
+            "supersedes_feedback_id": None,
+            "revision": 0,
+        }
+        reloaded = AnalystFeedbackEvent.from_dict(legacy_event_dict)
+        self.assertEqual(reloaded.challenge_resolutions, ())
+
+    def test_phase3b_resolution_validation_rejects_ineligible_and_irrelevant_evidence(self):
+        # Build a record with MATERIAL missing_critical_context(identity_telemetry) + shared_source_dependence
+        proc = EvidenceItem(
+            evidence_id="edr:cmd",
+            kind=EvidenceKind.OBSERVED,
+            value="ipconfig /all",
+            source_id="edr-sensor-1",
+            source_name="EDR",
+            provenance={
+                "category": "endpoint_telemetry",
+                "field_path": "process.command_line",
+                "source": {"status": "observed", "value": "edr-sensor-1"},
+            },
+            relevance="Dual-use execution observed by EDR.",
+        )
+        net = EvidenceItem(
+            evidence_id="edr:net",
+            kind=EvidenceKind.OBSERVED,
+            value="10.0.0.5",
+            source_id="edr-sensor-1",
+            source_name="EDR",
+            provenance={
+                "category": "network_flow",
+                "field_path": "connection.destination_ip",
+                "source": {"status": "observed", "value": "edr-sensor-1"},
+            },
+            relevance="Flow from same EDR sensor.",
+        )
+        inferred_id = EvidenceItem(
+            evidence_id="ctx:inferred-id",
+            kind=EvidenceKind.INFERRED,
+            value="bob",
+            source_id="heuristic-1",
+            source_name="Heuristic",
+            provenance={
+                "category": "identity_telemetry",
+                "field_path": "user.username",
+                "source": {"status": "inferred", "value": "heuristic-1"},
+            },
+            relevance="Inferred identity.",
+        )
+        ref_attack = EvidenceItem(
+            evidence_id="mitre:T1016",
+            kind=EvidenceKind.RETRIEVED_REFERENCE,
+            value={"technique_id": "T1016"},
+            source_id="T1016",
+            source_name="MITRE ATT&CK",
+            provenance={
+                "category": "threat_intelligence_reference",
+                "field_path": "technique_id",
+                "source": {"status": "retrieved_reference", "value": "T1016"},
+            },
+            relevance="Reference only.",
+        )
+        mismatched_id = EvidenceItem(
+            evidence_id="bad:prov-id",
+            kind=EvidenceKind.OBSERVED,
+            value="alice",
+            source_id="idp-1",
+            source_name="IdP",
+            provenance={
+                "category": "identity_telemetry",
+                "field_path": "authentication_events.user",
+                "source": {"status": "inferred", "value": "idp-1"},
+            },
+            relevance="Mismatched provenance.",
+        )
+        unrelated_port = EvidenceItem(
+            evidence_id="ctx:unrelated-port",
+            kind=EvidenceKind.OBSERVED,
+            value=443,
+            source_id="fw-99",
+            source_name="Firewall",
+            provenance={
+                "category": "network_flow",
+                "field_path": "flow.destination_port",
+                "source": {"status": "observed", "value": "fw-99"},
+            },
+            relevance="Shallow destination port.",
+        )
+        valid_same_source = EvidenceItem(
+            evidence_id="analyst:same-src",
+            kind=EvidenceKind.ANALYST_SUPPLIED,
+            value="verified_mfa_anomaly",
+            source_id="edr-sensor-1",
+            source_name="Same Sensor",
+            provenance={
+                "category": "identity_telemetry",
+                "field_path": "authentication_events.status",
+                "source": {"status": "analyst_supplied", "value": "edr-sensor-1"},
+            },
+            relevance="Same original source ID.",
+        )
+        valid_independent = EvidenceItem(
+            evidence_id="analyst:idp-proof",
+            kind=EvidenceKind.ANALYST_SUPPLIED,
+            value="anomalous_token_replay",
+            source_id="idp-audit-log",
+            source_name="Corporate IdP",
+            provenance={
+                "category": "identity_telemetry",
+                "field_path": "authentication_events.status",
+                "source": {"status": "analyst_supplied", "value": "idp-audit-log"},
+            },
+            relevance="Independent SSO log.",
+        )
+
+        inv_id = "INV-VAL-3B"
+        ti = AgentReport(
+            investigation_id=inv_id,
+            agent_id="threat_intelligence",
+            agent_version="1.0.0",
+            timestamp=NOW,
+            status=ReportStatus.COMPLETED,
+            findings=(
+                AgentFinding("ti-c", "Synthetic threat claim.", FindingStatus.SUPPORTED, ("edr:cmd",), attributes={"decision_target": "threat_activity", "claim_id": "c1"}),
+                AgentFinding("ti-ref", "ATT&CK ref.", FindingStatus.CANDIDATE, ("mitre:T1016",)),
+            ),
+            evidence=(proc, ref_attack),
+        )
+        ctx_rep = AgentReport(
+            investigation_id=inv_id,
+            agent_id="context_analysis",
+            agent_version="1.0.0",
+            timestamp=NOW,
+            status=ReportStatus.PARTIAL,
+            findings=(
+                AgentFinding("ctx-c", "Synthetic threat claim.", FindingStatus.SUPPORTED, ("edr:net",), attributes={"decision_target": "threat_activity", "claim_id": "c1"}),
+            ),
+            evidence=(net, inferred_id, mismatched_id, unrelated_port),
+            missing_information=("missing_category:identity_telemetry",),
+        )
+        risk_rep = AgentReport(
+            investigation_id=inv_id,
+            agent_id="risk_assessment",
+            agent_version="1.0.0",
+            timestamp=NOW,
+            status=ReportStatus.PARTIAL,
+        )
+        ctx = InvestigationContext(investigation_id=inv_id, evidence=(proc, net))
+        dec_rep = DecisionIntelligenceAgent().decide(ctx, (ti, risk_rep, ctx_rep), timestamp=NOW)
+        rec = DecisionAuditRecord(inv_id, NOW, ctx, (ti, risk_rep, ctx_rep), dec_rep)
+        self.service.record_decision(rec)
+
+        challenges = dec_rep.metadata["decision"]["independent_challenges"]
+        shared_ch = next(c["challenge_id"] for c in challenges if c["category"] == "shared_source_dependence")
+        missing_ch = next(c["challenge_id"] for c in challenges if c["category"] == "missing_critical_context")
+        dual_ch = next(c["challenge_id"] for c in challenges if c["category"] == "plausible_benign_alternative")
+        unverified_ch = next(
+            c["challenge_id"] for c in challenges
+            if c["category"] == "unverified_reference_or_inference" and c["materiality"] == "material"
+        )
+
+        def try_resolve(fb_id, ch_id, ev_ids, *, extra_analyst_ev=()):
+            ev = AnalystFeedbackEvent(
+                feedback_id=fb_id,
+                idempotency_key=f"k:{fb_id}",
+                decision_id=rec.decision_id,
+                analyst_id="analyst-1",
+                recorded_at=NOW,
+                action=Action.REQUEST_MORE_EVIDENCE,
+                rationale="Resolution validation test.",
+                analyst_evidence=extra_analyst_ev,
+                challenge_resolutions=(
+                    ChallengeResolution(
+                        challenge_id=ch_id,
+                        status=ChallengeResolutionStatus.RESOLVED_WITH_EVIDENCE,
+                        rationale="Attempting resolution.",
+                        supporting_evidence_ids=ev_ids,
+                    ),
+                ),
+            )
+            return self.service.record_feedback(ev)
+
+        # Inferred evidence rejected
+        with self.assertRaisesRegex(ValueError, "inferred"):
+            try_resolve("fb-inf", missing_ch, ("ctx:inferred-id",))
+        # Retrieved reference rejected
+        with self.assertRaisesRegex(ValueError, "retrieved_reference"):
+            try_resolve("fb-ref", missing_ch, ("mitre:T1016",))
+        # Missing/fabricated ID rejected
+        with self.assertRaisesRegex(ValueError, "missing or fabricated"):
+            try_resolve("fb-fab", missing_ch, ("does-not-exist:99",))
+        # Provenance mismatch rejected
+        with self.assertRaisesRegex(ValueError, "provenance"):
+            try_resolve("fb-badprov", missing_ch, ("bad:prov-id",))
+        # Irrelevant category rejected for missing identity_telemetry
+        with self.assertRaisesRegex(ValueError, "missing categories"):
+            try_resolve("fb-irrel", missing_ch, ("ctx:unrelated-port",))
+        # Re-citing original shared source rejected for shared_source_dependence
+        with self.assertRaisesRegex(ValueError, "original telemetry source"):
+            try_resolve("fb-samesrc", shared_ch, ("analyst:same-src",), extra_analyst_ev=(valid_same_source,))
+        # Circular re-citation of challenged items rejected
+        with self.assertRaisesRegex(ValueError, "original challenged"):
+            try_resolve("fb-circ", dual_ch, ("edr:cmd",))
+
+        # Valid independent analyst-supplied identity telemetry succeeds and clears both
+        receipt = self.service.record_feedback(
+            AnalystFeedbackEvent(
+                feedback_id="fb-valid-all",
+                idempotency_key="k:fb-valid-all",
+                decision_id=rec.decision_id,
+                analyst_id="analyst-1",
+                recorded_at=NOW,
+                action=Action.REQUEST_MORE_EVIDENCE,
+                rationale="Resolved with verified independent IdP log.",
+                analyst_evidence=(valid_independent,),
+                challenge_resolutions=(
+                    ChallengeResolution(shared_ch, ChallengeResolutionStatus.RESOLVED_WITH_EVIDENCE, "Independent IdP source.", ("analyst:idp-proof",)),
+                    ChallengeResolution(missing_ch, ChallengeResolutionStatus.RESOLVED_WITH_EVIDENCE, "Identity gap closed.", ("analyst:idp-proof",)),
+                    ChallengeResolution(dual_ch, ChallengeResolutionStatus.RESOLVED_WITH_EVIDENCE, "Anomalous IdP token replay rules out benign use.", ("analyst:idp-proof",)),
+                    ChallengeResolution(unverified_ch, ChallengeResolutionStatus.RESOLVED_WITH_EVIDENCE, "Verified corporate IdP telemetry replaces inconsistent provenance item.", ("analyst:idp-proof",)),
+                ),
+            )
+        )
+        self.assertEqual(receipt.feedback_id, "fb-valid-all")
+        proj = self.service.project_challenge_resolutions(rec.decision_id)
+        self.assertFalse(proj["has_unresolved_material_challenges"])
+        self.assertEqual(set(proj["resolved_challenge_ids"]), {shared_ch, missing_ch, dual_ch, unverified_ch})
+
+        # Idempotency conflict when reusing key with different challenge_resolutions
+        with self.assertRaises(IdempotencyConflictError):
+            self.service.record_feedback(
+                AnalystFeedbackEvent(
+                    feedback_id="fb-conflict",
+                    idempotency_key="k:fb-valid-all",
+                    decision_id=rec.decision_id,
+                    analyst_id="analyst-1",
+                    recorded_at=NOW,
+                    action=Action.REQUEST_MORE_EVIDENCE,
+                    rationale="Resolved with verified independent IdP log.",
+                    analyst_evidence=(valid_independent,),
+                    challenge_resolutions=(
+                        ChallengeResolution(shared_ch, ChallengeResolutionStatus.ACKNOWLEDGED_BY_ANALYST, "Only acked."),
+                    ),
+                )
+            )
+
+    def _record_with_custom_challenges(
+        self,
+        decision_id: str,
+        *,
+        challenges: tuple,
+        context_evidence: tuple = (),
+        source_reports: tuple | None = None,
+    ) -> DecisionAuditRecord:
+        from decision.contracts import (
+            AgentFinding,
+            AgentReport,
+            InvestigationContext,
+            ReportStatus,
+        )
+
+        inv_id = f"inv-{decision_id}"
+        ctx = InvestigationContext(
+            investigation_id=inv_id,
+            alert_id=f"alert-{decision_id}",
+            evidence=context_evidence,
+        )
+        if source_reports is None:
+            source_reports = (
+                AgentReport(
+                    investigation_id=inv_id,
+                    agent_id="threat_intelligence",
+                    agent_version="test",
+                    timestamp=NOW,
+                    status=ReportStatus.COMPLETED,
+                    findings=(
+                        AgentFinding(
+                            finding_id="f-ti-1",
+                            statement="Suspicious network activity observed.",
+                            status="supported",
+                            evidence_ids=tuple(item.evidence_id for item in context_evidence[:1]),
+                            attributes={"target_id": "T1071"},
+                        ),
+                    ),
+                    evidence=context_evidence[:1],
+                ),
+            )
+        dec_report = AgentReport(
+            investigation_id=inv_id,
+            agent_id="decision_intelligence",
+            agent_version="test",
+            timestamp=NOW,
+            status=ReportStatus.COMPLETED,
+            findings=(),
+            metadata={
+                "decision": {
+                    "independent_challenges": [ch.to_dict() for ch in challenges],
+                }
+            },
+        )
+        rec = DecisionAuditRecord(
+            decision_id=decision_id,
+            created_at=NOW,
+            context=ctx,
+            source_reports=source_reports,
+            decision_report=dec_report,
+        )
+        self.service.record_decision(rec)
+        return rec
+
+    def test_missing_specialist_report_rejects_unrelated_observed_and_accepts_analyst_adjudication(self) -> None:
+        from decision.contracts import ChallengeCategory, ChallengeMateriality, ChallengeRecord
+
+        ev_cmd = EvidenceItem(
+            evidence_id="edr:cmd",
+            kind=EvidenceKind.OBSERVED,
+            value={"process": "powershell.exe"},
+            source_id="source:edr",
+            source_name="EDR",
+            provenance={"category": "endpoint_telemetry", "field_path": "process.name", "source": {"status": "observed", "value": "source:edr"}},
+            relevance="EDR process name telemetry",
+        )
+        missing_ch = ChallengeRecord(
+            category=ChallengeCategory.MISSING_CRITICAL_CONTEXT,
+            materiality=ChallengeMateriality.MATERIAL,
+            target_scope="specialist_report",
+            target_id="missing_specialist_report:risk_assessment",
+            affected_conclusion="decision_recommendation",
+            challenged_assumption="Risk assessment specialist report did not run.",
+            materiality_rationale="Risk assessment coverage is required.",
+            missing_context_categories=("missing_specialist_report:risk_assessment",),
+        )
+        rec = self._record_with_custom_challenges(
+            "dec-missing-spec",
+            challenges=(missing_ch,),
+            context_evidence=(ev_cmd,),
+        )
+
+        # Fix 1: Pre-existing unrelated OBSERVED telemetry must not clear missing_specialist_report:*
+        with self.assertRaises(ValueError):
+            self.service.record_feedback(
+                AnalystFeedbackEvent(
+                    feedback_id="fb-ms-obs",
+                    idempotency_key="k:fb-ms-obs",
+                    decision_id=rec.decision_id,
+                    analyst_id="analyst-1",
+                    recorded_at=NOW,
+                    action=Action.REQUEST_MORE_EVIDENCE,
+                    rationale="Attempting to clear missing risk report with EDR telemetry.",
+                    challenge_resolutions=(
+                        ChallengeResolution(
+                            missing_ch.challenge_id,
+                            ChallengeResolutionStatus.RESOLVED_WITH_EVIDENCE,
+                            "Pre-existing process telemetry proves risk.",
+                            supporting_evidence_ids=("edr:cmd",),
+                        ),
+                    ),
+                )
+            )
+
+        # Unrelated ANALYST_SUPPLIED domain (e.g. context_analysis / identity) must also be rejected
+        unrelated_analyst = EvidenceItem(
+            evidence_id="analyst:identity-note",
+            kind=EvidenceKind.ANALYST_SUPPLIED,
+            value={"username": "alice", "department": "finance"},
+            source_id="analyst:analyst-1",
+            source_name="SOC Analyst",
+            provenance={"category": "identity_telemetry", "field_path": "user.department", "specialist_agent": "context_analysis", "source": {"status": "analyst_supplied", "value": "analyst:analyst-1"}},
+            relevance="Analyst-supplied identity context",
+        )
+        with self.assertRaises(ValueError):
+            self.service.record_feedback(
+                AnalystFeedbackEvent(
+                    feedback_id="fb-ms-wrong-domain",
+                    idempotency_key="k:fb-ms-wrong-domain",
+                    decision_id=rec.decision_id,
+                    analyst_id="analyst-1",
+                    recorded_at=NOW,
+                    action=Action.REQUEST_MORE_EVIDENCE,
+                    rationale="Supplying identity note instead of risk assessment adjudication.",
+                    analyst_evidence=(unrelated_analyst,),
+                    challenge_resolutions=(
+                        ChallengeResolution(
+                            missing_ch.challenge_id,
+                            ChallengeResolutionStatus.RESOLVED_WITH_EVIDENCE,
+                            "Identity note supplied.",
+                            supporting_evidence_ids=("analyst:identity-note",),
+                        ),
+                    ),
+                )
+            )
+
+        # Domain-relevant ANALYST_SUPPLIED risk assessment adjudication must clear cleanly
+        risk_adjudication = EvidenceItem(
+            evidence_id="analyst:risk-adj",
+            kind=EvidenceKind.ANALYST_SUPPLIED,
+            value={"severity": "high", "likelihood": 4, "impact": 4, "asset_criticality": "critical"},
+            source_id="analyst:analyst-1",
+            source_name="SOC Analyst",
+            provenance={
+                "category": "security_event_context",
+                "field_path": "risk_assessment.adjudication",
+                "specialist_agent": "risk_assessment",
+                "source": {"status": "analyst_supplied", "value": "analyst:analyst-1"},
+            },
+            relevance="Analyst manual risk assessment adjudication",
+        )
+        self.service.record_feedback(
+            AnalystFeedbackEvent(
+                feedback_id="fb-ms-valid",
+                idempotency_key="k:fb-ms-valid",
+                decision_id=rec.decision_id,
+                analyst_id="analyst-1",
+                recorded_at=NOW,
+                action=Action.APPROVE,
+                rationale="Analyst completed manual risk assessment adjudication.",
+                selected_action="retain_for_monitoring",
+                analyst_evidence=(risk_adjudication,),
+                challenge_resolutions=(
+                    ChallengeResolution(
+                        missing_ch.challenge_id,
+                        ChallengeResolutionStatus.RESOLVED_WITH_EVIDENCE,
+                        "Manual risk assessment adjudication covers missing risk_assessment report.",
+                        supporting_evidence_ids=("analyst:risk-adj",),
+                    ),
+                ),
+            )
+        )
+        proj = {item["challenge_id"]: item for item in self.service.project_challenge_resolutions(rec.decision_id)["challenges"]}
+        self.assertEqual(proj[missing_ch.challenge_id]["status"], ChallengeResolutionStatus.RESOLVED_WITH_EVIDENCE.value)
+        self.assertFalse(proj[missing_ch.challenge_id]["blocking"])
+
+    def test_contradictory_evidence_enforces_conflicted_field_alignment(self) -> None:
+        from decision.contracts import ChallengeCategory, ChallengeMateriality, ChallengeRecord
+
+        ev_port_a = EvidenceItem(
+            evidence_id="fw:dstport",
+            kind=EvidenceKind.OBSERVED,
+            value=443,
+            source_id="source:firewall",
+            source_name="Firewall",
+            provenance={"category": "network_flow", "field_path": "flow.destination_port", "source": {"status": "observed", "value": "source:firewall"}},
+            relevance="Firewall destination port",
+        )
+        ev_port_b = EvidenceItem(
+            evidence_id="ids:dstport",
+            kind=EvidenceKind.OBSERVED,
+            value=8080,
+            source_id="source:ids",
+            source_name="IDS",
+            provenance={"category": "network_flow", "field_path": "flow.destination_port", "source": {"status": "observed", "value": "source:ids"}},
+            relevance="IDS destination port",
+        )
+        unrelated_duration = EvidenceItem(
+            evidence_id="zeek:duration",
+            kind=EvidenceKind.OBSERVED,
+            value=12.4,
+            source_id="source:zeek",
+            source_name="Zeek",
+            provenance={"category": "network_flow", "field_path": "flow.duration", "source": {"status": "observed", "value": "source:zeek"}},
+            relevance="Zeek flow duration",
+        )
+        zeek_port = EvidenceItem(
+            evidence_id="zeek:dstport",
+            kind=EvidenceKind.OBSERVED,
+            value=443,
+            source_id="source:zeek-pcap",
+            source_name="Full Packet Capture",
+            provenance={"category": "network_flow", "field_path": "flow.destination_port", "source": {"status": "observed", "value": "source:zeek-pcap"}},
+            relevance="Independent PCAP destination port",
+        )
+        conflict_ch = ChallengeRecord(
+            category=ChallengeCategory.CONTRADICTORY_EVIDENCE,
+            materiality=ChallengeMateriality.MATERIAL,
+            target_scope="claim",
+            target_id="T1071",
+            affected_conclusion="Network C2 port conclusion",
+            challenged_assumption="Destination port reported inconsistently across sensors.",
+            materiality_rationale="Conflicting destination_port observations cannot resolve without verification.",
+            supporting_evidence_ids=("fw:dstport", "ids:dstport"),
+        )
+        rec = self._record_with_custom_challenges(
+            "dec-conflict-field",
+            challenges=(conflict_ch,),
+            context_evidence=(ev_port_a, ev_port_b, unrelated_duration, zeek_port),
+        )
+
+        # Fix 2: Unrelated field in same category (network_flow.flow.duration) from independent sensor must fail
+        with self.assertRaises(ValueError):
+            self.service.record_feedback(
+                AnalystFeedbackEvent(
+                    feedback_id="fb-conf-unrelated",
+                    idempotency_key="k:fb-conf-unrelated",
+                    decision_id=rec.decision_id,
+                    analyst_id="analyst-1",
+                    recorded_at=NOW,
+                    action=Action.REQUEST_MORE_EVIDENCE,
+                    rationale="Trying to clear port conflict with flow duration.",
+                    challenge_resolutions=(
+                        ChallengeResolution(
+                            conflict_ch.challenge_id,
+                            ChallengeResolutionStatus.RESOLVED_WITH_EVIDENCE,
+                            "Zeek duration is present.",
+                            supporting_evidence_ids=("zeek:duration",),
+                        ),
+                    ),
+                )
+            )
+
+        # Re-citing one of the original conflicting sources must also fail
+        with self.assertRaises(ValueError):
+            self.service.record_feedback(
+                AnalystFeedbackEvent(
+                    feedback_id="fb-conf-same-src",
+                    idempotency_key="k:fb-conf-same-src",
+                    decision_id=rec.decision_id,
+                    analyst_id="analyst-1",
+                    recorded_at=NOW,
+                    action=Action.REQUEST_MORE_EVIDENCE,
+                    rationale="Re-citing firewall observation.",
+                    challenge_resolutions=(
+                        ChallengeResolution(
+                            conflict_ch.challenge_id,
+                            ChallengeResolutionStatus.RESOLVED_WITH_EVIDENCE,
+                            "Firewall says 443.",
+                            supporting_evidence_ids=("fw:dstport",),
+                        ),
+                    ),
+                )
+            )
+
+        # Independent OBSERVED evidence on exact conflicted field flow.destination_port succeeds
+        self.service.record_feedback(
+            AnalystFeedbackEvent(
+                feedback_id="fb-conf-pcap",
+                idempotency_key="k:fb-conf-pcap",
+                decision_id=rec.decision_id,
+                analyst_id="analyst-1",
+                recorded_at=NOW,
+                action=Action.REQUEST_MORE_EVIDENCE,
+                rationale="PCAP confirms destination_port 443.",
+                challenge_resolutions=(
+                    ChallengeResolution(
+                        conflict_ch.challenge_id,
+                        ChallengeResolutionStatus.RESOLVED_WITH_EVIDENCE,
+                        "Independent PCAP confirms destination_port=443.",
+                        supporting_evidence_ids=("zeek:dstport",),
+                    ),
+                ),
+            )
+        )
+        proj_rec = {item["challenge_id"]: item for item in self.service.project_challenge_resolutions(rec.decision_id)["challenges"]}
+        self.assertFalse(proj_rec[conflict_ch.challenge_id]["blocking"])
+
+        # Also accept explicit ANALYST_SUPPLIED adjudication on the conflict
+        rec2 = self._record_with_custom_challenges(
+            "dec-conflict-adjudication",
+            challenges=(conflict_ch,),
+            context_evidence=(ev_port_a, ev_port_b),
+        )
+        adj_item = EvidenceItem(
+            evidence_id="analyst:port-adj",
+            kind=EvidenceKind.ANALYST_SUPPLIED,
+            value={"adjudication": "NAT translation rewrote 8080 to 443 at egress", "verdict": "resolved"},
+            source_id="analyst:analyst-1",
+            source_name="SOC Analyst",
+            provenance={
+                "category": "network_flow",
+                "field_path": "network_flow.adjudication",
+                "challenge_id": conflict_ch.challenge_id,
+                "source": {"status": "analyst_supplied", "value": "analyst:analyst-1"},
+            },
+            relevance="Analyst NAT reconciliation",
+        )
+        self.service.record_feedback(
+            AnalystFeedbackEvent(
+                feedback_id="fb-conf-adj",
+                idempotency_key="k:fb-conf-adj",
+                decision_id=rec2.decision_id,
+                analyst_id="analyst-1",
+                recorded_at=NOW,
+                action=Action.APPROVE,
+                rationale="Explained port discrepancy via NAT logs.",
+                selected_action="retain_for_monitoring",
+                analyst_evidence=(adj_item,),
+                challenge_resolutions=(
+                    ChallengeResolution(
+                        conflict_ch.challenge_id,
+                        ChallengeResolutionStatus.RESOLVED_WITH_EVIDENCE,
+                        "NAT translation log reconciles 443 vs 8080.",
+                        supporting_evidence_ids=("analyst:port-adj",),
+                    ),
+                ),
+            )
+        )
+        proj_rec2 = {item["challenge_id"]: item for item in self.service.project_challenge_resolutions(rec2.decision_id)["challenges"]}
+        self.assertFalse(proj_rec2[conflict_ch.challenge_id]["blocking"])
+
+    def test_risk_dimension_field_level_relevance_and_target_validation(self) -> None:
+        from decision.contracts import ChallengeCategory, ChallengeMateriality, ChallengeRecord
+
+        shallow_port = EvidenceItem(
+            evidence_id="net:dstport",
+            kind=EvidenceKind.OBSERVED,
+            value=443,
+            source_id="source:netflow",
+            source_name="NetFlow",
+            provenance={"category": "network_flow", "field_path": "flow.destination_port", "source": {"status": "observed", "value": "source:netflow"}},
+            relevance="NetFlow destination port",
+        )
+        shallow_user = EvidenceItem(
+            evidence_id="id:username",
+            kind=EvidenceKind.OBSERVED,
+            value="jdoe",
+            source_id="source:ad",
+            source_name="ActiveDirectory",
+            provenance={"category": "identity_telemetry", "field_path": "user.username", "source": {"status": "observed", "value": "source:ad"}},
+            relevance="Username identifier",
+        )
+        shallow_pid = EvidenceItem(
+            evidence_id="edr:pid",
+            kind=EvidenceKind.OBSERVED,
+            value=4120,
+            source_id="source:edr",
+            source_name="EDR",
+            provenance={"category": "endpoint_telemetry", "field_path": "process.pid", "source": {"status": "observed", "value": "source:edr"}},
+            relevance="Process ID",
+        )
+        like_ch = ChallengeRecord(
+            category=ChallengeCategory.MISSING_CRITICAL_CONTEXT,
+            materiality=ChallengeMateriality.MATERIAL,
+            target_scope="risk_dimension",
+            target_id="likelihood",
+            affected_conclusion="risk_assessment.likelihood",
+            challenged_assumption="Likelihood lacked exploitation or behavioral evidence.",
+            materiality_rationale="Material likelihood gap.",
+            missing_context_categories=("security_event_context",),
+        )
+        impact_ch = ChallengeRecord(
+            category=ChallengeCategory.MISSING_CRITICAL_CONTEXT,
+            materiality=ChallengeMateriality.MATERIAL,
+            target_scope="risk_dimension",
+            target_id="impact",
+            affected_conclusion="risk_assessment.impact",
+            challenged_assumption="Impact lacked asset criticality or damage evidence.",
+            materiality_rationale="Material impact gap.",
+            missing_context_categories=("asset_and_vulnerability_context",),
+        )
+        sev_ch = ChallengeRecord(
+            category=ChallengeCategory.MISSING_CRITICAL_CONTEXT,
+            materiality=ChallengeMateriality.MATERIAL,
+            target_scope="risk_dimension",
+            target_id="severity",
+            affected_conclusion="risk_assessment.severity",
+            challenged_assumption="Severity lacked normalized severity evidence.",
+            materiality_rationale="Material severity gap.",
+            missing_context_categories=("security_event_context",),
+        )
+        exceeds_ch = ChallengeRecord(
+            category=ChallengeCategory.CONCLUSION_EXCEEDS_EVIDENCE,
+            materiality=ChallengeMateriality.MATERIAL,
+            target_scope="claim",
+            target_id="T1071",
+            affected_conclusion="Threat intelligence claim T1071",
+            challenged_assumption="Claim backed only by shallow port metadata.",
+            materiality_rationale="Insufficient substantive telemetry.",
+            supporting_evidence_ids=("net:dstport",),
+        )
+        rec = self._record_with_custom_challenges(
+            "dec-risk-relevance",
+            challenges=(like_ch, impact_ch, sev_ch, exceeds_ch),
+            context_evidence=(shallow_port, shallow_user, shallow_pid),
+        )
+
+        # Fix 3: Shallow metadata rejected for likelihood, impact, severity, and conclusion_exceeds_evidence
+        for bad_ev_id, ch in (
+            ("net:dstport", like_ch),
+            ("id:username", like_ch),
+            ("net:dstport", impact_ch),
+            ("id:username", sev_ch),
+            ("id:username", exceeds_ch),
+            ("edr:pid", exceeds_ch),
+        ):
+            with self.assertRaises(ValueError):
+                self.service.record_feedback(
+                    AnalystFeedbackEvent(
+                        feedback_id=f"fb-shallow-{ch.target_id}-{bad_ev_id}",
+                        idempotency_key=f"k:fb-shallow-{ch.target_id}-{bad_ev_id}",
+                        decision_id=rec.decision_id,
+                        analyst_id="analyst-1",
+                        recorded_at=NOW,
+                        action=Action.REQUEST_MORE_EVIDENCE,
+                        rationale=f"Trying shallow evidence {bad_ev_id}.",
+                        challenge_resolutions=(
+                            ChallengeResolution(
+                                ch.challenge_id,
+                                ChallengeResolutionStatus.RESOLVED_WITH_EVIDENCE,
+                                "Shallow field cited.",
+                                supporting_evidence_ids=(bad_ev_id,),
+                            ),
+                        ),
+                    )
+                )
+
+        # Mismatched target_scope / target_id / unknown challenge_id must be rejected
+        exploit_ev = EvidenceItem(
+            evidence_id="edr:exploit",
+            kind=EvidenceKind.ANALYST_SUPPLIED,
+            value=True,
+            source_id="analyst:analyst-1",
+            source_name="SOC Analyst",
+            provenance={"category": "security_event_context", "field_path": "security_event_context.exploitation_confirmed", "source": {"status": "analyst_supplied", "value": "analyst:analyst-1"}},
+            relevance="Confirmed exploitation flag",
+        )
+        with self.assertRaises(ValueError):
+            self.service.record_feedback(
+                AnalystFeedbackEvent(
+                    feedback_id="fb-wrong-target-id",
+                    idempotency_key="k:fb-wrong-target-id",
+                    decision_id=rec.decision_id,
+                    analyst_id="analyst-1",
+                    recorded_at=NOW,
+                    action=Action.REQUEST_MORE_EVIDENCE,
+                    rationale="Wrong risk dimension target_id.",
+                    analyst_evidence=(exploit_ev,),
+                    challenge_resolutions=(
+                        ChallengeResolution(
+                            like_ch.challenge_id,
+                            ChallengeResolutionStatus.RESOLVED_WITH_EVIDENCE,
+                            "Exploit confirmed, wrong target.",
+                            supporting_evidence_ids=("edr:exploit",),
+                            target_scope="risk_dimension",
+                            target_id="impact",
+                        ),
+                    ),
+                )
+            )
+        with self.assertRaises(ValueError):
+            self.service.record_feedback(
+                AnalystFeedbackEvent(
+                    feedback_id="fb-unknown-ch",
+                    idempotency_key="k:fb-unknown-ch",
+                    decision_id=rec.decision_id,
+                    analyst_id="analyst-1",
+                    recorded_at=NOW,
+                    action=Action.REQUEST_MORE_EVIDENCE,
+                    rationale="Unknown challenge ID.",
+                    challenge_resolutions=(
+                        ChallengeResolution(
+                            "ch-does-not-exist",
+                            ChallengeResolutionStatus.ACKNOWLEDGED_BY_ANALYST,
+                            "Acking nonexistent challenge.",
+                        ),
+                    ),
+                )
+            )
+
+        # Genuine substantive evidence for likelihood, impact, severity, and claim succeeds
+        impact_ev = EvidenceItem(
+            evidence_id="cmdb:tier",
+            kind=EvidenceKind.ANALYST_SUPPLIED,
+            value="tier_1_critical",
+            source_id="analyst:analyst-1",
+            source_name="SOC Analyst",
+            provenance={"category": "asset_and_vulnerability_context", "field_path": "asset.criticality", "source": {"status": "analyst_supplied", "value": "analyst:analyst-1"}},
+            relevance="CMDB asset criticality",
+        )
+        sev_ev = EvidenceItem(
+            evidence_id="siem:sev",
+            kind=EvidenceKind.ANALYST_SUPPLIED,
+            value="high",
+            source_id="analyst:analyst-1",
+            source_name="SOC Analyst",
+            provenance={"category": "security_event_context", "field_path": "alert.severity", "source": {"status": "analyst_supplied", "value": "analyst:analyst-1"}},
+            relevance="Normalized SIEM severity",
+        )
+        behav_ev = EvidenceItem(
+            evidence_id="edr:cmdline",
+            kind=EvidenceKind.ANALYST_SUPPLIED,
+            value="powershell.exe -EncodedCommand SQBFAFgA",
+            source_id="analyst:analyst-1",
+            source_name="SOC Analyst",
+            provenance={"category": "endpoint_telemetry", "field_path": "process.command_line", "source": {"status": "analyst_supplied", "value": "analyst:analyst-1"}},
+            relevance="Process command line execution",
+        )
+        self.service.record_feedback(
+            AnalystFeedbackEvent(
+                feedback_id="fb-substantive-all",
+                idempotency_key="k:fb-substantive-all",
+                decision_id=rec.decision_id,
+                analyst_id="analyst-1",
+                recorded_at=NOW,
+                action=Action.APPROVE,
+                rationale="Supplied substantive evidence for every dimension.",
+                selected_action="retain_for_monitoring",
+                analyst_evidence=(exploit_ev, impact_ev, sev_ev, behav_ev),
+                challenge_resolutions=(
+                    ChallengeResolution(
+                        like_ch.challenge_id,
+                        ChallengeResolutionStatus.RESOLVED_WITH_EVIDENCE,
+                        "Confirmed exploitation telemetry.",
+                        supporting_evidence_ids=("edr:exploit",),
+                        target_scope="risk_dimension",
+                        target_id="likelihood",
+                    ),
+                    ChallengeResolution(
+                        impact_ch.challenge_id,
+                        ChallengeResolutionStatus.RESOLVED_WITH_EVIDENCE,
+                        "CMDB confirms tier-1 asset criticality.",
+                        supporting_evidence_ids=("cmdb:tier",),
+                        target_scope="risk_dimension",
+                        target_id="impact",
+                    ),
+                    ChallengeResolution(
+                        sev_ch.challenge_id,
+                        ChallengeResolutionStatus.RESOLVED_WITH_EVIDENCE,
+                        "Normalized SIEM severity is high.",
+                        supporting_evidence_ids=("siem:sev",),
+                        target_scope="risk_dimension",
+                        target_id="severity",
+                    ),
+                    ChallengeResolution(
+                        exceeds_ch.challenge_id,
+                        ChallengeResolutionStatus.RESOLVED_WITH_EVIDENCE,
+                        "Encoded PowerShell command line corroborates execution.",
+                        supporting_evidence_ids=("edr:cmdline",),
+                    ),
+                ),
+            )
+        )
+        proj = {item["challenge_id"]: item for item in self.service.project_challenge_resolutions(rec.decision_id)["challenges"]}
+        for ch in (like_ch, impact_ch, sev_ch, exceeds_ch):
+            self.assertFalse(proj[ch.challenge_id]["blocking"])
+
+    def test_failed_report_evidence_collision_and_duplicate_challenge_rejected(self) -> None:
+        from decision.contracts import (
+            AgentFinding,
+            AgentReport,
+            ChallengeCategory,
+            ChallengeMateriality,
+            ChallengeRecord,
+            ReportStatus,
+        )
+
+        failed_only_ev = EvidenceItem(
+            evidence_id="ev-failed-only",
+            kind=EvidenceKind.OBSERVED,
+            value={"process": "powershell.exe -nop"},
+            source_id="source:edr",
+            source_name="EDR",
+            provenance={"category": "endpoint_telemetry", "field_path": "process.command_line", "source": {"status": "observed", "value": "source:edr"}},
+            relevance="Process telemetry on failed report",
+        )
+        ctx_ev = EvidenceItem(
+            evidence_id="ev-ctx-1",
+            kind=EvidenceKind.OBSERVED,
+            value={"command_line": "whoami /all"},
+            source_id="source:edr",
+            source_name="EDR",
+            provenance={"category": "endpoint_telemetry", "field_path": "process.command_line", "source": {"status": "observed", "value": "source:edr"}},
+            relevance="Process command line execution",
+        )
+        exceeds_ch = ChallengeRecord(
+            category=ChallengeCategory.CONCLUSION_EXCEEDS_EVIDENCE,
+            materiality=ChallengeMateriality.MATERIAL,
+            target_scope="claim",
+            target_id="T1059",
+            affected_conclusion="Execution claim",
+            challenged_assumption="Limited evidence.",
+            materiality_rationale="Needs corroborating command line.",
+            supporting_evidence_ids=("ev-ctx-1",),
+        )
+        failed_report = AgentReport(
+            investigation_id="inv-dec-failed-ev-guard",
+            agent_id="risk_assessment",
+            agent_version="test",
+            timestamp=NOW,
+            status=ReportStatus.FAILED,
+            evidence=(failed_only_ev,),
+            limitations=("timeout",),
+        )
+        valid_report = AgentReport(
+            investigation_id="inv-dec-failed-ev-guard",
+            agent_id="threat_intelligence",
+            agent_version="test",
+            timestamp=NOW,
+            status=ReportStatus.COMPLETED,
+            findings=(
+                AgentFinding(
+                    finding_id="f-ti-exec",
+                    statement="Execution indicator observed.",
+                    status="supported",
+                    evidence_ids=("ev-ctx-1",),
+                    attributes={"target_id": "T1059"},
+                ),
+            ),
+            evidence=(ctx_ev,),
+        )
+        rec = self._record_with_custom_challenges(
+            "dec-failed-ev-guard",
+            challenges=(exceeds_ch,),
+            context_evidence=(ctx_ev,),
+            source_reports=(valid_report, failed_report),
+        )
+
+        # Evidence present only on a FAILED specialist report must be rejected
+        with self.assertRaises(ValueError):
+            self.service.record_feedback(
+                AnalystFeedbackEvent(
+                    feedback_id="fb-failed-ev",
+                    idempotency_key="k:fb-failed-ev",
+                    decision_id=rec.decision_id,
+                    analyst_id="analyst-1",
+                    recorded_at=NOW,
+                    action=Action.REQUEST_MORE_EVIDENCE,
+                    rationale="Citing failed report evidence.",
+                    challenge_resolutions=(
+                        ChallengeResolution(
+                            exceeds_ch.challenge_id,
+                            ChallengeResolutionStatus.RESOLVED_WITH_EVIDENCE,
+                            "From failed report.",
+                            supporting_evidence_ids=("ev-failed-only",),
+                        ),
+                    ),
+                )
+            )
+
+        # analyst_evidence reusing an existing investigation evidence_id must be rejected
+        colliding_analyst = EvidenceItem(
+            evidence_id="ev-ctx-1",
+            kind=EvidenceKind.ANALYST_SUPPLIED,
+            value={"command_line": "forged"},
+            source_id="analyst:analyst-1",
+            source_name="SOC Analyst",
+            provenance={"category": "endpoint_telemetry", "field_path": "process.command_line", "source": {"status": "analyst_supplied", "value": "analyst:analyst-1"}},
+            relevance="Colliding analyst evidence",
+        )
+        with self.assertRaises(ValueError):
+            self.service.record_feedback(
+                AnalystFeedbackEvent(
+                    feedback_id="fb-id-collision",
+                    idempotency_key="k:fb-id-collision",
+                    decision_id=rec.decision_id,
+                    analyst_id="analyst-1",
+                    recorded_at=NOW,
+                    action=Action.REQUEST_MORE_EVIDENCE,
+                    rationale="Colliding evidence ID.",
+                    analyst_evidence=(colliding_analyst,),
+                    challenge_resolutions=(
+                        ChallengeResolution(
+                            exceeds_ch.challenge_id,
+                            ChallengeResolutionStatus.RESOLVED_WITH_EVIDENCE,
+                            "Collision check.",
+                            supporting_evidence_ids=("ev-ctx-1",),
+                        ),
+                    ),
+                )
+            )
+
+        # Duplicate challenge_id within the same feedback event must be rejected
+        with self.assertRaises(ValueError):
+            self.service.record_feedback(
+                AnalystFeedbackEvent(
+                    feedback_id="fb-dup-ch",
+                    idempotency_key="k:fb-dup-ch",
+                    decision_id=rec.decision_id,
+                    analyst_id="analyst-1",
+                    recorded_at=NOW,
+                    action=Action.REQUEST_MORE_EVIDENCE,
+                    rationale="Duplicate challenge resolution entries.",
+                    challenge_resolutions=(
+                        ChallengeResolution(
+                            exceeds_ch.challenge_id,
+                            ChallengeResolutionStatus.ACKNOWLEDGED_BY_ANALYST,
+                            "First entry.",
+                        ),
+                        ChallengeResolution(
+                            exceeds_ch.challenge_id,
+                            ChallengeResolutionStatus.RESOLVED_WITH_EVIDENCE,
+                            "Second conflicting entry.",
+                            supporting_evidence_ids=("ev-ctx-1",),
+                        ),
+                    ),
+                )
+            )
+
+    def test_missing_specialist_report_rejects_spoofed_provenance_tags(self) -> None:
+        from decision.contracts import ChallengeCategory, ChallengeMateriality, ChallengeRecord
+
+        ev_port = EvidenceItem(
+            evidence_id="fw:port-base",
+            kind=EvidenceKind.OBSERVED,
+            value=443,
+            source_id="source:fw",
+            source_name="Firewall",
+            provenance={"category": "network_flow", "field_path": "flow.destination_port", "source": {"status": "observed", "value": "source:fw"}},
+            relevance="Observed port",
+        )
+        missing_ch = ChallengeRecord(
+            category=ChallengeCategory.MISSING_CRITICAL_CONTEXT,
+            materiality=ChallengeMateriality.MATERIAL,
+            target_scope="investigation",
+            target_id="inv-dec-spoof-spec",
+            affected_conclusion="Incomplete investigation.",
+            challenged_assumption="All specialists ran.",
+            materiality_rationale="Risk assessment report missing.",
+            missing_context_categories=("missing_specialist_report:risk_assessment",),
+        )
+        rec = self._record_with_custom_challenges(
+            "dec-spoof-spec",
+            challenges=(missing_ch,),
+            context_evidence=(ev_port,),
+        )
+
+        for idx, tag_key in enumerate(("specialist_agent", "domain"), start=1):
+            spoofed = EvidenceItem(
+                evidence_id=f"analyst:spoof-{idx}",
+                kind=EvidenceKind.ANALYST_SUPPLIED,
+                value=443,
+                source_id="analyst:analyst-1",
+                source_name="SOC Analyst",
+                provenance={
+                    "category": "network_flow",
+                    "field_path": "flow.destination_port",
+                    tag_key: "risk_assessment",
+                    "source": {"status": "analyst_supplied", "value": "analyst:analyst-1"},
+                },
+                relevance="Shallow port tagged with specialist metadata.",
+            )
+            with self.assertRaisesRegex(ValueError, "risk_assessment specialist domain"):
+                self.service.record_feedback(
+                    AnalystFeedbackEvent(
+                        feedback_id=f"fb-spoof-tag-{idx}",
+                        idempotency_key=f"k:fb-spoof-tag-{idx}",
+                        decision_id=rec.decision_id,
+                        analyst_id="analyst-1",
+                        recorded_at=NOW,
+                        action=Action.REQUEST_MORE_EVIDENCE,
+                        rationale="Attempting domain bypass via provenance tag.",
+                        analyst_evidence=(spoofed,),
+                        challenge_resolutions=(
+                            ChallengeResolution(
+                                missing_ch.challenge_id,
+                                ChallengeResolutionStatus.RESOLVED_WITH_EVIDENCE,
+                                "Tagged as risk_assessment.",
+                                supporting_evidence_ids=(spoofed.evidence_id,),
+                            ),
+                        ),
+                    )
+                )
+
+        valid_adj = EvidenceItem(
+            evidence_id="analyst:valid-risk-adj",
+            kind=EvidenceKind.ANALYST_SUPPLIED,
+            value={"severity": "high", "likelihood": 4, "impact": 4},
+            source_id="analyst:analyst-1",
+            source_name="SOC Analyst",
+            provenance={
+                "category": "security_event_context",
+                "field_path": "risk_assessment.adjudication",
+                "source": {"status": "analyst_supplied", "value": "analyst:analyst-1"},
+            },
+            relevance="Manual risk assessment adjudication.",
+        )
+        self.service.record_feedback(
+            AnalystFeedbackEvent(
+                feedback_id="fb-spoof-valid",
+                idempotency_key="k:fb-spoof-valid",
+                decision_id=rec.decision_id,
+                analyst_id="analyst-1",
+                recorded_at=NOW,
+                action=Action.APPROVE,
+                rationale="Substantive risk assessment adjudication provided.",
+                selected_action="retain_for_monitoring",
+                analyst_evidence=(valid_adj,),
+                challenge_resolutions=(
+                    ChallengeResolution(
+                        missing_ch.challenge_id,
+                        ChallengeResolutionStatus.RESOLVED_WITH_EVIDENCE,
+                        "Manual risk assessment adjudication.",
+                        supporting_evidence_ids=("analyst:valid-risk-adj",),
+                    ),
+                ),
+            )
+        )
+        proj = {item["challenge_id"]: item for item in self.service.project_challenge_resolutions(rec.decision_id)["challenges"]}
+        self.assertFalse(proj[missing_ch.challenge_id]["blocking"])
+
+    def test_multi_field_contradictory_evidence_rejects_unrelated_observed_field(self) -> None:
+        from decision.contracts import ChallengeCategory, ChallengeMateriality, ChallengeRecord
+
+        fw_port = EvidenceItem(
+            evidence_id="fw:port",
+            kind=EvidenceKind.OBSERVED,
+            value=443,
+            source_id="source:fw",
+            source_name="Firewall",
+            provenance={"category": "network_flow", "field_path": "flow.destination_port", "source": {"status": "observed", "value": "source:fw"}},
+            relevance="Firewall destination port",
+        )
+        ids_proto = EvidenceItem(
+            evidence_id="ids:proto",
+            kind=EvidenceKind.OBSERVED,
+            value="udp",
+            source_id="source:ids",
+            source_name="IDS",
+            provenance={"category": "network_flow", "field_path": "flow.protocol", "source": {"status": "observed", "value": "source:ids"}},
+            relevance="IDS protocol",
+        )
+        zeek_syn = EvidenceItem(
+            evidence_id="zeek:syn",
+            kind=EvidenceKind.OBSERVED,
+            value=True,
+            source_id="source:zeek",
+            source_name="Zeek",
+            provenance={"category": "network_flow", "field_path": "flow.tcp_flags.syn", "source": {"status": "observed", "value": "source:zeek"}},
+            relevance="Unrelated TCP SYN flag",
+        )
+        pcap_port = EvidenceItem(
+            evidence_id="pcap:port",
+            kind=EvidenceKind.OBSERVED,
+            value=443,
+            source_id="source:pcap",
+            source_name="PCAP",
+            provenance={"category": "network_flow", "field_path": "flow.destination_port", "source": {"status": "observed", "value": "source:pcap"}},
+            relevance="Independent destination_port corroboration",
+        )
+        multi_conflict = ChallengeRecord(
+            category=ChallengeCategory.CONTRADICTORY_EVIDENCE,
+            materiality=ChallengeMateriality.MATERIAL,
+            target_scope="claim",
+            target_id="T1071",
+            affected_conclusion="Network protocol/port conflict",
+            challenged_assumption="Consistent network flow fields.",
+            materiality_rationale="Conflicting destination_port and protocol records.",
+            supporting_evidence_ids=("fw:port", "ids:proto"),
+        )
+        rec = self._record_with_custom_challenges(
+            "dec-multi-conflict",
+            challenges=(multi_conflict,),
+            context_evidence=(fw_port, ids_proto, zeek_syn, pcap_port),
+        )
+
+        # Unrelated network_flow.flow.tcp_flags.syn must be rejected even though two conflicted paths exist
+        with self.assertRaisesRegex(ValueError, "conflicted field path"):
+            self.service.record_feedback(
+                AnalystFeedbackEvent(
+                    feedback_id="fb-multi-unrel-syn",
+                    idempotency_key="k:fb-multi-unrel-syn",
+                    decision_id=rec.decision_id,
+                    analyst_id="analyst-1",
+                    recorded_at=NOW,
+                    action=Action.REQUEST_MORE_EVIDENCE,
+                    rationale="Trying SYN flag to clear port/protocol conflict.",
+                    challenge_resolutions=(
+                        ChallengeResolution(
+                            multi_conflict.challenge_id,
+                            ChallengeResolutionStatus.RESOLVED_WITH_EVIDENCE,
+                            "Zeek SYN observed.",
+                            supporting_evidence_ids=("zeek:syn",),
+                        ),
+                    ),
+                )
+            )
+
+        # Matching conflicted field flow.destination_port from independent source succeeds
+        self.service.record_feedback(
+            AnalystFeedbackEvent(
+                feedback_id="fb-multi-match-port",
+                idempotency_key="k:fb-multi-match-port",
+                decision_id=rec.decision_id,
+                analyst_id="analyst-1",
+                recorded_at=NOW,
+                action=Action.APPROVE,
+                rationale="PCAP resolves destination_port.",
+                selected_action="retain_for_monitoring",
+                challenge_resolutions=(
+                    ChallengeResolution(
+                        multi_conflict.challenge_id,
+                        ChallengeResolutionStatus.RESOLVED_WITH_EVIDENCE,
+                        "Independent PCAP confirms destination_port=443.",
+                        supporting_evidence_ids=("pcap:port",),
+                    ),
+                ),
+            )
+        )
+        proj = {item["challenge_id"]: item for item in self.service.project_challenge_resolutions(rec.decision_id)["challenges"]}
+        self.assertFalse(proj[multi_conflict.challenge_id]["blocking"])
+
+    def test_claim_scoped_contradictory_evidence_rejects_unrelated_analyst_telemetry(self) -> None:
+        from decision.contracts import ChallengeCategory, ChallengeMateriality, ChallengeRecord
+
+        fw_port = EvidenceItem(
+            evidence_id="fw:dst",
+            kind=EvidenceKind.OBSERVED,
+            value=443,
+            source_id="source:fw",
+            source_name="Firewall",
+            provenance={"category": "network_flow", "field_path": "flow.destination_port", "source": {"status": "observed", "value": "source:fw"}},
+            relevance="Firewall destination port",
+        )
+        ids_port = EvidenceItem(
+            evidence_id="ids:dst",
+            kind=EvidenceKind.OBSERVED,
+            value=8080,
+            source_id="source:ids",
+            source_name="IDS",
+            provenance={"category": "network_flow", "field_path": "flow.destination_port", "source": {"status": "observed", "value": "source:ids"}},
+            relevance="IDS destination port",
+        )
+        conflict_ch = ChallengeRecord(
+            category=ChallengeCategory.CONTRADICTORY_EVIDENCE,
+            materiality=ChallengeMateriality.MATERIAL,
+            target_scope="claim",
+            target_id="T1071",
+            affected_conclusion="Conflicting destination port",
+            challenged_assumption="Consistent destination_port.",
+            materiality_rationale="Port conflict requires verification.",
+            supporting_evidence_ids=("fw:dst", "ids:dst"),
+        )
+        rec = self._record_with_custom_challenges(
+            "dec-claim-analyst-conflict",
+            challenges=(conflict_ch,),
+            context_evidence=(fw_port, ids_port),
+        )
+
+        # Unrelated endpoint command_line cannot resolve a network_flow.flow.destination_port conflict
+        unrelated_cmd = EvidenceItem(
+            evidence_id="analyst:unrel-cmd",
+            kind=EvidenceKind.ANALYST_SUPPLIED,
+            value="whoami /all",
+            source_id="analyst:analyst-1",
+            source_name="SOC Analyst",
+            provenance={"category": "endpoint_telemetry", "field_path": "process.command_line", "source": {"status": "analyst_supplied", "value": "analyst:analyst-1"}},
+            relevance="Unrelated endpoint command line.",
+        )
+        wrong_cat_adj = EvidenceItem(
+            evidence_id="analyst:wrong-cat-adj",
+            kind=EvidenceKind.ANALYST_SUPPLIED,
+            value={"adjudication": "endpoint verified"},
+            source_id="analyst:analyst-1",
+            source_name="SOC Analyst",
+            provenance={
+                "category": "endpoint_telemetry",
+                "field_path": "endpoint.adjudication",
+                "challenge_id": conflict_ch.challenge_id,
+                "source": {"status": "analyst_supplied", "value": "analyst:analyst-1"},
+            },
+            relevance="Wrong-category adjudication.",
+        )
+        for fb_id, bad_item in (("fb-cl-cmd", unrelated_cmd), ("fb-cl-wcat", wrong_cat_adj)):
+            with self.assertRaisesRegex(ValueError, "conflicted field path"):
+                self.service.record_feedback(
+                    AnalystFeedbackEvent(
+                        feedback_id=fb_id,
+                        idempotency_key=f"k:{fb_id}",
+                        decision_id=rec.decision_id,
+                        analyst_id="analyst-1",
+                        recorded_at=NOW,
+                        action=Action.REQUEST_MORE_EVIDENCE,
+                        rationale="Attempting unrelated claim-scoped analyst resolution.",
+                        analyst_evidence=(bad_item,),
+                        challenge_resolutions=(
+                            ChallengeResolution(
+                                conflict_ch.challenge_id,
+                                ChallengeResolutionStatus.RESOLVED_WITH_EVIDENCE,
+                                "Unrelated evidence supplied.",
+                                supporting_evidence_ids=(bad_item.evidence_id,),
+                            ),
+                        ),
+                    )
+                )
+
+        # Properly scoped network_flow analyst adjudication clears the conflict
+        scoped_adj = EvidenceItem(
+            evidence_id="analyst:net-adj",
+            kind=EvidenceKind.ANALYST_SUPPLIED,
+            value={"adjudication": "Proxy rewrote port 8080 to 443"},
+            source_id="analyst:analyst-1",
+            source_name="SOC Analyst",
+            provenance={
+                "category": "network_flow",
+                "field_path": "network_flow.adjudication",
+                "challenge_id": conflict_ch.challenge_id,
+                "source": {"status": "analyst_supplied", "value": "analyst:analyst-1"},
+            },
+            relevance="Scoped network_flow conflict adjudication.",
+        )
+        self.service.record_feedback(
+            AnalystFeedbackEvent(
+                feedback_id="fb-cl-valid-adj",
+                idempotency_key="k:fb-cl-valid-adj",
+                decision_id=rec.decision_id,
+                analyst_id="analyst-1",
+                recorded_at=NOW,
+                action=Action.APPROVE,
+                rationale="Network proxy log explains port divergence.",
+                selected_action="retain_for_monitoring",
+                analyst_evidence=(scoped_adj,),
+                challenge_resolutions=(
+                    ChallengeResolution(
+                        conflict_ch.challenge_id,
+                        ChallengeResolutionStatus.RESOLVED_WITH_EVIDENCE,
+                        "Proxy NAT log adjudicates destination_port.",
+                        supporting_evidence_ids=("analyst:net-adj",),
+                    ),
+                ),
+            )
+        )
+        proj = {item["challenge_id"]: item for item in self.service.project_challenge_resolutions(rec.decision_id)["challenges"]}
+        self.assertFalse(proj[conflict_ch.challenge_id]["blocking"])
+
+    def test_risk_dimension_category_aware_and_no_default_allow(self) -> None:
+        from decision.contracts import ChallengeCategory, ChallengeMateriality, ChallengeRecord
+
+        base_obs = EvidenceItem(
+            evidence_id="obs:base",
+            kind=EvidenceKind.OBSERVED,
+            value="host-1",
+            source_id="source:siem",
+            source_name="SIEM",
+            provenance={"category": "endpoint_telemetry", "field_path": "host.hostname", "source": {"status": "observed", "value": "source:siem"}},
+            relevance="Baseline host observation",
+        )
+        sev_ch = ChallengeRecord(
+            category=ChallengeCategory.MISSING_CRITICAL_CONTEXT,
+            materiality=ChallengeMateriality.MATERIAL,
+            target_scope="risk_dimension",
+            target_id="severity",
+            affected_conclusion="risk_assessment.severity",
+            challenged_assumption="Severity missing.",
+            materiality_rationale="Material severity gap.",
+            missing_context_categories=("alert_severity",),
+        )
+        imp_ch = ChallengeRecord(
+            category=ChallengeCategory.MISSING_CRITICAL_CONTEXT,
+            materiality=ChallengeMateriality.MATERIAL,
+            target_scope="risk_dimension",
+            target_id="impact",
+            affected_conclusion="risk_assessment.impact",
+            challenged_assumption="Impact missing.",
+            materiality_rationale="Material impact gap.",
+            missing_context_categories=("impact_assessment",),
+        )
+        like_ch = ChallengeRecord(
+            category=ChallengeCategory.MISSING_CRITICAL_CONTEXT,
+            materiality=ChallengeMateriality.MATERIAL,
+            target_scope="risk_dimension",
+            target_id="likelihood",
+            affected_conclusion="risk_assessment.likelihood",
+            challenged_assumption="Likelihood missing.",
+            materiality_rationale="Material likelihood gap.",
+            missing_context_categories=("exploitation_or_behavioral_evidence",),
+        )
+        rec = self._record_with_custom_challenges(
+            "dec-risk-strict",
+            challenges=(sev_ch, imp_ch, like_ch),
+            context_evidence=(base_obs,),
+        )
+
+        # Negative cases: cross-category severity, generic network role for impact,
+        # identity department and unknown leaf for likelihood
+        bad_cases = (
+            (
+                sev_ch,
+                EvidenceItem(
+                    evidence_id="analyst:sev-net",
+                    kind=EvidenceKind.ANALYST_SUPPLIED,
+                    value="high",
+                    source_id="analyst:analyst-1",
+                    source_name="SOC Analyst",
+                    provenance={"category": "network_flow", "field_path": "custom.severity", "source": {"status": "analyst_supplied", "value": "analyst:analyst-1"}},
+                    relevance="Wrong-category severity leaf",
+                ),
+            ),
+            (
+                imp_ch,
+                EvidenceItem(
+                    evidence_id="analyst:imp-role",
+                    kind=EvidenceKind.ANALYST_SUPPLIED,
+                    value="core",
+                    source_id="analyst:analyst-1",
+                    source_name="SOC Analyst",
+                    provenance={"category": "network_flow", "field_path": "switch.role", "source": {"status": "analyst_supplied", "value": "analyst:analyst-1"}},
+                    relevance="Generic network switch role",
+                ),
+            ),
+            (
+                like_ch,
+                EvidenceItem(
+                    evidence_id="analyst:like-dept",
+                    kind=EvidenceKind.ANALYST_SUPPLIED,
+                    value="finance",
+                    source_id="analyst:analyst-1",
+                    source_name="SOC Analyst",
+                    provenance={"category": "identity_telemetry", "field_path": "user.department", "source": {"status": "analyst_supplied", "value": "analyst:analyst-1"}},
+                    relevance="Unrelated identity department",
+                ),
+            ),
+            (
+                like_ch,
+                EvidenceItem(
+                    evidence_id="analyst:like-unknown",
+                    kind=EvidenceKind.ANALYST_SUPPLIED,
+                    value="UTC",
+                    source_id="analyst:analyst-1",
+                    source_name="SOC Analyst",
+                    provenance={"category": "endpoint_telemetry", "field_path": "host.timezone", "source": {"status": "analyst_supplied", "value": "analyst:analyst-1"}},
+                    relevance="Unknown unrecognized leaf",
+                ),
+            ),
+        )
+        for idx, (ch, bad_ev) in enumerate(bad_cases, start=1):
+            with self.assertRaises(ValueError):
+                self.service.record_feedback(
+                    AnalystFeedbackEvent(
+                        feedback_id=f"fb-rstrict-bad-{idx}",
+                        idempotency_key=f"k:fb-rstrict-bad-{idx}",
+                        decision_id=rec.decision_id,
+                        analyst_id="analyst-1",
+                        recorded_at=NOW,
+                        action=Action.REQUEST_MORE_EVIDENCE,
+                        rationale="Attempting cross-category or default-allow bypass.",
+                        analyst_evidence=(bad_ev,),
+                        challenge_resolutions=(
+                            ChallengeResolution(
+                                ch.challenge_id,
+                                ChallengeResolutionStatus.RESOLVED_WITH_EVIDENCE,
+                                "Invalid evidence for dimension.",
+                                supporting_evidence_ids=(bad_ev.evidence_id,),
+                            ),
+                        ),
+                    )
+                )
+
+        # Positive controls: valid severity, valid impact, valid endpoint behavioral likelihood,
+        # and valid exposure likelihood
+        good_sev = EvidenceItem(
+            evidence_id="analyst:good-sev",
+            kind=EvidenceKind.ANALYST_SUPPLIED,
+            value="high",
+            source_id="analyst:analyst-1",
+            source_name="SOC Analyst",
+            provenance={"category": "security_event_context", "field_path": "alert.severity", "source": {"status": "analyst_supplied", "value": "analyst:analyst-1"}},
+            relevance="Normalized SIEM severity",
+        )
+        good_imp = EvidenceItem(
+            evidence_id="analyst:good-imp",
+            kind=EvidenceKind.ANALYST_SUPPLIED,
+            value="critical",
+            source_id="analyst:analyst-1",
+            source_name="SOC Analyst",
+            provenance={"category": "asset_and_vulnerability_context", "field_path": "asset.criticality", "source": {"status": "analyst_supplied", "value": "analyst:analyst-1"}},
+            relevance="Verified CMDB asset criticality",
+        )
+        good_like_behav = EvidenceItem(
+            evidence_id="analyst:good-like-behav",
+            kind=EvidenceKind.ANALYST_SUPPLIED,
+            value="powershell.exe -EncodedCommand SQBFAFgA",
+            source_id="analyst:analyst-1",
+            source_name="SOC Analyst",
+            provenance={"category": "endpoint_telemetry", "field_path": "process.command_line", "source": {"status": "analyst_supplied", "value": "analyst:analyst-1"}},
+            relevance="Verified malicious command line execution",
+        )
+        self.service.record_feedback(
+            AnalystFeedbackEvent(
+                feedback_id="fb-rstrict-good",
+                idempotency_key="k:fb-rstrict-good",
+                decision_id=rec.decision_id,
+                analyst_id="analyst-1",
+                recorded_at=NOW,
+                action=Action.APPROVE,
+                rationale="Category-aligned substantive evidence across all three dimensions.",
+                selected_action="retain_for_monitoring",
+                analyst_evidence=(good_sev, good_imp, good_like_behav),
+                challenge_resolutions=(
+                    ChallengeResolution(sev_ch.challenge_id, ChallengeResolutionStatus.RESOLVED_WITH_EVIDENCE, "SIEM severity.", ("analyst:good-sev",)),
+                    ChallengeResolution(imp_ch.challenge_id, ChallengeResolutionStatus.RESOLVED_WITH_EVIDENCE, "CMDB criticality.", ("analyst:good-imp",)),
+                    ChallengeResolution(like_ch.challenge_id, ChallengeResolutionStatus.RESOLVED_WITH_EVIDENCE, "Endpoint command line.", ("analyst:good-like-behav",)),
+                ),
+            )
+        )
+        proj = {item["challenge_id"]: item for item in self.service.project_challenge_resolutions(rec.decision_id)["challenges"]}
+        for ch in (sev_ch, imp_ch, like_ch):
+            self.assertFalse(proj[ch.challenge_id]["blocking"])
+
+        # Also verify asset exposure resolves likelihood cleanly on a separate decision
+        like_exp_ch = ChallengeRecord(
+            category=ChallengeCategory.MISSING_CRITICAL_CONTEXT,
+            materiality=ChallengeMateriality.MATERIAL,
+            target_scope="risk_dimension",
+            target_id="likelihood",
+            affected_conclusion="risk_assessment.likelihood",
+            challenged_assumption="Exposure unknown.",
+            materiality_rationale="Material likelihood gap.",
+            missing_context_categories=("asset_and_vulnerability_context",),
+        )
+        rec_exp = self._record_with_custom_challenges(
+            "dec-risk-exp",
+            challenges=(like_exp_ch,),
+            context_evidence=(base_obs,),
+        )
+        good_like_exp = EvidenceItem(
+            evidence_id="analyst:good-like-exp",
+            kind=EvidenceKind.ANALYST_SUPPLIED,
+            value=True,
+            source_id="analyst:analyst-1",
+            source_name="SOC Analyst",
+            provenance={"category": "asset_and_vulnerability_context", "field_path": "asset.internet_facing", "source": {"status": "analyst_supplied", "value": "analyst:analyst-1"}},
+            relevance="Verified internet-facing exposure.",
+        )
+        self.service.record_feedback(
+            AnalystFeedbackEvent(
+                feedback_id="fb-rstrict-exp",
+                idempotency_key="k:fb-rstrict-exp",
+                decision_id=rec_exp.decision_id,
+                analyst_id="analyst-1",
+                recorded_at=NOW,
+                action=Action.APPROVE,
+                rationale="Exposure confirmed.",
+                selected_action="retain_for_monitoring",
+                analyst_evidence=(good_like_exp,),
+                challenge_resolutions=(
+                    ChallengeResolution(like_exp_ch.challenge_id, ChallengeResolutionStatus.RESOLVED_WITH_EVIDENCE, "Internet-facing confirmed.", ("analyst:good-like-exp",)),
+                ),
+            )
+        )
+        proj_exp = {item["challenge_id"]: item for item in self.service.project_challenge_resolutions(rec_exp.decision_id)["challenges"]}
+        self.assertFalse(proj_exp[like_exp_ch.challenge_id]["blocking"])
 
 
 if __name__ == "__main__":

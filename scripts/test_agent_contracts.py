@@ -12,13 +12,19 @@ sys.path.insert(0, str(ROOT))
 from decision.contracts import (  # noqa: E402
     AgentFinding,
     AgentReport,
+    ChallengeCategory,
+    ChallengeMateriality,
+    ChallengeRecord,
     EvidenceItem,
     EvidenceKind,
+    EvidenceSufficiencyStatus,
     FindingStatus,
     InvestigationContext,
     ReportStatus,
+    SufficiencyAssessment,
     TRUSTSOC_AGENT_IDS,
     adapt_legacy_threat_intel_report,
+    build_challenge_id,
     investigation_context_from_alert,
 )
 from decision.decision_layer import make_decision  # noqa: E402
@@ -770,6 +776,95 @@ class AgentContractTests(unittest.TestCase):
                 findings=report.findings,
                 evidence=report.evidence,
             )
+
+    def test_phase3a_sufficiency_and_challenge_contracts_validate_and_round_trip(self):
+        sufficiency = SufficiencyAssessment(
+            target_scope="claim",
+            target_id="threat_activity:detection",
+            status=EvidenceSufficiencyStatus.SUFFICIENT,
+            rationale="Single confirmed direct source covers narrow claim.",
+            supporting_evidence_ids=("alert:A1:process.command_line",),
+            independent_source_count=1,
+        )
+        self.assertEqual(
+            SufficiencyAssessment.from_dict(sufficiency.to_dict()),
+            sufficiency,
+        )
+        with self.assertRaises(ValueError):
+            SufficiencyAssessment(
+                target_scope="invalid_scope",
+                target_id="x",
+                status=EvidenceSufficiencyStatus.SUFFICIENT,
+                rationale="Bad scope.",
+            )
+
+        record_a = ChallengeRecord(
+            category=ChallengeCategory.PLAUSIBLE_BENIGN_ALTERNATIVE,
+            materiality=ChallengeMateriality.MATERIAL,
+            target_scope="claim",
+            target_id="threat_activity:detection",
+            affected_conclusion="Dual-use tool flagged without identity context.",
+            challenged_assumption="Presence of ipconfig indicates threat activity.",
+            materiality_rationale="Identity telemetry missing to rule out admin use.",
+            challenged_finding_refs=("threat_intelligence:f1", "context_analysis:f2"),
+            supporting_evidence_ids=("alert:1:command_line", "alert:1:process"),
+            missing_context_categories=("identity_telemetry",),
+        )
+        # Reordered equivalent references yield identical deterministic challenge_id
+        record_b = ChallengeRecord(
+            category=ChallengeCategory.PLAUSIBLE_BENIGN_ALTERNATIVE,
+            materiality=ChallengeMateriality.MATERIAL,
+            target_scope="claim",
+            target_id="threat_activity:detection",
+            affected_conclusion="Dual-use tool flagged without identity context.",
+            challenged_assumption="Presence of ipconfig indicates threat activity.",
+            materiality_rationale="Different rationale text does not break ID stability.",
+            challenged_finding_refs=("context_analysis:f2", "threat_intelligence:f1"),
+            supporting_evidence_ids=("alert:1:process", "alert:1:command_line"),
+            missing_context_categories=("identity_telemetry",),
+        )
+        self.assertEqual(record_a.challenge_id, record_b.challenge_id)
+        self.assertEqual(
+            ChallengeRecord.from_dict(record_a.to_dict()),
+            record_a,
+        )
+
+        # Distinct challenges targeting same target_id must not collide
+        distinct_same_target = ChallengeRecord(
+            category=ChallengeCategory.PLAUSIBLE_BENIGN_ALTERNATIVE,
+            materiality=ChallengeMateriality.MATERIAL,
+            target_scope="claim",
+            target_id="threat_activity:detection",
+            affected_conclusion="Dual-use tool flagged without identity context.",
+            challenged_assumption="Presence of powershell indicates threat activity.",
+            materiality_rationale="Identity telemetry missing.",
+            challenged_finding_refs=("threat_intelligence:f1",),
+            supporting_evidence_ids=("alert:1:other_cmd",),
+            missing_context_categories=("identity_telemetry",),
+        )
+        self.assertNotEqual(record_a.challenge_id, distinct_same_target.challenge_id)
+
+        # Evidence or missing_context_categories is mandatory
+        with self.assertRaisesRegex(ValueError, "supporting_evidence_ids or missing_context_categories"):
+            ChallengeRecord(
+                category=ChallengeCategory.MISSING_CRITICAL_CONTEXT,
+                materiality=ChallengeMateriality.MATERIAL,
+                target_scope="investigation",
+                target_id="ALERT-1",
+                affected_conclusion="Missing evidence claim.",
+                challenged_assumption="Complete telemetry present.",
+                materiality_rationale="Blocked.",
+            )
+
+        explicit_id = build_challenge_id(
+            category="contradictory_evidence",
+            target_scope="claim",
+            target_id="claim-1",
+            challenged_assumption="Consistent sensors",
+            affected_conclusion="Conflicting observations",
+            supporting_evidence_ids=("e1", "e2"),
+        )
+        self.assertTrue(explicit_id.startswith("ch-contradictory_evidence-claim-"))
 
 
 if __name__ == "__main__":

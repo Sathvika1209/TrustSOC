@@ -59,7 +59,7 @@ _TRANSITIONS = {
     ReviewState.MORE_EVIDENCE_REQUESTED: {
         ReviewState.ASSIGNED, ReviewState.EXPIRED,
     },
-    ReviewState.RESOLVED: {ReviewState.ASSIGNED},
+    ReviewState.RESOLVED: {ReviewState.PENDING, ReviewState.ASSIGNED},
     ReviewState.EXPIRED: {ReviewState.ASSIGNED},
 }
 
@@ -125,6 +125,12 @@ def determine_review_requirement(
         restrictions = (restrictions,)
     if restrictions:
         reasons.append("existing_policy_restriction_requires_review")
+    independent_challenges = metadata.get("independent_challenges", ())
+    if isinstance(independent_challenges, (list, tuple)) and any(
+        isinstance(item, Mapping) and item.get("materiality") == "material"
+        for item in independent_challenges
+    ):
+        reasons.append("unresolved_material_challenges")
 
     unique_reasons = tuple(dict.fromkeys(str(item) for item in reasons if item))
     required = required or bool(unique_reasons)
@@ -197,18 +203,21 @@ class ReviewService:
                     payload={"required": saved["required"], "reasons": saved["reasons"]},
                     now=now,
                 )
-            return saved
+            return self._with_challenge_projection(saved)
 
     def get_review(self, decision_id: str, *, now: datetime | None = None):
         self.process_time_events(now=now)
         review = self.store.get_review(decision_id)
         if review is None:
             raise ReviewError("Review does not exist.")
-        return review
+        return self._with_challenge_projection(review)
 
     def list_reviews(self, *, now: datetime | None = None) -> tuple[dict[str, Any], ...]:
         self.process_time_events(now=now)
-        return self.store.list_reviews()
+        return tuple(
+            self._with_challenge_projection(review)
+            for review in self.store.list_reviews()
+        )
 
     def assign(
         self,
@@ -293,7 +302,7 @@ class ReviewService:
                     payload={"investigation_id": review["investigation_id"],
                              "reassigned_to": analyst_id}, now=now,
                 )
-            return review
+            return self._with_challenge_projection(review)
 
     def claim(
         self,
@@ -346,7 +355,7 @@ class ReviewService:
                 payload={"investigation_id": review["investigation_id"],
                          "assigned_by": actor["analyst_id"]}, now=now,
             )
-            return review
+            return self._with_challenge_projection(review)
 
     def start(
         self,
@@ -389,7 +398,7 @@ class ReviewService:
             review["reviewer_id"] = actor["analyst_id"]
             review["review_started_at"] = _stamp(now)
             self.store.update_review(decision_id, review)
-            return review
+            return self._with_challenge_projection(review)
 
     def submit_feedback(
         self,
@@ -439,6 +448,19 @@ class ReviewService:
                 raise ReviewAuthorizationError("Only the assigned analyst can submit a review decision.")
 
             receipt = FeedbackService(self.store).record_feedback(event)
+            projection = FeedbackService(self.store).project_challenge_resolutions(
+                decision_id
+            )
+            if (
+                event.action in {Action.APPROVE, Action.MODIFY}
+                and projection["has_unresolved_material_challenges"]
+            ):
+                blocking = ", ".join(projection["blocking_challenge_ids"])
+                raise ReviewError(
+                    "Cannot approve or modify review while material "
+                    f"challenges remain unresolved: {blocking}."
+                )
+            self._apply_projection_summary(review, projection)
             state = _FINAL_ACTION_STATES[event.action]
             self._transition(
                 review, state, actor_id=actor["analyst_id"],
@@ -447,7 +469,9 @@ class ReviewService:
                 payload={"action": event.action.value, "feedback_id": receipt.feedback_id,
                          "duplicate_feedback": receipt.duplicate,
                          "operation": "feedback",
-                         "feedback_fingerprint": feedback_fingerprint}, now=now,
+                         "feedback_fingerprint": feedback_fingerprint,
+                         "blocking_challenge_ids": projection["blocking_challenge_ids"],
+                         "reopened_challenge_ids": projection["reopened_challenge_ids"]}, now=now,
             )
             if state is not ReviewState.MORE_EVIDENCE_REQUESTED:
                 self._transition(
@@ -476,7 +500,7 @@ class ReviewService:
             else:
                 review["feedback_id"] = receipt.feedback_id
             self.store.update_review(decision_id, review)
-            return review, receipt
+            return self._with_challenge_projection(review), receipt
 
     def submit_optional_feedback(
         self,
@@ -504,7 +528,7 @@ class ReviewService:
                     "Review feedback must follow the assigned review lifecycle."
                 )
             receipt = FeedbackService(self.store).record_feedback(event)
-            return review, receipt
+            return self._with_challenge_projection(review), receipt
 
     def history(self, decision_id: str) -> tuple[dict[str, Any], ...]:
         if self.store.get_review(decision_id) is None:
@@ -525,6 +549,8 @@ class ReviewService:
         now = _utc(now)
         with self.store.transaction():
             for review in self.store.list_reviews():
+                if review["required"] and review["status"] == ReviewState.RESOLVED.value:
+                    self._reconcile_reopened_review(review, now=now)
                 if not review["required"] or review["status"] in {
                     ReviewState.NOT_REQUIRED.value,
                     ReviewState.RESOLVED.value,
@@ -561,6 +587,116 @@ class ReviewService:
                                  "expires_at": review["expires_at"]}, now=now,
                     )
 
+    def _reconcile_reopened_review(
+        self,
+        review: dict[str, Any],
+        *,
+        now: datetime,
+    ) -> bool:
+        decision_id = review["decision_id"]
+        if self.store.get_decision(decision_id) is None:
+            return False
+        projection = FeedbackService(self.store).project_challenge_resolutions(
+            decision_id
+        )
+        if not (
+            projection["reopened_challenge_ids"]
+            and projection["blocking_challenge_ids"]
+        ):
+            return False
+
+        rows = self.store.feedback_rows(decision_id)
+        if not rows:
+            return False
+        index_by_id = {row["feedback_id"]: idx for idx, row in enumerate(rows)}
+        superseded_ids = {
+            row["supersedes_feedback_id"]
+            for row in rows
+            if row["supersedes_feedback_id"] is not None
+        }
+        reopening_rows = [
+            row
+            for row in rows
+            if row["feedback_id"] not in superseded_ids
+            and row["supersedes_feedback_id"] is not None
+        ]
+        if not reopening_rows:
+            return False
+        trigger_row = reopening_rows[-1]
+        latest_feedback_id = trigger_row["feedback_id"]
+        trigger_idx = index_by_id[latest_feedback_id]
+
+        review_fb_id = review.get("feedback_id")
+        if (
+            review_fb_id is not None
+            and review_fb_id in index_by_id
+            and trigger_idx <= index_by_id[review_fb_id]
+        ):
+            return False
+
+        latest_event = AnalystFeedbackEvent.from_dict(
+            json.loads(trigger_row["event_json"])
+        )
+
+        assigned_id = review.get("assigned_analyst_id")
+        assignee = (
+            self.store.get_analyst(assigned_id)
+            if isinstance(assigned_id, str) and assigned_id
+            else None
+        )
+        if (
+            assignee is not None
+            and assignee["enabled"]
+            and assignee["role"] in {"reviewer", "review_manager", "admin"}
+        ):
+            target_state = ReviewState.ASSIGNED
+            review["assigned_at"] = _stamp(now)
+        else:
+            target_state = ReviewState.PENDING
+            review["assigned_analyst_id"] = None
+            review["assigned_by"] = None
+            review["assigned_at"] = None
+
+        review["reviewer_id"] = None
+        review["review_started_at"] = None
+        review["resolved_at"] = None
+        review["feedback_id"] = latest_feedback_id
+        review["due_at"] = _stamp(now + timedelta(hours=self.due_hours))
+        review["expires_at"] = _stamp(now + timedelta(hours=self.expiry_hours))
+        reasons = list(review.get("reasons", []))
+        reasons.append("reopened_material_challenges")
+        review["reasons"] = list(dict.fromkeys(str(item) for item in reasons if item))
+        self._apply_projection_summary(review, projection)
+
+        self._transition(
+            review,
+            target_state,
+            actor_id=latest_event.analyst_id,
+            event_type="review_reopened",
+            idempotency_key=f"review-reopened:{decision_id}:{latest_feedback_id}",
+            payload={
+                "superseded_feedback_id": review_fb_id,
+                "reopened_by_feedback_id": latest_feedback_id,
+                "reopened_challenge_ids": projection["reopened_challenge_ids"],
+                "blocking_challenge_ids": projection["blocking_challenge_ids"],
+            },
+            now=now,
+        )
+        self._notify_review_contacts(
+            review,
+            event="review_reopened",
+            dedupe_key=(
+                f"review-reopened:{decision_id}:{latest_feedback_id}:notification"
+            ),
+            payload={
+                "investigation_id": review["investigation_id"],
+                "reopened_by_feedback_id": latest_feedback_id,
+                "reopened_challenge_ids": projection["reopened_challenge_ids"],
+            },
+            now=now,
+        )
+        return True
+
     def _required_review(self, decision_id: str) -> dict[str, Any]:
         review = self.store.get_review(decision_id)
         if review is None:
@@ -568,6 +704,33 @@ class ReviewService:
         if not review["required"]:
             raise ReviewError("This investigation does not require human review.")
         return review
+
+    @staticmethod
+    def _apply_projection_summary(
+        review: dict[str, Any], projection: dict[str, Any]
+    ) -> None:
+        review["challenge_resolutions"] = projection["challenges"]
+        review["unresolved_material_challenge_ids"] = projection[
+            "unresolved_material_challenge_ids"
+        ]
+        review["blocking_challenge_ids"] = projection["blocking_challenge_ids"]
+        review["reopened_challenge_ids"] = projection["reopened_challenge_ids"]
+        review["has_unresolved_material_challenges"] = projection[
+            "has_unresolved_material_challenges"
+        ]
+
+    def _with_challenge_projection(
+        self, review: dict[str, Any]
+    ) -> dict[str, Any]:
+        enriched = dict(review)
+        decision = self.store.get_decision(review["decision_id"])
+        if decision is None:
+            return enriched
+        projection = FeedbackService(self.store).project_challenge_resolutions(
+            review["decision_id"]
+        )
+        self._apply_projection_summary(enriched, projection)
+        return enriched
 
     def _replay(
         self,

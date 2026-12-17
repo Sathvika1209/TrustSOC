@@ -21,11 +21,16 @@ from typing import Any
 from decision.contracts import (
     AgentFinding,
     AgentReport,
+    ChallengeCategory,
+    ChallengeMateriality,
+    ChallengeRecord,
     EvidenceItem,
     EvidenceKind,
+    EvidenceSufficiencyStatus,
     FindingStatus,
     InvestigationContext,
     ReportStatus,
+    SufficiencyAssessment,
     evidence_support_issue,
 )
 
@@ -368,12 +373,56 @@ class DecisionIntelligenceAgent:
             in trust_weighted_consensus["agent_contributions"].items()
             if contribution["eligible_claim_count"] > 0
         }
+        unique_missing_info = list(_unique(missing_information))
+        unique_conflicts = list(_unique(conflicts))
+        independent_challenges = self._run_independent_challenges(
+            context=context,
+            reports_by_agent=reports_by_agent,
+            report_evidence_maps=report_evidence_maps,
+            missing_agents=missing_agents,
+            evidence_by_id=evidence_by_id,
+            active_evidence_ids=active_evidence_ids,
+            evidence_quality=evidence_quality,
+            eligible_evidence_ids=eligible_evidence_ids,
+            structured_conflicts=structured_conflicts,
+            threat_claims=threat_claims,
+            excluded_claims=excluded_claims,
+            claim_disagreements=claim_disagreements,
+            risk_assessment=risk_assessment,
+            missing_information=unique_missing_info,
+        )
+        material_challenges = [
+            challenge
+            for challenge in independent_challenges
+            if challenge.materiality is ChallengeMateriality.MATERIAL
+        ]
+        blocking_challenge_ids = [
+            challenge.challenge_id for challenge in material_challenges
+        ]
+        evidence_sufficiency = self._assess_evidence_sufficiency(
+            context=context,
+            reports_by_agent=reports_by_agent,
+            report_evidence_maps=report_evidence_maps,
+            missing_agents=missing_agents,
+            evidence_by_id=evidence_by_id,
+            active_evidence_ids=active_evidence_ids,
+            evidence_quality=evidence_quality,
+            eligible_evidence_ids=eligible_evidence_ids,
+            conflicted_evidence_ids=conflicted_evidence_ids,
+            threat_claims=threat_claims,
+            excluded_claims=excluded_claims,
+            claim_disagreements=claim_disagreements,
+            risk_assessment=risk_assessment,
+            missing_information=unique_missing_info,
+            challenges=independent_challenges,
+        )
         confidence = self._confidence_assessment(
             threat_claims,
             evidence_by_id,
             evidence_quality,
-            missing_information,
-            conflicts,
+            unique_missing_info,
+            unique_conflicts,
+            independent_challenges,
         )
 
         priority = risk_assessment["priority"]
@@ -390,6 +439,10 @@ class DecisionIntelligenceAgent:
             review_reasons.append("low_confidence_requires_analyst_review")
         if priority in {"high", "critical"}:
             review_reasons.append("high_or_critical_investigation_priority")
+            if confidence["level"] in {"low", "insufficient_evidence"}:
+                review_reasons.append("high_risk_low_confidence_disagreement")
+        if blocking_challenge_ids:
+            review_reasons.append("unresolved_material_challenges")
         limited_reliability_agents = [
             agent_id
             for agent_id in _SPECIALIST_AGENT_IDS
@@ -482,7 +535,13 @@ class DecisionIntelligenceAgent:
                         "limited_reliability_agents": (
                             limited_reliability_agents
                         ),
+                        "blocking_challenge_ids": blocking_challenge_ids,
                     },
+                    "evidence_sufficiency": evidence_sufficiency,
+                    "independent_challenges": [
+                        challenge.to_dict()
+                        for challenge in independent_challenges
+                    ],
                     "evidence_quality": evidence_quality,
                     "structured_conflicts": structured_conflicts,
                     "claim_disagreements": claim_disagreements,
@@ -1132,6 +1191,7 @@ class DecisionIntelligenceAgent:
         evidence_quality: Mapping[str, Any],
         missing_information: Sequence[str],
         conflicts: Sequence[str],
+        challenges: Sequence[ChallengeRecord] = (),
     ) -> dict[str, Any]:
         supported_claims = [
             claim
@@ -1198,6 +1258,14 @@ class DecisionIntelligenceAgent:
             ).get("status") == "complete"
             for evidence_id in claim_evidence_ids
         )
+        material_challenges = [
+            challenge
+            for challenge in challenges
+            if challenge.materiality is ChallengeMateriality.MATERIAL
+        ]
+        blocking_challenge_ids = [
+            challenge.challenge_id for challenge in material_challenges
+        ]
         basis = []
         if not supported_claims:
             level = "insufficient_evidence"
@@ -1211,6 +1279,12 @@ class DecisionIntelligenceAgent:
                 basis.append("Unresolved evidence or report conflicts remain.")
             if missing_information:
                 basis.append("Relevant context gaps remain.")
+        elif material_challenges:
+            level = "low"
+            basis.append(
+                "Unresolved material challenges prevent a high-confidence "
+                "conclusion."
+            )
         elif not provenance_complete:
             level = "low"
             basis.append("At least one supporting evidence item has partial provenance.")
@@ -1240,6 +1314,8 @@ class DecisionIntelligenceAgent:
             "evidence_ids": list(claim_evidence_ids),
             "supporting_agents": sorted(supporting_agents),
             "independent_source_count": len(source_ids),
+            "unresolved_material_challenge_count": len(material_challenges),
+            "blocking_challenge_ids": blocking_challenge_ids,
             "method": "qualitative evidence-sufficiency rules",
         }
 
@@ -1822,3 +1898,1443 @@ class DecisionIntelligenceAgent:
         ):
             return ReportStatus.COMPLETED
         return ReportStatus.PARTIAL
+
+    _DUAL_USE_COMMAND_REGEX = re.compile(
+        r"(?<![a-z0-9_.-])(?:"
+        r"ipconfig|netstat|whoami|hostname|systeminfo|tasklist|nltest|"
+        r"arp|route|ping|nslookup|tracert|curl|wget|powershell|pwsh|"
+        r"cmd|wmic|schtasks|sc|reg|net|certutil|bitsadmin|ssh|scp|"
+        r"rsync|python|python3|bash|sh"
+        r")(?:\.exe)?(?![a-z0-9_-])",
+        re.IGNORECASE,
+    )
+    _ALWAYS_SHALLOW_LEAVES = frozenset({
+        "severity",
+        "alert_id",
+        "rule_name",
+        "detection_reason",
+        "source_alert",
+        "priority",
+        "destination_port",
+        "source_port",
+        "port",
+        "protocol",
+        "software",
+        "software_version",
+        "affected_product",
+        "cve_id",
+        "asset",
+        "asset_id",
+        "asset_criticality",
+        "criticality",
+        "duration",
+        "flow_duration",
+        "bytes_per_second",
+        "packets_per_second",
+        "packet_count",
+        "byte_count",
+    })
+    _UNRELATED_CORROBORATION_LEAVES = frozenset({
+        "pid",
+        "ppid",
+        "process_id",
+        "parent_pid",
+        "parent_process_id",
+        "tid",
+        "thread_id",
+        "uid",
+        "gid",
+        "sid",
+        "user_id",
+        "username",
+        "user",
+        "account",
+        "account_name",
+        "account_id",
+        "hostname",
+        "host",
+        "host_id",
+        "device_id",
+        "os",
+        "os_version",
+        "src_ip",
+        "dst_ip",
+        "source_ip",
+        "destination_ip",
+        "mac",
+        "timestamp",
+    })
+    _REFUTATION_CONTEXT_KEYS = frozenset({
+        "authorized_activity",
+        "authorized_scanner",
+        "approved_maintenance",
+        "maintenance_window",
+        "allowlisted",
+        "scanner_role",
+        "authorized",
+        "benign_maintenance",
+    })
+    _CRITICAL_CONTEXT_CATEGORIES = frozenset({
+        "security_event_context",
+        "endpoint_telemetry",
+        "identity_telemetry",
+        "asset_and_vulnerability_context",
+        "network_flow",
+    })
+
+    @staticmethod
+    def _group_comparable_claims(
+        claims: Sequence[Mapping[str, Any]],
+    ) -> list[list[Mapping[str, Any]]]:
+        claim_groups: list[list[Mapping[str, Any]]] = []
+        for claim in claims:
+            matched_group = None
+            for group in claim_groups:
+                if any(
+                    DecisionIntelligenceAgent._claims_comparable(
+                        existing, claim
+                    )
+                    for existing in group
+                ):
+                    matched_group = group
+                    break
+            if matched_group is None:
+                claim_groups.append([claim])
+            else:
+                matched_group.append(claim)
+        return claim_groups
+
+    @staticmethod
+    def _claim_group_target_id(group: Sequence[Mapping[str, Any]]) -> str:
+        for item in group:
+            claim_id = item.get("claim_id")
+            if isinstance(claim_id, str) and claim_id.strip():
+                return claim_id.strip()
+        for item in group:
+            subject = item.get("claim_subject")
+            if isinstance(subject, str) and subject.strip():
+                return subject.strip()
+        return str(group[0].get("finding_id") or "threat_claim")
+
+    @staticmethod
+    def _has_refutation_authorization_signal(evidence: EvidenceItem) -> bool:
+        field_path = str(evidence.provenance.get("field_path") or "").casefold()
+        leaf = field_path.rsplit(".", 1)[-1] if field_path else ""
+        if leaf in DecisionIntelligenceAgent._REFUTATION_CONTEXT_KEYS:
+            return evidence.value is not False
+        if isinstance(evidence.value, Mapping):
+            for key, val in evidence.value.items():
+                if (
+                    str(key).casefold()
+                    in DecisionIntelligenceAgent._REFUTATION_CONTEXT_KEYS
+                    and val not in (False, None, "", 0)
+                ):
+                    return True
+        return False
+
+    @staticmethod
+    def _evidence_substantively_supports_claim(
+        evidence: EvidenceItem,
+        *,
+        claim_status: str = FindingStatus.SUPPORTED.value,
+        allow_corroborated_event_type: bool = False,
+    ) -> bool:
+        category = str(evidence.provenance.get("category") or "").casefold()
+        field_path = str(evidence.provenance.get("field_path") or "").casefold()
+        leaf = field_path.rsplit(".", 1)[-1] if field_path else ""
+        if (
+            claim_status == FindingStatus.REFUTED.value
+            and DecisionIntelligenceAgent._has_refutation_authorization_signal(
+                evidence
+            )
+        ):
+            return True
+        if leaf in DecisionIntelligenceAgent._ALWAYS_SHALLOW_LEAVES:
+            return False
+        if leaf in DecisionIntelligenceAgent._UNRELATED_CORROBORATION_LEAVES:
+            if isinstance(evidence.value, Mapping):
+                # Allow non-metadata behavioral subkeys if nested in dict
+                non_metadata_keys = {
+                    str(k).casefold()
+                    for k, v in evidence.value.items()
+                    if v is not None
+                    and str(k).casefold()
+                    not in DecisionIntelligenceAgent._UNRELATED_CORROBORATION_LEAVES
+                    and str(k).casefold()
+                    not in DecisionIntelligenceAgent._ALWAYS_SHALLOW_LEAVES
+                }
+                return bool(non_metadata_keys)
+            return False
+        if category == "asset_and_vulnerability_context":
+            return False
+        if leaf in {"event_type", "detection_name"}:
+            return allow_corroborated_event_type
+        return True
+
+    @staticmethod
+    def _extract_missing_context_categories(
+        context: InvestigationContext,
+        missing_information: Sequence[str],
+    ) -> list[str]:
+        categories: list[str] = []
+        for item in missing_information:
+            if not isinstance(item, str) or not item.strip():
+                continue
+            text = item.strip()
+            lowered = text.casefold()
+            if lowered.startswith("missing_category:"):
+                cat = text.split(":", 1)[1].strip()
+                if cat:
+                    categories.append(cat)
+            elif lowered.startswith("missing_specialist_report:"):
+                continue
+            elif "identity" in lowered:
+                categories.append("identity_telemetry")
+            elif "network" in lowered:
+                categories.append("network_flow")
+            elif "endpoint" in lowered:
+                categories.append("endpoint_telemetry")
+            elif "asset" in lowered or "vulnerability" in lowered:
+                categories.append("asset_and_vulnerability_context")
+            elif "security_event" in lowered:
+                categories.append("security_event_context")
+            else:
+                categories.append(text)
+        for cat, prov in context.provenance.items():
+            if not isinstance(prov, Mapping):
+                continue
+            if cat not in DecisionIntelligenceAgent._CRITICAL_CONTEXT_CATEGORIES:
+                continue
+            availability = str(
+                prov.get("availability") or prov.get("status") or ""
+            ).casefold()
+            if availability in {"unavailable", "not_supplied", "missing"}:
+                categories.append(str(cat))
+        return list(_unique(categories))
+
+    @staticmethod
+    def _dual_use_telemetry_hits(
+        evidence_by_id: Mapping[str, EvidenceItem],
+        eligible_evidence_ids: set[str],
+    ) -> tuple[list[str], list[str]]:
+        hit_ids: list[str] = []
+        matched_tools: list[str] = []
+        for evidence_id in eligible_evidence_ids:
+            evidence = evidence_by_id.get(evidence_id)
+            if evidence is None:
+                continue
+            category = str(
+                evidence.provenance.get("category") or ""
+            ).casefold()
+            field_path = str(
+                evidence.provenance.get("field_path") or ""
+            ).casefold()
+            if category != "endpoint_telemetry" and not any(
+                token in field_path
+                for token in (
+                    "command_line",
+                    "process",
+                    "process_tree",
+                    "endpoint_events",
+                )
+            ):
+                continue
+            texts = DecisionIntelligenceAgent._extract_strings(evidence.value)
+            matched = [
+                match.group(0).casefold()
+                for text in texts
+                for match in DecisionIntelligenceAgent._DUAL_USE_COMMAND_REGEX.finditer(
+                    text
+                )
+            ]
+            if matched:
+                hit_ids.append(evidence_id)
+                matched_tools.extend(matched)
+        return list(_unique(hit_ids)), list(_unique(matched_tools))
+
+    @staticmethod
+    def _extract_strings(value: Any) -> list[str]:
+        if isinstance(value, str):
+            return [value]
+        if isinstance(value, Mapping):
+            items: list[str] = []
+            for child in value.values():
+                items.extend(DecisionIntelligenceAgent._extract_strings(child))
+            return items
+        if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+            items = []
+            for child in value:
+                items.extend(DecisionIntelligenceAgent._extract_strings(child))
+            return items
+        return []
+
+    @staticmethod
+    def _run_independent_challenges(
+        *,
+        context: InvestigationContext,
+        reports_by_agent: Mapping[str, AgentReport],
+        report_evidence_maps: Mapping[str, Mapping[str, str]],
+        missing_agents: Sequence[str],
+        evidence_by_id: Mapping[str, EvidenceItem],
+        active_evidence_ids: set[str],
+        evidence_quality: Mapping[str, Any],
+        eligible_evidence_ids: set[str],
+        structured_conflicts: Sequence[Mapping[str, Any]],
+        threat_claims: Sequence[Mapping[str, Any]],
+        excluded_claims: Sequence[Mapping[str, Any]],
+        claim_disagreements: Sequence[Mapping[str, Any]],
+        risk_assessment: Mapping[str, Any],
+        missing_information: Sequence[str],
+    ) -> list[ChallengeRecord]:
+        challenges: list[ChallengeRecord] = []
+        seen_ids: set[str] = set()
+
+        def add_challenge(record: ChallengeRecord) -> None:
+            if record.challenge_id not in seen_ids:
+                seen_ids.add(record.challenge_id)
+                challenges.append(record)
+
+        claim_groups = DecisionIntelligenceAgent._group_comparable_claims(
+            threat_claims
+        )
+        observed_categories = {
+            str(evidence_by_id[eid].provenance.get("category"))
+            for eid in eligible_evidence_ids
+            if isinstance(evidence_by_id[eid].provenance.get("category"), str)
+        }
+        active_confirmed_sources = {
+            src
+            for eid in eligible_evidence_ids
+            for src in (
+                DecisionIntelligenceAgent._confirmed_source_identity(
+                    evidence_by_id[eid]
+                ),
+            )
+            if src is not None
+        }
+        missing_categories = (
+            DecisionIntelligenceAgent._extract_missing_context_categories(
+                context, missing_information
+            )
+        )
+
+        # 1. Contradictory evidence (direct telemetry conflicts + claim disagreements).
+        for conflict in structured_conflicts:
+            obs_ids = [
+                obs["evidence_id"] for obs in conflict["observations"]
+            ]
+            matching_claims = [
+                c
+                for c in threat_claims
+                if any(eid in obs_ids for eid in c["evidence_ids"])
+            ]
+            if matching_claims:
+                target_scope = "claim"
+                target_id = str(
+                    matching_claims[0].get("claim_id")
+                    or matching_claims[0]["claim_subject"]
+                )
+                finding_refs = [
+                    f"{c['agent_id']}:{c['finding_id']}"
+                    for c in matching_claims
+                ]
+            elif any(
+                conflict in risk_assessment.get("evidence_conflicts", ())
+                for _ in (0,)
+            ) and risk_assessment.get("conflicted_dimensions"):
+                target_scope = "risk_dimension"
+                target_id = str(risk_assessment["conflicted_dimensions"][0])
+                finding_refs = [f"risk_assessment:risk-{target_id}"]
+            else:
+                target_scope = "investigation"
+                target_id = context.investigation_id
+                finding_refs = []
+            add_challenge(ChallengeRecord(
+                category=ChallengeCategory.CONTRADICTORY_EVIDENCE,
+                materiality=ChallengeMateriality.MATERIAL,
+                target_scope=target_scope,
+                target_id=target_id,
+                affected_conclusion=(
+                    f"Competing observations for "
+                    f"{conflict['category']}.{conflict['field_path']}"
+                ),
+                challenged_assumption=(
+                    "Assumed single consistent observed state for "
+                    f"{conflict['category']}.{conflict['field_path']}."
+                ),
+                materiality_rationale=(
+                    "Material because directly conflicting source observations "
+                    "cannot be reconciled without analyst adjudication."
+                ),
+                challenged_finding_refs=tuple(finding_refs),
+                supporting_evidence_ids=tuple(obs_ids),
+            ))
+
+        for disagreement in claim_disagreements:
+            claim_target = str(
+                disagreement.get("claim_id") or disagreement["claim_subject"]
+            )
+            finding_refs = tuple(
+                f"{entry['agent_id']}:{entry['finding_id']}"
+                for entry in disagreement["claims"]
+            )
+            add_challenge(ChallengeRecord(
+                category=ChallengeCategory.CONTRADICTORY_EVIDENCE,
+                materiality=ChallengeMateriality.MATERIAL,
+                target_scope="claim",
+                target_id=claim_target,
+                affected_conclusion=(
+                    f"Comparable threat claim {claim_target!r} has both "
+                    "supporting and refuting specialist statuses."
+                ),
+                challenged_assumption=(
+                    f"Assumed specialist agreement on threat claim "
+                    f"{claim_target!r}."
+                ),
+                materiality_rationale=(
+                    "Material because opposing supported and refuted claims "
+                    "represent an unresolved conflict across agents."
+                ),
+                challenged_finding_refs=finding_refs,
+                supporting_evidence_ids=tuple(disagreement["evidence_ids"]),
+            ))
+
+        for excluded in excluded_claims:
+            if (
+                excluded.get("status") == FindingStatus.CONFLICTED.value
+                and excluded.get("evidence_ids")
+            ):
+                add_challenge(ChallengeRecord(
+                    category=ChallengeCategory.CONTRADICTORY_EVIDENCE,
+                    materiality=ChallengeMateriality.MATERIAL,
+                    target_scope="claim",
+                    target_id=f"{excluded['agent_id']}:{excluded['finding_id']}",
+                    affected_conclusion=(
+                        "Specialist finding was explicitly marked conflicted."
+                    ),
+                    challenged_assumption=(
+                        "Assumed unconflicted evidence for specialist finding."
+                    ),
+                    materiality_rationale=(
+                        "Material because explicit specialist conflict blocks "
+                        "confident threat attribution."
+                    ),
+                    challenged_finding_refs=(
+                        f"{excluded['agent_id']}:{excluded['finding_id']}",
+                    ),
+                    supporting_evidence_ids=tuple(excluded["evidence_ids"]),
+                ))
+
+        # 2. Shared-source dependence & circular corroboration.
+        for group in claim_groups:
+            agents = _unique(tuple(c["agent_id"] for c in group))
+            group_evidence_ids = list(_unique(tuple(
+                eid for c in group for eid in c["evidence_ids"]
+            )))
+            group_sources = {
+                src
+                for eid in group_evidence_ids
+                for src in (
+                    DecisionIntelligenceAgent._confirmed_source_identity(
+                        evidence_by_id[eid]
+                    ),
+                )
+                if src is not None
+            }
+            finding_refs = tuple(
+                f"{c['agent_id']}:{c['finding_id']}" for c in group
+            )
+            claim_target = DecisionIntelligenceAgent._claim_group_target_id(
+                group
+            )
+            if len(agents) >= 2 and len(group_sources) <= 1 and group_evidence_ids:
+                add_challenge(ChallengeRecord(
+                    category=ChallengeCategory.SHARED_SOURCE_DEPENDENCE,
+                    materiality=ChallengeMateriality.MATERIAL,
+                    target_scope="investigation",
+                    target_id=context.investigation_id,
+                    affected_conclusion=(
+                        f"Multi-agent agreement on claim {claim_target!r} "
+                        "relies on a single confirmed telemetry source."
+                    ),
+                    challenged_assumption=(
+                        "Multiple specialist agents provide independent "
+                        "corroboration for the same conclusion."
+                    ),
+                    materiality_rationale=(
+                        "Material because apparent multi-agent agreement derives "
+                        "from shared single-source telemetry rather than "
+                        "independent corroboration."
+                    ),
+                    challenged_finding_refs=finding_refs,
+                    supporting_evidence_ids=tuple(group_evidence_ids),
+                ))
+            elif (
+                len(agents) == 1
+                and len(group_evidence_ids) >= 2
+                and len(group_sources) == 1
+                and len(active_confirmed_sources) < 2
+            ):
+                add_challenge(ChallengeRecord(
+                    category=ChallengeCategory.SHARED_SOURCE_DEPENDENCE,
+                    materiality=ChallengeMateriality.ADVISORY,
+                    target_scope="investigation",
+                    target_id=context.investigation_id,
+                    affected_conclusion=(
+                        f"Claim {claim_target!r} cites multiple fields from one "
+                        "sensor."
+                    ),
+                    challenged_assumption=(
+                        "Multiple telemetry attributes from a single sensor do "
+                        "not increase independent source count."
+                    ),
+                    materiality_rationale=(
+                        "Advisory because only one agent asserted the narrow "
+                        "single-source claim without inflating confidence."
+                    ),
+                    challenged_finding_refs=finding_refs,
+                    supporting_evidence_ids=tuple(group_evidence_ids),
+                ))
+
+        # 3. Conclusion exceeds available evidence (shallow metadata / overclaiming).
+        for group in claim_groups:
+            group_evidence_ids = list(_unique(tuple(
+                eid for c in group for eid in c["evidence_ids"]
+            )))
+            if not group_evidence_ids:
+                continue
+            group_sources = {
+                src
+                for eid in group_evidence_ids
+                for src in (
+                    DecisionIntelligenceAgent._confirmed_source_identity(
+                        evidence_by_id[eid]
+                    ),
+                )
+                if src is not None
+            }
+            corroborated_event = len(group_sources) >= 2
+            group_statuses = {c["status"] for c in group}
+            primary_status = (
+                FindingStatus.SUPPORTED.value
+                if FindingStatus.SUPPORTED.value in group_statuses
+                else next(iter(group_statuses))
+            )
+            if not any(
+                DecisionIntelligenceAgent._evidence_substantively_supports_claim(
+                    evidence_by_id[eid],
+                    claim_status=primary_status,
+                    allow_corroborated_event_type=corroborated_event,
+                )
+                for eid in group_evidence_ids
+            ):
+                claim_target = DecisionIntelligenceAgent._claim_group_target_id(
+                    group
+                )
+                add_challenge(ChallengeRecord(
+                    category=ChallengeCategory.CONCLUSION_EXCEEDS_EVIDENCE,
+                    materiality=ChallengeMateriality.MATERIAL,
+                    target_scope="claim",
+                    target_id=claim_target,
+                    affected_conclusion=(
+                        f"Threat claim {claim_target!r} asserts a conclusion "
+                        "from shallow metadata or unrelated attributes alone."
+                    ),
+                    challenged_assumption=(
+                        "Shallow detection/inventory labels or unrelated "
+                        "identifying fields establish threat activity."
+                    ),
+                    materiality_rationale=(
+                        "Material because shallow metadata or unrelated "
+                        "identifying attributes cannot substitute for relevant "
+                        "behavioral or contextual proof."
+                    ),
+                    challenged_finding_refs=tuple(
+                        f"{c['agent_id']}:{c['finding_id']}" for c in group
+                    ),
+                    supporting_evidence_ids=tuple(group_evidence_ids),
+                ))
+
+        # 4. Unverified references or inferences (retrieved ATT&CK/CVE or inferred/invalid provenance).
+        excluded_factual_ref_ids: set[str] = set()
+        for agent_id, report in reports_by_agent.items():
+            if report.status is ReportStatus.FAILED:
+                continue
+            ev_map = report_evidence_maps.get(agent_id, {})
+            for finding in report.findings:
+                mapped_ids = [ev_map[eid] for eid in finding.evidence_ids]
+                if not mapped_ids:
+                    if finding.status in {
+                        FindingStatus.SUPPORTED,
+                        FindingStatus.REFUTED,
+                    }:
+                        # Flag unsupported specialist assertion using missing/context marker
+                        add_challenge(ChallengeRecord(
+                            category=ChallengeCategory.CONCLUSION_EXCEEDS_EVIDENCE,
+                            materiality=ChallengeMateriality.MATERIAL,
+                            target_scope="specialist_report",
+                            target_id=f"{agent_id}:{finding.finding_id}",
+                            affected_conclusion=(
+                                f"{agent_id}:{finding.finding_id} emitted "
+                                f"{finding.status.value} without evidence links."
+                            ),
+                            challenged_assumption=(
+                                "Supported or refuted specialist conclusions "
+                                "can stand without linked evidence IDs."
+                            ),
+                            materiality_rationale=(
+                                "Material because unsupported conclusions lack "
+                                "traceable observed or analyst-supplied evidence."
+                            ),
+                            challenged_finding_refs=(
+                                f"{agent_id}:{finding.finding_id}",
+                            ),
+                            missing_context_categories=(
+                                f"missing_evidence_for:{agent_id}:{finding.finding_id}",
+                            ),
+                        ))
+                    continue
+
+                unverified_ids = [
+                    eid
+                    for eid in mapped_ids
+                    if eid in evidence_by_id and eid not in eligible_evidence_ids
+                ]
+                has_eligible = any(
+                    eid in eligible_evidence_ids for eid in mapped_ids
+                )
+                if unverified_ids and finding.status in {
+                    FindingStatus.SUPPORTED,
+                    FindingStatus.REFUTED,
+                }:
+                    excluded_factual_ref_ids.update(unverified_ids)
+                    add_challenge(ChallengeRecord(
+                        category=ChallengeCategory.UNVERIFIED_REFERENCE_OR_INFERENCE,
+                        materiality=ChallengeMateriality.MATERIAL,
+                        target_scope="claim",
+                        target_id=str(
+                            finding.attributes.get("claim_id")
+                            or f"{agent_id}:{finding.finding_id}"
+                        ),
+                        affected_conclusion=(
+                            f"{agent_id}:{finding.finding_id} relies on "
+                            "retrieved references, inferred items, or "
+                            "provenance-ineligible evidence."
+                        ),
+                        challenged_assumption=(
+                            "Retrieved ATT&CK/CVE documents, inferences, or "
+                            "provenance-inconsistent items can act as observed "
+                            "proof for a conclusive finding."
+                        ),
+                        materiality_rationale=(
+                            "Material because conclusive threat or risk "
+                            "assertions cannot rest on unverified references or "
+                            "ineligible provenance."
+                        ),
+                        challenged_finding_refs=(
+                            f"{agent_id}:{finding.finding_id}",
+                        ),
+                        supporting_evidence_ids=tuple(unverified_ids),
+                    ))
+                elif (
+                    unverified_ids
+                    and not has_eligible
+                    and finding.status is FindingStatus.CANDIDATE
+                ):
+                    excluded_factual_ref_ids.update(unverified_ids)
+                    add_challenge(ChallengeRecord(
+                        category=ChallengeCategory.UNVERIFIED_REFERENCE_OR_INFERENCE,
+                        materiality=ChallengeMateriality.ADVISORY,
+                        target_scope="claim",
+                        target_id=f"{agent_id}:{finding.finding_id}",
+                        affected_conclusion=(
+                            f"Hypothesis {agent_id}:{finding.finding_id} cites "
+                            "unverified reference or inferred evidence."
+                        ),
+                        challenged_assumption=(
+                            "Candidate references remain hypotheses rather than "
+                            "observed threat facts."
+                        ),
+                        materiality_rationale=(
+                            "Advisory because candidate findings remain "
+                            "explicitly non-conclusive unless promoted without "
+                            "observed proof."
+                        ),
+                        challenged_finding_refs=(
+                            f"{agent_id}:{finding.finding_id}",
+                        ),
+                        supporting_evidence_ids=tuple(unverified_ids),
+                    ))
+
+        # Check active provenance issues not already cited by a finding
+        for issue in evidence_quality.get("issues", ()):
+            eid = issue.get("evidence_id")
+            if isinstance(eid, str) and eid not in excluded_factual_ref_ids:
+                add_challenge(ChallengeRecord(
+                    category=ChallengeCategory.UNVERIFIED_REFERENCE_OR_INFERENCE,
+                    materiality=ChallengeMateriality.MATERIAL,
+                    target_scope="investigation",
+                    target_id=context.investigation_id,
+                    affected_conclusion=(
+                        f"Evidence {eid!r} has inconsistent provenance ({issue.get('issue')})."
+                    ),
+                    challenged_assumption=(
+                        "Declared observation provenance matches underlying "
+                        "sensor/source attribution."
+                    ),
+                    materiality_rationale=(
+                        "Material because provenance inconsistencies invalidate "
+                        "factual reliance until clarified."
+                    ),
+                    supporting_evidence_ids=(eid,),
+                ))
+
+        # 5. Plausible benign alternative (dual-use tools evaluated conservatively with context).
+        dual_use_ids, matched_tools = DecisionIntelligenceAgent._dual_use_telemetry_hits(
+            evidence_by_id, eligible_evidence_ids
+        )
+        if dual_use_ids and (
+            threat_claims
+            or any(
+                f.status is FindingStatus.CANDIDATE
+                and any(
+                    report_evidence_maps.get(agent_id, {}).get(eid) in dual_use_ids
+                    for eid in f.evidence_ids
+                )
+                for agent_id, rep in reports_by_agent.items()
+                for f in rep.findings
+            )
+        ):
+            tool_label = ", ".join(matched_tools[:4])
+            relevant_missing_dual_use = [
+                cat
+                for cat in missing_categories
+                if cat in {
+                    "identity_telemetry",
+                    "network_flow",
+                    "endpoint_telemetry",
+                    "security_event_context",
+                }
+            ]
+            dual_use_missing: list[str] = list(relevant_missing_dual_use)
+            if "identity_telemetry" not in observed_categories:
+                dual_use_missing.append("identity_telemetry")
+            if "network_flow" not in observed_categories:
+                dual_use_missing.append("network_flow")
+            dual_use_missing = list(_unique(dual_use_missing))
+
+            has_supported_threat_claim = any(
+                c["status"] == FindingStatus.SUPPORTED.value
+                for c in threat_claims
+            )
+            observed_auth_ids = [
+                eid
+                for eid in eligible_evidence_ids
+                if DecisionIntelligenceAgent._has_refutation_authorization_signal(
+                    evidence_by_id[eid]
+                )
+            ]
+            has_unaddressed_auth_alt = bool(
+                has_supported_threat_claim and observed_auth_ids
+            )
+            is_material_dual_use = bool(
+                dual_use_missing or has_unaddressed_auth_alt
+            )
+            claim_target = (
+                DecisionIntelligenceAgent._claim_group_target_id(claim_groups[0])
+                if claim_groups
+                else context.investigation_id
+            )
+            claim_scope = "claim" if claim_groups else "investigation"
+            supporting_for_dual_use = tuple(
+                _unique(tuple(dual_use_ids) + tuple(observed_auth_ids))
+            )
+            if dual_use_missing:
+                rationale = (
+                    "Material because dual-use administrative execution cannot "
+                    "be disambiguated while required identity or network context "
+                    "is missing or unavailable."
+                )
+            elif has_unaddressed_auth_alt:
+                rationale = (
+                    "Material because observed authorized-activity or "
+                    "maintenance telemetry directly supports a plausible benign "
+                    "explanation against the supported threat claim."
+                )
+            else:
+                rationale = (
+                    "Advisory because observed dual-use execution is "
+                    "accompanied by complete observed identity and network "
+                    "context without telemetry gaps."
+                )
+            add_challenge(ChallengeRecord(
+                category=ChallengeCategory.PLAUSIBLE_BENIGN_ALTERNATIVE,
+                materiality=(
+                    ChallengeMateriality.MATERIAL
+                    if is_material_dual_use
+                    else ChallengeMateriality.ADVISORY
+                ),
+                target_scope=claim_scope,
+                target_id=claim_target,
+                affected_conclusion=(
+                    f"Activity involving dual-use utility ({tool_label}) "
+                    "could reflect legitimate administration."
+                ),
+                challenged_assumption=(
+                    f"Presence of dual-use tool ({tool_label}) indicates "
+                    "malicious activity without ruling out benign administration."
+                ),
+                materiality_rationale=rationale,
+                challenged_finding_refs=tuple(
+                    f"{c['agent_id']}:{c['finding_id']}"
+                    for c in threat_claims
+                    if c["status"] == FindingStatus.SUPPORTED.value
+                ),
+                supporting_evidence_ids=supporting_for_dual_use,
+                missing_context_categories=tuple(dual_use_missing),
+            ))
+
+        # 6. Missing critical context (gaps from missing_agents / missing_information / partial provenance;
+        # never triggered on ordinary COMPLETED report limitations alone).
+        if missing_agents:
+            add_challenge(ChallengeRecord(
+                category=ChallengeCategory.MISSING_CRITICAL_CONTEXT,
+                materiality=ChallengeMateriality.MATERIAL,
+                target_scope="investigation",
+                target_id=context.investigation_id,
+                affected_conclusion=(
+                    "Investigation synthesized without all specialist agents."
+                ),
+                challenged_assumption=(
+                    "Complete four-agent assessment is available."
+                ),
+                materiality_rationale=(
+                    "Material because missing specialist agent reports prevent "
+                    "complete cross-domain validation."
+                ),
+                missing_context_categories=tuple(
+                    f"missing_specialist_report:{agent_id}"
+                    for agent_id in missing_agents
+                ),
+            ))
+
+        if missing_categories and (
+            threat_claims
+            or risk_assessment.get("priority") in {"high", "critical"}
+            or active_evidence_ids
+            or reports_by_agent
+        ):
+            supporting_for_gap = tuple(
+                eid
+                for c in threat_claims
+                for eid in c["evidence_ids"]
+            )
+            add_challenge(ChallengeRecord(
+                category=ChallengeCategory.MISSING_CRITICAL_CONTEXT,
+                materiality=ChallengeMateriality.MATERIAL,
+                target_scope="investigation",
+                target_id=context.investigation_id,
+                affected_conclusion=(
+                    "Investigation has explicit missing telemetry or context "
+                    "gaps."
+                ),
+                challenged_assumption=(
+                    "Available telemetry is sufficient without the missing "
+                    "context categories."
+                ),
+                materiality_rationale=(
+                    "Material because missing telemetry categories remain "
+                    "unobserved and cannot be treated as benign or supportive."
+                ),
+                challenged_finding_refs=tuple(
+                    f"{c['agent_id']}:{c['finding_id']}" for c in threat_claims
+                ),
+                supporting_evidence_ids=supporting_for_gap,
+                missing_context_categories=tuple(missing_categories),
+            ))
+
+        # Flag partial provenance on factual evidence supporting active claims
+        partial_claim_evidence = [
+            eid
+            for c in threat_claims
+            for eid in c["evidence_ids"]
+            if evidence_quality.get("provenance_by_evidence_id", {})
+            .get(eid, {})
+            .get("status")
+            == "partial"
+        ]
+        if partial_claim_evidence:
+            add_challenge(ChallengeRecord(
+                category=ChallengeCategory.MISSING_CRITICAL_CONTEXT,
+                materiality=ChallengeMateriality.MATERIAL,
+                target_scope="investigation",
+                target_id=context.investigation_id,
+                affected_conclusion=(
+                    "Supporting factual evidence lacks complete provenance "
+                    "metadata."
+                ),
+                challenged_assumption=(
+                    "Supporting evidence carries full category, field_path, "
+                    "and source attribution."
+                ),
+                materiality_rationale=(
+                    "Material because partial provenance prevents independent "
+                    "traceability of supporting observations."
+                ),
+                challenged_finding_refs=tuple(
+                    f"{c['agent_id']}:{c['finding_id']}" for c in threat_claims
+                ),
+                supporting_evidence_ids=tuple(_unique(partial_claim_evidence)),
+                missing_context_categories=("complete_evidence_provenance",),
+            ))
+
+        return challenges
+
+    @staticmethod
+    def _assess_evidence_sufficiency(
+        *,
+        context: InvestigationContext,
+        reports_by_agent: Mapping[str, AgentReport],
+        report_evidence_maps: Mapping[str, Mapping[str, str]],
+        missing_agents: Sequence[str],
+        evidence_by_id: Mapping[str, EvidenceItem],
+        active_evidence_ids: set[str],
+        evidence_quality: Mapping[str, Any],
+        eligible_evidence_ids: set[str],
+        conflicted_evidence_ids: set[str],
+        threat_claims: Sequence[Mapping[str, Any]],
+        excluded_claims: Sequence[Mapping[str, Any]],
+        claim_disagreements: Sequence[Mapping[str, Any]],
+        risk_assessment: Mapping[str, Any],
+        missing_information: Sequence[str],
+        challenges: Sequence[ChallengeRecord],
+    ) -> dict[str, Any]:
+        provenance_by_id = evidence_quality.get(
+            "provenance_by_evidence_id", {}
+        )
+        material_challenges = [
+            c
+            for c in challenges
+            if c.materiality is ChallengeMateriality.MATERIAL
+        ]
+
+        # 1. Claim-level sufficiency (comparable active claims + excluded/candidate claims).
+        claim_assessments: list[SufficiencyAssessment] = []
+        claim_groups = DecisionIntelligenceAgent._group_comparable_claims(
+            threat_claims
+        )
+        disagreement_targets = {
+            str(d.get("claim_id") or d["claim_subject"])
+            for d in claim_disagreements
+        }
+        covered_finding_refs: set[str] = set()
+        required_claim_targets: set[str] = set()
+
+        for group in claim_groups:
+            target_id = DecisionIntelligenceAgent._claim_group_target_id(group)
+            required_claim_targets.add(target_id)
+            for c in group:
+                covered_finding_refs.add(f"{c['agent_id']}:{c['finding_id']}")
+            ev_ids = list(_unique(tuple(
+                eid for c in group for eid in c["evidence_ids"]
+            )))
+            # Collect any original raw evidence_ids referenced by those findings
+            raw_linked: list[str] = []
+            for c in group:
+                rep = reports_by_agent.get(c["agent_id"])
+                ev_map = report_evidence_maps.get(c["agent_id"], {})
+                if rep is None:
+                    continue
+                for f in rep.findings:
+                    if f.finding_id == c["finding_id"]:
+                        raw_linked.extend(
+                            ev_map[eid]
+                            for eid in f.evidence_ids
+                            if eid in ev_map
+                        )
+            ineligible_ids = [
+                eid
+                for eid in _unique(raw_linked)
+                if eid not in eligible_evidence_ids
+            ]
+            conflict_ids = [
+                eid for eid in ev_ids if eid in conflicted_evidence_ids
+            ]
+            sources = {
+                src
+                for eid in ev_ids
+                for src in (
+                    DecisionIntelligenceAgent._confirmed_source_identity(
+                        evidence_by_id[eid]
+                    ),
+                )
+                if src is not None
+            }
+            group_refs = {f"{c['agent_id']}:{c['finding_id']}" for c in group}
+            claim_challenges = [
+                c
+                for c in material_challenges
+                if c.target_scope == "claim"
+                and (
+                    c.target_id == target_id
+                    or bool(group_refs.intersection(c.challenged_finding_refs))
+                )
+            ]
+            partial_or_inconsistent = [
+                eid
+                for eid in ev_ids
+                if provenance_by_id.get(eid, {}).get("status") != "complete"
+            ]
+            contradictory = (
+                bool(conflict_ids)
+                or target_id in disagreement_targets
+                or any(
+                    c.category is ChallengeCategory.CONTRADICTORY_EVIDENCE
+                    for c in claim_challenges
+                )
+            )
+            unverifiable = (
+                not ev_ids
+                or bool(ineligible_ids)
+                or bool(partial_or_inconsistent)
+                or any(
+                    c.category
+                    is ChallengeCategory.UNVERIFIED_REFERENCE_OR_INFERENCE
+                    for c in claim_challenges
+                )
+            )
+            blocking_ids = tuple(c.challenge_id for c in claim_challenges)
+            missing_reqs = list(_unique(tuple(
+                gap
+                for c in claim_challenges
+                for gap in c.missing_context_categories
+            )))
+            if partial_or_inconsistent:
+                missing_reqs.append("complete_evidence_provenance")
+                missing_reqs = list(_unique(missing_reqs))
+
+            if contradictory:
+                status = EvidenceSufficiencyStatus.CONFLICTING
+                rationale = (
+                    "Claim relies on conflicted observations or has opposing "
+                    "specialist positions."
+                )
+            elif unverifiable:
+                status = EvidenceSufficiencyStatus.UNVERIFIABLE
+                rationale = (
+                    "Claim lacks complete, provenance-consistent factual "
+                    "evidence for independent verification."
+                )
+            elif claim_challenges:
+                status = EvidenceSufficiencyStatus.INSUFFICIENT
+                rationale = (
+                    "Eligible evidence does not satisfy all sufficiency "
+                    "requirements due to unresolved material challenges."
+                )
+            else:
+                status = EvidenceSufficiencyStatus.SUFFICIENT
+                rationale = (
+                    "Claim is backed by complete-provenance factual evidence "
+                    "appropriate for its scope without material contradictions "
+                    "or blockers."
+                )
+            claim_assessments.append(SufficiencyAssessment(
+                target_scope="claim",
+                target_id=target_id,
+                status=status,
+                rationale=rationale,
+                supporting_evidence_ids=tuple(ev_ids),
+                contradicting_evidence_ids=tuple(conflict_ids),
+                ineligible_evidence_ids=tuple(
+                    _unique(ineligible_ids + partial_or_inconsistent)
+                ),
+                missing_requirements=tuple(missing_reqs),
+                independent_source_count=len(sources),
+                blocking_challenge_ids=blocking_ids,
+            ))
+
+        # Include excluded threat claims or non-threat reference-only candidates so they remain explicit
+        for excluded in excluded_claims:
+            ref = f"{excluded['agent_id']}:{excluded['finding_id']}"
+            if ref in covered_finding_refs:
+                continue
+            covered_finding_refs.add(ref)
+            if excluded.get("status") != FindingStatus.CANDIDATE.value:
+                required_claim_targets.add(ref)
+            linked = tuple(excluded.get("evidence_ids") or ())
+            if excluded.get("status") == FindingStatus.CONFLICTED.value:
+                st = EvidenceSufficiencyStatus.CONFLICTING
+                rat = "Specialist finding was reported as conflicted."
+            elif linked and all(
+                eid not in eligible_evidence_ids for eid in linked
+            ):
+                st = EvidenceSufficiencyStatus.UNVERIFIABLE
+                rat = (
+                    "Claim cites only retrieved references, inferences, or "
+                    "provenance-ineligible evidence."
+                )
+            else:
+                st = EvidenceSufficiencyStatus.INSUFFICIENT
+                rat = "Claim was not sufficiently supported or verified."
+            blocking_for_excluded = tuple(
+                c.challenge_id
+                for c in material_challenges
+                if ref in c.challenged_finding_refs
+            )
+            claim_assessments.append(SufficiencyAssessment(
+                target_scope="claim",
+                target_id=ref,
+                status=st,
+                rationale=rat,
+                ineligible_evidence_ids=linked,
+                blocking_challenge_ids=blocking_for_excluded,
+            ))
+
+        # Always surface ATT&CK / CVE candidate hypotheses independently without promoting them
+        seen_candidate_evidence_sets: set[tuple[str, ...]] = set()
+        for existing in claim_assessments:
+            if existing.target_id not in required_claim_targets and existing.ineligible_evidence_ids:
+                seen_candidate_evidence_sets.add(tuple(sorted(existing.ineligible_evidence_ids)))
+        for agent_id, rep in reports_by_agent.items():
+            if rep.status is ReportStatus.FAILED:
+                continue
+            ev_map = report_evidence_maps.get(agent_id, {})
+            for finding in rep.findings:
+                if finding.status is not FindingStatus.CANDIDATE:
+                    continue
+                ref = f"{agent_id}:{finding.finding_id}"
+                if ref in covered_finding_refs:
+                    continue
+                mapped = tuple(dict.fromkeys(
+                    ev_map[eid]
+                    for eid in finding.evidence_ids
+                    if eid in ev_map
+                ))
+                canonical_mapped = tuple(sorted(mapped))
+                if canonical_mapped and canonical_mapped in seen_candidate_evidence_sets:
+                    continue
+                covered_finding_refs.add(ref)
+                if canonical_mapped:
+                    seen_candidate_evidence_sets.add(canonical_mapped)
+                cand_eligible = tuple(
+                    eid for eid in mapped if eid in eligible_evidence_ids
+                )
+                cand_ineligible = tuple(
+                    eid for eid in mapped if eid not in eligible_evidence_ids
+                )
+                claim_assessments.append(SufficiencyAssessment(
+                    target_scope="claim",
+                    target_id=ref,
+                    status=(
+                        EvidenceSufficiencyStatus.UNVERIFIABLE
+                        if cand_ineligible
+                        else EvidenceSufficiencyStatus.INSUFFICIENT
+                    ),
+                    rationale=(
+                        "Candidate hypothesis cites reference or non-factual "
+                        "evidence and is not independently verified."
+                        if cand_ineligible
+                        else "Candidate hypothesis lacks sufficient verified support."
+                    ),
+                    supporting_evidence_ids=cand_eligible,
+                    ineligible_evidence_ids=cand_ineligible,
+                ))
+
+        # 2. Risk-dimension-level sufficiency.
+        raw_risk_dims: Mapping[str, Any] = {}
+        risk_rep = reports_by_agent.get("risk_assessment")
+        risk_map = report_evidence_maps.get("risk_assessment", {})
+        if (
+            risk_rep is not None
+            and isinstance(risk_rep.metadata.get("risk_assessment"), Mapping)
+            and isinstance(
+                risk_rep.metadata["risk_assessment"].get("dimensions"), Mapping
+            )
+        ):
+            raw_risk_dims = risk_rep.metadata["risk_assessment"]["dimensions"]
+
+        dimension_assessments: dict[str, dict[str, Any]] = {}
+        required_dimensions: list[str] = []
+        for dimension in _RISK_DIMENSIONS:
+            detail = risk_assessment.get("dimensions", {}).get(dimension, {})
+            dim_status = detail.get("status", "unassessed")
+            mapped_ids = list(detail.get("evidence_ids") or ())
+            conflict_ids = list(detail.get("conflict_evidence_ids") or ())
+            raw_detail = raw_risk_dims.get(dimension)
+            raw_mapped = []
+            if isinstance(raw_detail, Mapping) and isinstance(
+                raw_detail.get("evidence_ids"), Sequence
+            ):
+                raw_mapped = [
+                    risk_map[eid]
+                    for eid in raw_detail["evidence_ids"]
+                    if isinstance(eid, str) and eid in risk_map
+                ]
+            is_inapplicable = isinstance(raw_detail, Mapping) and (
+                str(raw_detail.get("status") or "").casefold()
+                in {"inapplicable", "not_applicable"}
+                or raw_detail.get("applicable") is False
+            )
+            is_optional = (
+                isinstance(raw_detail, Mapping)
+                and raw_detail.get("optional") is True
+            )
+            is_required_dim = not (is_inapplicable or is_optional)
+            if is_required_dim:
+                required_dimensions.append(dimension)
+            dim_challenges = [
+                c
+                for c in material_challenges
+                if c.target_scope == "risk_dimension"
+                and c.target_id == dimension
+            ]
+            sources = {
+                src
+                for eid in mapped_ids
+                for src in (
+                    DecisionIntelligenceAgent._confirmed_source_identity(
+                        evidence_by_id[eid]
+                    ),
+                )
+                if eid in evidence_by_id and src is not None
+            }
+            if dim_status == "conflicted":
+                status = EvidenceSufficiencyStatus.CONFLICTING
+                rationale = (
+                    f"Evidence supporting risk dimension {dimension} is "
+                    "materially conflicted."
+                )
+                ineligible = ()
+                missing_reqs = ()
+            elif dim_status == "assessed":
+                ineligible = tuple(
+                    eid
+                    for eid in mapped_ids
+                    if eid not in eligible_evidence_ids
+                    or provenance_by_id.get(eid, {}).get("status") != "complete"
+                )
+                if not mapped_ids or ineligible:
+                    status = EvidenceSufficiencyStatus.UNVERIFIABLE
+                    rationale = (
+                        f"Risk dimension {dimension} lacks complete-provenance "
+                        "eligible supporting evidence."
+                    )
+                    missing_reqs = ("complete_evidence_provenance",)
+                elif dim_challenges:
+                    status = EvidenceSufficiencyStatus.INSUFFICIENT
+                    rationale = (
+                        f"Risk dimension {dimension} has unresolved material "
+                        "challenges."
+                    )
+                    missing_reqs = ()
+                else:
+                    status = EvidenceSufficiencyStatus.SUFFICIENT
+                    rationale = (
+                        f"Risk dimension {dimension} is backed by eligible "
+                        "observed or analyst-supplied evidence."
+                    )
+                    missing_reqs = ()
+            else:
+                ineligible = tuple(
+                    eid for eid in raw_mapped if eid not in eligible_evidence_ids
+                )
+                if ineligible:
+                    status = EvidenceSufficiencyStatus.UNVERIFIABLE
+                    rationale = (
+                        f"Evidence linked to risk dimension {dimension} failed "
+                        "eligibility or provenance verification."
+                    )
+                    missing_reqs = (f"valid_evidence_for:{dimension}",)
+                elif is_inapplicable or is_optional:
+                    status = EvidenceSufficiencyStatus.INSUFFICIENT
+                    rationale = (
+                        f"Risk dimension {dimension} is explicitly marked "
+                        f"{'inapplicable' if is_inapplicable else 'optional'} "
+                        "and is not treated as missing."
+                    )
+                    missing_reqs = ()
+                else:
+                    status = EvidenceSufficiencyStatus.INSUFFICIENT
+                    rationale = (
+                        f"No eligible evidence was available to assess risk "
+                        f"dimension {dimension}."
+                    )
+                    missing_reqs = (f"risk_dimension_evidence:{dimension}",)
+
+            dim_dict = SufficiencyAssessment(
+                target_scope="risk_dimension",
+                target_id=dimension,
+                status=status,
+                rationale=rationale,
+                supporting_evidence_ids=tuple(mapped_ids),
+                contradicting_evidence_ids=tuple(conflict_ids),
+                ineligible_evidence_ids=ineligible,
+                missing_requirements=missing_reqs,
+                independent_source_count=len(sources),
+                blocking_challenge_ids=tuple(
+                    c.challenge_id for c in dim_challenges
+                ),
+            ).to_dict()
+            dim_dict["applicability"] = (
+                "inapplicable"
+                if is_inapplicable
+                else ("optional" if is_optional else "required")
+            )
+            dimension_assessments[dimension] = dim_dict
+
+        # 3. Overall investigation sufficiency.
+        all_supporting_ids = list(_unique(tuple(
+            eid for c in threat_claims for eid in c["evidence_ids"]
+        )))
+        all_sources = {
+            src
+            for eid in eligible_evidence_ids
+            for src in (
+                DecisionIntelligenceAgent._confirmed_source_identity(
+                    evidence_by_id[eid]
+                ),
+            )
+            if src is not None
+        }
+        ineligible_active = [
+            eid
+            for eid in active_evidence_ids
+            if eid not in eligible_evidence_ids
+        ]
+        sufficient_claims = [
+            c
+            for c in claim_assessments
+            if c.status is EvidenceSufficiencyStatus.SUFFICIENT
+        ]
+        required_insufficient_claims = [
+            c
+            for c in claim_assessments
+            if c.target_id in required_claim_targets
+            and c.status is EvidenceSufficiencyStatus.INSUFFICIENT
+        ]
+        conflicting_claims = [
+            c
+            for c in claim_assessments
+            if c.status is EvidenceSufficiencyStatus.CONFLICTING
+        ]
+        unverifiable_claims = [
+            c
+            for c in claim_assessments
+            if c.status is EvidenceSufficiencyStatus.UNVERIFIABLE
+        ]
+        required_unverifiable_claims = [
+            c
+            for c in unverifiable_claims
+            if c.target_id in required_claim_targets
+        ]
+        conflicting_dims = [
+            d
+            for d in dimension_assessments.values()
+            if d["status"] == EvidenceSufficiencyStatus.CONFLICTING.value
+        ]
+        required_unverifiable_dims = [
+            dimension_assessments[dim]
+            for dim in required_dimensions
+            if dimension_assessments[dim]["status"]
+            == EvidenceSufficiencyStatus.UNVERIFIABLE.value
+        ]
+        all_required_dims_sufficient = all(
+            dimension_assessments[dim]["status"]
+            == EvidenceSufficiencyStatus.SUFFICIENT.value
+            for dim in required_dimensions
+        )
+        missing_reqs = list(_unique(tuple(
+            [f"missing_specialist_report:{a}" for a in missing_agents]
+            + DecisionIntelligenceAgent._extract_missing_context_categories(
+                context, missing_information
+            )
+            + [
+                f"unassessed_risk_dimension:{dim}"
+                for dim in required_dimensions
+                if dimension_assessments[dim]["status"]
+                != EvidenceSufficiencyStatus.SUFFICIENT.value
+            ]
+        )))
+        blocking_ids = tuple(c.challenge_id for c in material_challenges)
+
+        # Precedence: 1. CONFLICTING > 2. UNVERIFIABLE > 3. SUFFICIENT (only when all required components pass) > 4. INSUFFICIENT
+        if (
+            conflicting_claims
+            or conflicting_dims
+            or conflicted_evidence_ids
+            or any(
+                c.category is ChallengeCategory.CONTRADICTORY_EVIDENCE
+                for c in material_challenges
+            )
+        ):
+            overall_status = EvidenceSufficiencyStatus.CONFLICTING
+            overall_rationale = (
+                "Investigation contains unresolved conflicting evidence or "
+                "opposing specialist claims."
+            )
+        elif (
+            required_unverifiable_claims
+            or required_unverifiable_dims
+            or (
+                evidence_quality.get("issues")
+                and not sufficient_claims
+            )
+            or (
+                not sufficient_claims
+                and not missing_information
+                and not missing_agents
+                and (
+                    unverifiable_claims
+                    or (
+                        active_evidence_ids
+                        and not eligible_evidence_ids
+                    )
+                )
+            )
+        ):
+            overall_status = EvidenceSufficiencyStatus.UNVERIFIABLE
+            overall_rationale = (
+                "One or more required investigation components cite only "
+                "retrieved references, inferences, or provenance-inconsistent "
+                "evidence."
+            )
+        elif (
+            sufficient_claims
+            and not required_insufficient_claims
+            and all_required_dims_sufficient
+            and not missing_agents
+            and not missing_information
+            and not material_challenges
+        ):
+            overall_status = EvidenceSufficiencyStatus.SUFFICIENT
+            overall_rationale = (
+                "All required claims and risk dimensions are sufficiently "
+                "supported with complete provenance and no unresolved material "
+                "challenges."
+            )
+        else:
+            overall_status = EvidenceSufficiencyStatus.INSUFFICIENT
+            overall_rationale = (
+                "Missing required claims, risk dimensions, context, or "
+                "unresolved material challenges leave overall investigation "
+                "sufficiency incomplete."
+            )
+
+        overall_assessment = SufficiencyAssessment(
+            target_scope="investigation",
+            target_id=context.investigation_id,
+            status=overall_status,
+            rationale=overall_rationale,
+            supporting_evidence_ids=tuple(all_supporting_ids),
+            contradicting_evidence_ids=tuple(sorted(conflicted_evidence_ids)),
+            ineligible_evidence_ids=tuple(ineligible_active),
+            missing_requirements=tuple(missing_reqs),
+            independent_source_count=len(all_sources),
+            blocking_challenge_ids=blocking_ids,
+        ).to_dict()
+
+        return {
+            "claims": [assessment.to_dict() for assessment in claim_assessments],
+            "risk_dimensions": dimension_assessments,
+            "overall": overall_assessment,
+        }
