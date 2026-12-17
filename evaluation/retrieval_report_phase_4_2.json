@@ -1,0 +1,967 @@
+{
+  "aggregate_metrics": {
+    "hit_at_k": {
+      "cases_contributing": 15,
+      "cases_total": 15,
+      "cases_undefined": 0,
+      "mean": 1.0
+    },
+    "judged_coverage_at_k": {
+      "cases_contributing": 15,
+      "cases_total": 15,
+      "cases_undefined": 0,
+      "mean": 0.5733333333333334
+    },
+    "precision_at_k": {
+      "cases_contributing": 15,
+      "cases_total": 15,
+      "cases_undefined": 0,
+      "mean": 0.5944444444444444
+    },
+    "recall_at_k": {
+      "cases_contributing": 15,
+      "cases_total": 15,
+      "cases_undefined": 0,
+      "mean": 0.8722222222222222
+    }
+  },
+  "benchmark": {
+    "sha256": "23a5eae80e9e3191f60ea845fca97e7df52933742a84d4d4b1489812ead06f14",
+    "version": "0.2"
+  },
+  "evaluation_timestamp": null,
+  "limitations": [
+    "Benchmark judgments are provisional manual retrieval-relevance labels.",
+    "These metrics evaluate ATT&CK document retrieval, not attack detection, classification, technique applicability, risk, or calibrated confidence.",
+    "Uncertain judgments are not treated as relevant or not_relevant.",
+    "Unreviewed documents are not treated as negative judgments.",
+    "Listed relevant document IDs may not be exhaustive.",
+    "FAISS squared-L2 distances are retrieval diagnostics, not confidence or risk."
+  ],
+  "metric_definitions": {
+    "hit_at_k": "1 if at least one retrieved result has an explicit relevant judgment; otherwise 0.",
+    "judged_coverage_at_k": "Retrieved results with an explicit relevant, not_relevant, or uncertain judgment divided by the number of results actually returned up to k; undefined when no results are returned.",
+    "precision_at_k": "Explicitly relevant retrieved results divided by retrieved results explicitly judged relevant or not_relevant. Uncertain and unreviewed results are excluded; undefined when the denominator is zero.",
+    "recall_at_k": "Explicitly relevant retrieved IDs divided by the number of unique benchmark-listed relevant technique IDs."
+  },
+  "per_case": [
+    {
+      "case_id": "NET-001",
+      "metrics": {
+        "binary_judged_result_count": 1,
+        "hit_at_k": 1,
+        "judged_coverage_at_k": 0.4,
+        "judged_result_count": 2,
+        "precision_at_k": 1.0,
+        "precision_denominator": 1,
+        "precision_numerator": 1,
+        "recall_at_k": 1.0,
+        "recall_denominator": 1,
+        "recall_numerator": 1,
+        "retrieved_result_count": 5,
+        "uncertain_result_count": 1,
+        "unreviewed_result_count": 3
+      },
+      "query": "Find ATT&CK techniques for discovering local network configuration, interfaces, and routing information.",
+      "relevant_technique_ids": [
+        "T1016"
+      ],
+      "retrieved_results": [
+        {
+          "faiss_squared_l2_distance": 0.7595891952514648,
+          "judgment": "relevant",
+          "name": "System Network Configuration Discovery",
+          "rank": 1,
+          "technique_id": "T1016"
+        },
+        {
+          "faiss_squared_l2_distance": 0.79134202003479,
+          "judgment": "uncertain",
+          "name": "Network Device Configuration Dump",
+          "rank": 2,
+          "technique_id": "T1602.002"
+        },
+        {
+          "faiss_squared_l2_distance": 1.0374666452407837,
+          "judgment": "unreviewed",
+          "name": "Data from Local System",
+          "rank": 3,
+          "technique_id": "T1005"
+        },
+        {
+          "faiss_squared_l2_distance": 0.9917221069335938,
+          "judgment": "unreviewed",
+          "name": "Network Topology",
+          "rank": 4,
+          "technique_id": "T1590.004"
+        },
+        {
+          "faiss_squared_l2_distance": 0.9942044615745544,
+          "judgment": "unreviewed",
+          "name": "Gather Victim Network Information",
+          "rank": 5,
+          "technique_id": "T1590"
+        }
+      ]
+    },
+    {
+      "case_id": "NET-002",
+      "metrics": {
+        "binary_judged_result_count": 3,
+        "hit_at_k": 1,
+        "judged_coverage_at_k": 0.8,
+        "judged_result_count": 4,
+        "precision_at_k": 0.3333333333333333,
+        "precision_denominator": 3,
+        "precision_numerator": 1,
+        "recall_at_k": 1.0,
+        "recall_denominator": 1,
+        "recall_numerator": 1,
+        "retrieved_result_count": 5,
+        "uncertain_result_count": 1,
+        "unreviewed_result_count": 1
+      },
+      "query": "Find ATT&CK techniques for testing Internet connectivity using ping, traceroute, or similar utilities.",
+      "relevant_technique_ids": [
+        "T1016.001"
+      ],
+      "retrieved_results": [
+        {
+          "faiss_squared_l2_distance": 0.7922681570053101,
+          "judgment": "relevant",
+          "name": "Internet Connection Discovery",
+          "rank": 1,
+          "technique_id": "T1016.001"
+        },
+        {
+          "faiss_squared_l2_distance": 1.0928959846496582,
+          "judgment": "not_relevant",
+          "name": "System Network Configuration Discovery",
+          "rank": 2,
+          "technique_id": "T1016"
+        },
+        {
+          "faiss_squared_l2_distance": 1.162994623184204,
+          "judgment": "uncertain",
+          "name": "Remote System Discovery",
+          "rank": 3,
+          "technique_id": "T1018"
+        },
+        {
+          "faiss_squared_l2_distance": 1.203798770904541,
+          "judgment": "unreviewed",
+          "name": "Exfiltration Over Alternative Protocol",
+          "rank": 4,
+          "technique_id": "T1048"
+        },
+        {
+          "faiss_squared_l2_distance": 1.1598098278045654,
+          "judgment": "not_relevant",
+          "name": "Network Device Configuration Dump",
+          "rank": 5,
+          "technique_id": "T1602.002"
+        }
+      ]
+    },
+    {
+      "case_id": "EXFIL-001",
+      "metrics": {
+        "binary_judged_result_count": 2,
+        "hit_at_k": 1,
+        "judged_coverage_at_k": 0.8,
+        "judged_result_count": 4,
+        "precision_at_k": 0.5,
+        "precision_denominator": 2,
+        "precision_numerator": 1,
+        "recall_at_k": 1.0,
+        "recall_denominator": 1,
+        "recall_numerator": 1,
+        "retrieved_result_count": 5,
+        "uncertain_result_count": 2,
+        "unreviewed_result_count": 1
+      },
+      "query": "Find ATT&CK techniques for exfiltrating data over alternative protocols such as DNS, FTP, or SMTP.",
+      "relevant_technique_ids": [
+        "T1048"
+      ],
+      "retrieved_results": [
+        {
+          "faiss_squared_l2_distance": 0.7144750356674194,
+          "judgment": "uncertain",
+          "name": "Automated Exfiltration",
+          "rank": 1,
+          "technique_id": "T1020"
+        },
+        {
+          "faiss_squared_l2_distance": 0.7876680493354797,
+          "judgment": "not_relevant",
+          "name": "Archive Collected Data",
+          "rank": 2,
+          "technique_id": "T1560"
+        },
+        {
+          "faiss_squared_l2_distance": 0.7505499720573425,
+          "judgment": "relevant",
+          "name": "Exfiltration Over Alternative Protocol",
+          "rank": 3,
+          "technique_id": "T1048"
+        },
+        {
+          "faiss_squared_l2_distance": 0.7201248407363892,
+          "judgment": "unreviewed",
+          "name": "Scheduled Transfer",
+          "rank": 4,
+          "technique_id": "T1029"
+        },
+        {
+          "faiss_squared_l2_distance": 0.7519815564155579,
+          "judgment": "uncertain",
+          "name": "File Transfer Protocols",
+          "rank": 5,
+          "technique_id": "T1071.002"
+        }
+      ]
+    },
+    {
+      "case_id": "DISC-001",
+      "metrics": {
+        "binary_judged_result_count": 3,
+        "hit_at_k": 1,
+        "judged_coverage_at_k": 0.6,
+        "judged_result_count": 3,
+        "precision_at_k": 0.3333333333333333,
+        "precision_denominator": 3,
+        "precision_numerator": 1,
+        "recall_at_k": 1.0,
+        "recall_denominator": 1,
+        "recall_numerator": 1,
+        "retrieved_result_count": 5,
+        "uncertain_result_count": 0,
+        "unreviewed_result_count": 2
+      },
+      "query": "Find ATT&CK techniques for discovering running processes on a system.",
+      "relevant_technique_ids": [
+        "T1057"
+      ],
+      "retrieved_results": [
+        {
+          "faiss_squared_l2_distance": 0.791559100151062,
+          "judgment": "relevant",
+          "name": "Process Discovery",
+          "rank": 1,
+          "technique_id": "T1057"
+        },
+        {
+          "faiss_squared_l2_distance": 1.0124032497406006,
+          "judgment": "not_relevant",
+          "name": "Process Injection",
+          "rank": 2,
+          "technique_id": "T1055"
+        },
+        {
+          "faiss_squared_l2_distance": 0.8790087699890137,
+          "judgment": "not_relevant",
+          "name": "System Service Discovery",
+          "rank": 3,
+          "technique_id": "T1007"
+        },
+        {
+          "faiss_squared_l2_distance": 1.013917088508606,
+          "judgment": "unreviewed",
+          "name": "System Information Discovery",
+          "rank": 4,
+          "technique_id": "T1082"
+        },
+        {
+          "faiss_squared_l2_distance": 1.0752068758010864,
+          "judgment": "unreviewed",
+          "name": "Native API",
+          "rank": 5,
+          "technique_id": "T1106"
+        }
+      ]
+    },
+    {
+      "case_id": "DISC-002",
+      "metrics": {
+        "binary_judged_result_count": 3,
+        "hit_at_k": 1,
+        "judged_coverage_at_k": 0.6,
+        "judged_result_count": 3,
+        "precision_at_k": 1.0,
+        "precision_denominator": 3,
+        "precision_numerator": 3,
+        "recall_at_k": 0.75,
+        "recall_denominator": 4,
+        "recall_numerator": 3,
+        "retrieved_result_count": 5,
+        "uncertain_result_count": 0,
+        "unreviewed_result_count": 2
+      },
+      "query": "Find ATT&CK techniques for discovering local, domain, or cloud user accounts.",
+      "relevant_technique_ids": [
+        "T1087",
+        "T1087.001",
+        "T1087.002",
+        "T1087.004"
+      ],
+      "retrieved_results": [
+        {
+          "faiss_squared_l2_distance": 0.7766655683517456,
+          "judgment": "relevant",
+          "name": "Domain Account",
+          "rank": 1,
+          "technique_id": "T1087.002"
+        },
+        {
+          "faiss_squared_l2_distance": 0.8791882991790771,
+          "judgment": "relevant",
+          "name": "Cloud Account",
+          "rank": 2,
+          "technique_id": "T1087.004"
+        },
+        {
+          "faiss_squared_l2_distance": 0.8627014756202698,
+          "judgment": "relevant",
+          "name": "Local Account",
+          "rank": 3,
+          "technique_id": "T1087.001"
+        },
+        {
+          "faiss_squared_l2_distance": 1.037095308303833,
+          "judgment": "unreviewed",
+          "name": "Cloud Accounts",
+          "rank": 4,
+          "technique_id": "T1586.003"
+        },
+        {
+          "faiss_squared_l2_distance": 1.03556227684021,
+          "judgment": "unreviewed",
+          "name": "Local Accounts",
+          "rank": 5,
+          "technique_id": "T1078.003"
+        }
+      ]
+    },
+    {
+      "case_id": "DISC-003",
+      "metrics": {
+        "binary_judged_result_count": 2,
+        "hit_at_k": 1,
+        "judged_coverage_at_k": 0.4,
+        "judged_result_count": 2,
+        "precision_at_k": 0.5,
+        "precision_denominator": 2,
+        "precision_numerator": 1,
+        "recall_at_k": 1.0,
+        "recall_denominator": 1,
+        "recall_numerator": 1,
+        "retrieved_result_count": 5,
+        "uncertain_result_count": 0,
+        "unreviewed_result_count": 3
+      },
+      "query": "Find ATT&CK techniques for enumerating files and directories on a system.",
+      "relevant_technique_ids": [
+        "T1083"
+      ],
+      "retrieved_results": [
+        {
+          "faiss_squared_l2_distance": 1.1221129894256592,
+          "judgment": "unreviewed",
+          "name": "Hidden Files and Directories",
+          "rank": 1,
+          "technique_id": "T1564.001"
+        },
+        {
+          "faiss_squared_l2_distance": 0.8034409284591675,
+          "judgment": "relevant",
+          "name": "File and Directory Discovery",
+          "rank": 2,
+          "technique_id": "T1083"
+        },
+        {
+          "faiss_squared_l2_distance": 1.1112136840820312,
+          "judgment": "unreviewed",
+          "name": "File and Directory Permissions Modification",
+          "rank": 3,
+          "technique_id": "T1222"
+        },
+        {
+          "faiss_squared_l2_distance": 0.9574320316314697,
+          "judgment": "not_relevant",
+          "name": "Data from Network Shared Drive",
+          "rank": 4,
+          "technique_id": "T1039"
+        },
+        {
+          "faiss_squared_l2_distance": 1.162091851234436,
+          "judgment": "unreviewed",
+          "name": "Hidden File System",
+          "rank": 5,
+          "technique_id": "T1564.005"
+        }
+      ]
+    },
+    {
+      "case_id": "EXEC-001",
+      "metrics": {
+        "binary_judged_result_count": 3,
+        "hit_at_k": 1,
+        "judged_coverage_at_k": 0.8,
+        "judged_result_count": 4,
+        "precision_at_k": 0.6666666666666666,
+        "precision_denominator": 3,
+        "precision_numerator": 2,
+        "recall_at_k": 0.6666666666666666,
+        "recall_denominator": 3,
+        "recall_numerator": 2,
+        "retrieved_result_count": 5,
+        "uncertain_result_count": 1,
+        "unreviewed_result_count": 1
+      },
+      "query": "Find ATT&CK techniques involving command shells, PowerShell, or other scripting interpreters.",
+      "relevant_technique_ids": [
+        "T1059",
+        "T1059.001",
+        "T1059.004"
+      ],
+      "retrieved_results": [
+        {
+          "faiss_squared_l2_distance": 0.7769954204559326,
+          "judgment": "relevant",
+          "name": "Command and Scripting Interpreter",
+          "rank": 1,
+          "technique_id": "T1059"
+        },
+        {
+          "faiss_squared_l2_distance": 0.8310211896896362,
+          "judgment": "relevant",
+          "name": "PowerShell",
+          "rank": 2,
+          "technique_id": "T1059.001"
+        },
+        {
+          "faiss_squared_l2_distance": 0.9599435329437256,
+          "judgment": "not_relevant",
+          "name": "Command Obfuscation",
+          "rank": 3,
+          "technique_id": "T1027.010"
+        },
+        {
+          "faiss_squared_l2_distance": 0.9258934855461121,
+          "judgment": "uncertain",
+          "name": "Indirect Command Execution",
+          "rank": 4,
+          "technique_id": "T1202"
+        },
+        {
+          "faiss_squared_l2_distance": 1.1346901655197144,
+          "judgment": "unreviewed",
+          "name": "Cloud API",
+          "rank": 5,
+          "technique_id": "T1059.009"
+        }
+      ]
+    },
+    {
+      "case_id": "PERS-001",
+      "metrics": {
+        "binary_judged_result_count": 1,
+        "hit_at_k": 1,
+        "judged_coverage_at_k": 0.2,
+        "judged_result_count": 1,
+        "precision_at_k": 1.0,
+        "precision_denominator": 1,
+        "precision_numerator": 1,
+        "recall_at_k": 1.0,
+        "recall_denominator": 1,
+        "recall_numerator": 1,
+        "retrieved_result_count": 5,
+        "uncertain_result_count": 0,
+        "unreviewed_result_count": 4
+      },
+      "query": "Find ATT&CK techniques for establishing persistence using scheduled tasks or scheduled jobs.",
+      "relevant_technique_ids": [
+        "T1053"
+      ],
+      "retrieved_results": [
+        {
+          "faiss_squared_l2_distance": 0.9789230823516846,
+          "judgment": "relevant",
+          "name": "Scheduled Task/Job",
+          "rank": 1,
+          "technique_id": "T1053"
+        },
+        {
+          "faiss_squared_l2_distance": 1.1244969367980957,
+          "judgment": "unreviewed",
+          "name": "Scheduled Task",
+          "rank": 2,
+          "technique_id": "T1053.005"
+        },
+        {
+          "faiss_squared_l2_distance": 1.0337752103805542,
+          "judgment": "unreviewed",
+          "name": "Cron",
+          "rank": 3,
+          "technique_id": "T1053.003"
+        },
+        {
+          "faiss_squared_l2_distance": 1.0377558469772339,
+          "judgment": "unreviewed",
+          "name": "Container Orchestration Job",
+          "rank": 4,
+          "technique_id": "T1053.007"
+        },
+        {
+          "faiss_squared_l2_distance": 1.084359049797058,
+          "judgment": "unreviewed",
+          "name": "At",
+          "rank": 5,
+          "technique_id": "T1053.002"
+        }
+      ]
+    },
+    {
+      "case_id": "CRED-001",
+      "metrics": {
+        "binary_judged_result_count": 4,
+        "hit_at_k": 1,
+        "judged_coverage_at_k": 0.8,
+        "judged_result_count": 4,
+        "precision_at_k": 0.25,
+        "precision_denominator": 4,
+        "precision_numerator": 1,
+        "recall_at_k": 0.5,
+        "recall_denominator": 2,
+        "recall_numerator": 1,
+        "retrieved_result_count": 5,
+        "uncertain_result_count": 0,
+        "unreviewed_result_count": 1
+      },
+      "query": "Find ATT&CK techniques for dumping operating-system credentials or password hashes.",
+      "relevant_technique_ids": [
+        "T1003",
+        "T1003.002"
+      ],
+      "retrieved_results": [
+        {
+          "faiss_squared_l2_distance": 0.7832644581794739,
+          "judgment": "not_relevant",
+          "name": "Credentials from Password Stores",
+          "rank": 1,
+          "technique_id": "T1555"
+        },
+        {
+          "faiss_squared_l2_distance": 0.5587326884269714,
+          "judgment": "relevant",
+          "name": "OS Credential Dumping",
+          "rank": 2,
+          "technique_id": "T1003"
+        },
+        {
+          "faiss_squared_l2_distance": 0.7707445621490479,
+          "judgment": "not_relevant",
+          "name": "Password Cracking",
+          "rank": 3,
+          "technique_id": "T1110.002"
+        },
+        {
+          "faiss_squared_l2_distance": 0.7657498121261597,
+          "judgment": "not_relevant",
+          "name": "Unsecured Credentials",
+          "rank": 4,
+          "technique_id": "T1552"
+        },
+        {
+          "faiss_squared_l2_distance": 0.8190469741821289,
+          "judgment": "unreviewed",
+          "name": "Credentials In Files",
+          "rank": 5,
+          "technique_id": "T1552.001"
+        }
+      ]
+    },
+    {
+      "case_id": "DEF-001",
+      "metrics": {
+        "binary_judged_result_count": 4,
+        "hit_at_k": 1,
+        "judged_coverage_at_k": 0.8,
+        "judged_result_count": 4,
+        "precision_at_k": 0.5,
+        "precision_denominator": 4,
+        "precision_numerator": 2,
+        "recall_at_k": 0.6666666666666666,
+        "recall_denominator": 3,
+        "recall_numerator": 2,
+        "retrieved_result_count": 5,
+        "uncertain_result_count": 0,
+        "unreviewed_result_count": 1
+      },
+      "query": "Find ATT&CK techniques for obfuscating files or information to hinder security analysis.",
+      "relevant_technique_ids": [
+        "T1027",
+        "T1027.013",
+        "T1001"
+      ],
+      "retrieved_results": [
+        {
+          "faiss_squared_l2_distance": 0.6769932508468628,
+          "judgment": "relevant",
+          "name": "Obfuscated Files or Information",
+          "rank": 1,
+          "technique_id": "T1027"
+        },
+        {
+          "faiss_squared_l2_distance": 0.6166415214538574,
+          "judgment": "not_relevant",
+          "name": "Deobfuscate/Decode Files or Information",
+          "rank": 2,
+          "technique_id": "T1140"
+        },
+        {
+          "faiss_squared_l2_distance": 0.6682182550430298,
+          "judgment": "not_relevant",
+          "name": "Archive Collected Data",
+          "rank": 3,
+          "technique_id": "T1560"
+        },
+        {
+          "faiss_squared_l2_distance": 0.7995970249176025,
+          "judgment": "relevant",
+          "name": "Encrypted/Encoded File",
+          "rank": 4,
+          "technique_id": "T1027.013"
+        },
+        {
+          "faiss_squared_l2_distance": 0.8224499821662903,
+          "judgment": "unreviewed",
+          "name": "Data from Network Shared Drive",
+          "rank": 5,
+          "technique_id": "T1039"
+        }
+      ]
+    },
+    {
+      "case_id": "LAT-001",
+      "metrics": {
+        "binary_judged_result_count": 3,
+        "hit_at_k": 1,
+        "judged_coverage_at_k": 0.6,
+        "judged_result_count": 3,
+        "precision_at_k": 0.3333333333333333,
+        "precision_denominator": 3,
+        "precision_numerator": 1,
+        "recall_at_k": 1.0,
+        "recall_denominator": 1,
+        "recall_numerator": 1,
+        "retrieved_result_count": 5,
+        "uncertain_result_count": 0,
+        "unreviewed_result_count": 2
+      },
+      "query": "Find ATT&CK techniques for lateral movement through remote services such as SSH, RDP, or SMB.",
+      "relevant_technique_ids": [
+        "T1021"
+      ],
+      "retrieved_results": [
+        {
+          "faiss_squared_l2_distance": 1.1083638668060303,
+          "judgment": "relevant",
+          "name": "Remote Services",
+          "rank": 1,
+          "technique_id": "T1021"
+        },
+        {
+          "faiss_squared_l2_distance": 0.9566553831100464,
+          "judgment": "unreviewed",
+          "name": "External Remote Services",
+          "rank": 2,
+          "technique_id": "T1133"
+        },
+        {
+          "faiss_squared_l2_distance": 0.944187343120575,
+          "judgment": "not_relevant",
+          "name": "Remote Access Hardware",
+          "rank": 3,
+          "technique_id": "T1219.003"
+        },
+        {
+          "faiss_squared_l2_distance": 1.0241327285766602,
+          "judgment": "not_relevant",
+          "name": "Exploitation of Remote Services",
+          "rank": 4,
+          "technique_id": "T1210"
+        },
+        {
+          "faiss_squared_l2_distance": 1.0387744903564453,
+          "judgment": "unreviewed",
+          "name": "Remote Access Tools",
+          "rank": 5,
+          "technique_id": "T1219"
+        }
+      ]
+    },
+    {
+      "case_id": "COLL-001",
+      "metrics": {
+        "binary_judged_result_count": 2,
+        "hit_at_k": 1,
+        "judged_coverage_at_k": 0.4,
+        "judged_result_count": 2,
+        "precision_at_k": 1.0,
+        "precision_denominator": 2,
+        "precision_numerator": 2,
+        "recall_at_k": 0.5,
+        "recall_denominator": 4,
+        "recall_numerator": 2,
+        "retrieved_result_count": 5,
+        "uncertain_result_count": 0,
+        "unreviewed_result_count": 3
+      },
+      "query": "Find ATT&CK techniques for compressing or archiving collected data before exfiltration.",
+      "relevant_technique_ids": [
+        "T1560",
+        "T1560.001",
+        "T1560.002",
+        "T1560.003"
+      ],
+      "retrieved_results": [
+        {
+          "faiss_squared_l2_distance": 0.6127747893333435,
+          "judgment": "relevant",
+          "name": "Archive Collected Data",
+          "rank": 1,
+          "technique_id": "T1560"
+        },
+        {
+          "faiss_squared_l2_distance": 0.805227518081665,
+          "judgment": "unreviewed",
+          "name": "Automated Exfiltration",
+          "rank": 2,
+          "technique_id": "T1020"
+        },
+        {
+          "faiss_squared_l2_distance": 0.8612207174301147,
+          "judgment": "unreviewed",
+          "name": "Data Transfer Size Limits",
+          "rank": 3,
+          "technique_id": "T1030"
+        },
+        {
+          "faiss_squared_l2_distance": 0.905840277671814,
+          "judgment": "unreviewed",
+          "name": "Scheduled Transfer",
+          "rank": 4,
+          "technique_id": "T1029"
+        },
+        {
+          "faiss_squared_l2_distance": 0.7951322793960571,
+          "judgment": "relevant",
+          "name": "Archive via Custom Method",
+          "rank": 5,
+          "technique_id": "T1560.003"
+        }
+      ]
+    },
+    {
+      "case_id": "EXFIL-002",
+      "metrics": {
+        "binary_judged_result_count": 2,
+        "hit_at_k": 1,
+        "judged_coverage_at_k": 0.4,
+        "judged_result_count": 2,
+        "precision_at_k": 0.5,
+        "precision_denominator": 2,
+        "precision_numerator": 1,
+        "recall_at_k": 1.0,
+        "recall_denominator": 1,
+        "recall_numerator": 1,
+        "retrieved_result_count": 5,
+        "uncertain_result_count": 0,
+        "unreviewed_result_count": 3
+      },
+      "query": "Find ATT&CK techniques for automatically transferring collected data out of a compromised system.",
+      "relevant_technique_ids": [
+        "T1020"
+      ],
+      "retrieved_results": [
+        {
+          "faiss_squared_l2_distance": 0.7386812567710876,
+          "judgment": "relevant",
+          "name": "Automated Exfiltration",
+          "rank": 1,
+          "technique_id": "T1020"
+        },
+        {
+          "faiss_squared_l2_distance": 0.7737469673156738,
+          "judgment": "not_relevant",
+          "name": "Archive Collected Data",
+          "rank": 2,
+          "technique_id": "T1560"
+        },
+        {
+          "faiss_squared_l2_distance": 0.7519582509994507,
+          "judgment": "unreviewed",
+          "name": "Scheduled Transfer",
+          "rank": 3,
+          "technique_id": "T1029"
+        },
+        {
+          "faiss_squared_l2_distance": 0.7658746242523193,
+          "judgment": "unreviewed",
+          "name": "Exfiltration Over C2 Channel",
+          "rank": 4,
+          "technique_id": "T1041"
+        },
+        {
+          "faiss_squared_l2_distance": 0.7278282642364502,
+          "judgment": "unreviewed",
+          "name": "Data Transfer Size Limits",
+          "rank": 5,
+          "technique_id": "T1030"
+        }
+      ]
+    },
+    {
+      "case_id": "IMPACT-001",
+      "metrics": {
+        "binary_judged_result_count": 2,
+        "hit_at_k": 1,
+        "judged_coverage_at_k": 0.4,
+        "judged_result_count": 2,
+        "precision_at_k": 0.5,
+        "precision_denominator": 2,
+        "precision_numerator": 1,
+        "recall_at_k": 1.0,
+        "recall_denominator": 1,
+        "recall_numerator": 1,
+        "retrieved_result_count": 5,
+        "uncertain_result_count": 0,
+        "unreviewed_result_count": 3
+      },
+      "query": "Find ATT&CK techniques for encrypting data to disrupt availability or deny access to files.",
+      "relevant_technique_ids": [
+        "T1486"
+      ],
+      "retrieved_results": [
+        {
+          "faiss_squared_l2_distance": 0.853202223777771,
+          "judgment": "relevant",
+          "name": "Data Encrypted for Impact",
+          "rank": 1,
+          "technique_id": "T1486"
+        },
+        {
+          "faiss_squared_l2_distance": 0.7246794104576111,
+          "judgment": "not_relevant",
+          "name": "Archive Collected Data",
+          "rank": 2,
+          "technique_id": "T1560"
+        },
+        {
+          "faiss_squared_l2_distance": 0.9910354614257812,
+          "judgment": "unreviewed",
+          "name": "Obfuscated Files or Information",
+          "rank": 3,
+          "technique_id": "T1027"
+        },
+        {
+          "faiss_squared_l2_distance": 1.0258387327194214,
+          "judgment": "unreviewed",
+          "name": "Stored Data Manipulation",
+          "rank": 4,
+          "technique_id": "T1565.001"
+        },
+        {
+          "faiss_squared_l2_distance": 0.9751709699630737,
+          "judgment": "unreviewed",
+          "name": "Data Transfer Size Limits",
+          "rank": 5,
+          "technique_id": "T1030"
+        }
+      ]
+    },
+    {
+      "case_id": "DISC-004",
+      "metrics": {
+        "binary_judged_result_count": 2,
+        "hit_at_k": 1,
+        "judged_coverage_at_k": 0.6,
+        "judged_result_count": 3,
+        "precision_at_k": 0.5,
+        "precision_denominator": 2,
+        "precision_numerator": 1,
+        "recall_at_k": 1.0,
+        "recall_denominator": 1,
+        "recall_numerator": 1,
+        "retrieved_result_count": 5,
+        "uncertain_result_count": 1,
+        "unreviewed_result_count": 2
+      },
+      "query": "Find ATT&CK techniques for discovering other computers and systems on a network.",
+      "relevant_technique_ids": [
+        "T1018"
+      ],
+      "retrieved_results": [
+        {
+          "faiss_squared_l2_distance": 0.8614542484283447,
+          "judgment": "relevant",
+          "name": "Remote System Discovery",
+          "rank": 1,
+          "technique_id": "T1018"
+        },
+        {
+          "faiss_squared_l2_distance": 0.792600154876709,
+          "judgment": "not_relevant",
+          "name": "System Network Configuration Discovery",
+          "rank": 2,
+          "technique_id": "T1016"
+        },
+        {
+          "faiss_squared_l2_distance": 0.8375011682510376,
+          "judgment": "uncertain",
+          "name": "Network Share Discovery",
+          "rank": 3,
+          "technique_id": "T1135"
+        },
+        {
+          "faiss_squared_l2_distance": 0.9055575132369995,
+          "judgment": "unreviewed",
+          "name": "Network Service Discovery",
+          "rank": 4,
+          "technique_id": "T1046"
+        },
+        {
+          "faiss_squared_l2_distance": 0.9488853216171265,
+          "judgment": "unreviewed",
+          "name": "System Network Connections Discovery",
+          "rank": 5,
+          "technique_id": "T1049"
+        }
+      ]
+    }
+  ],
+  "report_schema_version": "1",
+  "retrieval_artifacts": {
+    "corpus_document_count": 697,
+    "corpus_fingerprint": "7aa405c712e0484008c3802455d50ba780cc7e3c0181957e2ec5df6485f80ce1",
+    "index": {
+      "corpus_fingerprint": "7aa405c712e0484008c3802455d50ba780cc7e3c0181957e2ec5df6485f80ce1",
+      "document_count": 697,
+      "embedding_normalization": "l2_unit",
+      "generation": "019a918cd2ad4127baa762a44ae96b22",
+      "index_type": "IndexFlatL2",
+      "metric_type": "METRIC_L2",
+      "model_name": "all-MiniLM-L6-v2",
+      "normalize_embeddings": true,
+      "schema_version": 1,
+      "vector_dimension": 384
+    },
+    "model": {
+      "name": "all-MiniLM-L6-v2"
+    }
+  },
+  "timestamp_policy": "Intentionally omitted to make the report deterministic for identical benchmark bytes, ranked results, and artifact metadata.",
+  "top_k": 5
+}
