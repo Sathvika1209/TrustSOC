@@ -11,7 +11,7 @@ from feedback.models import (
     ReliabilityState,
 )
 from feedback.service import FeedbackService, IdempotencyConflictError
-from feedback.store import FeedbackStore
+from feedback.store import FeedbackStore, OrganizationScopedStore
 
 __all__ = [
     "Action",
@@ -24,5 +24,6 @@ __all__ = [
     "FindingAssessment",
     "FindingDisposition",
     "IdempotencyConflictError",
+    "OrganizationScopedStore",
     "ReliabilityState",
 ]

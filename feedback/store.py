@@ -1,13 +1,14 @@
-"""SQLite persistence for immutable decision, feedback, and reliability audit data."""
+"""SQLite persistence for organization-isolated decision, feedback, and reliability audit data."""
 
 from __future__ import annotations
 
 from contextlib import contextmanager
-import os
-from pathlib import Path
+from datetime import datetime, timezone
 import hashlib
 from itertools import count
 import json
+import os
+from pathlib import Path
 import sqlite3
 import stat
 from typing import Any, Iterator
@@ -18,6 +19,12 @@ from feedback.models import (
     ReliabilityState,
     canonical_json,
 )
+from policy.models import (
+    DEFAULT_ORG_ID,
+    DEFAULT_POLICY_TIMESTAMP,
+    format_utc_timestamp,
+    is_valid_identifier,
+)
 
 
 _AGENT_IDS = (
@@ -26,18 +33,257 @@ _AGENT_IDS = (
     "context_analysis",
     "decision_intelligence",
 )
-CURRENT_SCHEMA_VERSION = 2
+_TENANT_TABLES = (
+    "decision_audit",
+    "analysts",
+    "feedback_events",
+    "reliability_projection",
+    "reliability_update_events",
+    "review_records",
+    "review_events",
+    "notifications",
+)
+_VALID_ORGANIZATION_STATUSES = frozenset({"active", "suspended", "archived"})
+CURRENT_SCHEMA_VERSION = 3
 
 
 def _digest(serialized: str) -> str:
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
-class FeedbackStore:
-    """Atomic SQLite store; callers should close it when finished."""
+def _utc_now_iso() -> str:
+    return format_utc_timestamp(datetime.now(timezone.utc))
 
-    def __init__(self, path: str | Path):
+
+def _require_organization_id(organization_id: Any) -> str:
+    if not isinstance(organization_id, str) or not organization_id:
+        raise ValueError("organization_id must be a non-empty valid identifier.")
+    if organization_id.strip() != organization_id or not is_valid_identifier(organization_id):
+        raise ValueError(
+            "organization_id must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ "
+            "without surrounding whitespace."
+        )
+    return organization_id
+
+
+def _assert_payload_org_alignment(
+    payload: dict[str, Any], organization_id: str, label: str
+) -> None:
+    if "organization_id" in payload and payload["organization_id"] != organization_id:
+        raise ValueError(
+            f"{label} organization_id {payload['organization_id']!r} does not "
+            f"match target organization {organization_id!r}."
+        )
+
+
+class OrganizationScopedStore:
+    """Explicit organization-bound view over FeedbackStore preventing cross-tenant queries."""
+
+    def __init__(self, store: "FeedbackStore", organization_id: str):
+        if not isinstance(store, FeedbackStore):
+            raise TypeError("store must be a FeedbackStore instance.")
+        self._store = store
+        self._organization_id = _require_organization_id(organization_id)
+
+    @property
+    def organization_id(self) -> str:
+        return self._organization_id
+
+    @property
+    def agent_ids(self) -> tuple[str, ...]:
+        return self._store.agent_ids
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        with self._store.transaction() as connection:
+            yield connection
+
+    def close(self) -> None:
+        self._store.close()
+
+    def get_organization(self) -> dict[str, Any] | None:
+        return self._store.get_organization(self._organization_id)
+
+    def put_analyst(
+        self,
+        analyst_id: str,
+        role: str,
+        password_salt: str,
+        password_hash: str,
+        created_at: str,
+    ) -> None:
+        self._store.put_analyst_for_org(
+            self._organization_id,
+            analyst_id,
+            role,
+            password_salt,
+            password_hash,
+            created_at,
+        )
+
+    def get_analyst(self, analyst_id: str) -> dict[str, Any] | None:
+        return self._store.get_analyst_for_org(self._organization_id, analyst_id)
+
+    def list_analysts(self) -> tuple[dict[str, Any], ...]:
+        return self._store.list_analysts_for_org(self._organization_id)
+
+    def disable_analyst(self, analyst_id: str) -> bool:
+        return self._store.disable_analyst_for_org(self._organization_id, analyst_id)
+
+    def delete_analyst(self, analyst_id: str) -> bool:
+        return self._store.delete_analyst_for_org(self._organization_id, analyst_id)
+
+    def create_review(self, decision_id: str, review: dict[str, Any]) -> bool:
+        return self._store.create_review_for_org(
+            self._organization_id, decision_id, review
+        )
+
+    def get_review(self, decision_id: str) -> dict[str, Any] | None:
+        return self._store.get_review_for_org(self._organization_id, decision_id)
+
+    def update_review(self, decision_id: str, review: dict[str, Any]) -> None:
+        self._store.update_review_for_org(
+            self._organization_id, decision_id, review
+        )
+
+    def list_reviews(self) -> tuple[dict[str, Any], ...]:
+        return self._store.list_reviews_for_org(self._organization_id)
+
+    def append_review_event(self, event: dict[str, Any]) -> bool:
+        return self._store.append_review_event_for_org(self._organization_id, event)
+
+    def find_review_event(self, idempotency_key: str) -> dict[str, Any] | None:
+        return self._store.find_review_event_for_org(
+            self._organization_id, idempotency_key
+        )
+
+    def list_review_events(self, decision_id: str) -> tuple[dict[str, Any], ...]:
+        return self._store.list_review_events_for_org(
+            self._organization_id, decision_id
+        )
+
+    def add_notification(self, notification: dict[str, Any]) -> bool:
+        return self._store.add_notification_for_org(
+            self._organization_id, notification
+        )
+
+    def list_notifications(self, recipient_id: str) -> tuple[dict[str, Any], ...]:
+        return self._store.list_notifications_for_org(
+            self._organization_id, recipient_id
+        )
+
+    def mark_notification_read(
+        self, notification_id: str, recipient_id: str, read_at: str
+    ) -> bool:
+        return self._store.mark_notification_read_for_org(
+            self._organization_id, notification_id, recipient_id, read_at
+        )
+
+    def delete_notification(self, notification_id: str) -> bool:
+        return self._store.delete_notification_for_org(
+            self._organization_id, notification_id
+        )
+
+    def record_decision(self, record: DecisionAuditRecord) -> bool:
+        return self._store.record_decision_for_org(self._organization_id, record)
+
+    def get_decision(self, decision_id: str) -> DecisionAuditRecord | None:
+        return self._store.get_decision_for_org(self._organization_id, decision_id)
+
+    def list_decisions(
+        self, *, limit: int = 100, offset: int = 0
+    ) -> tuple[tuple[DecisionAuditRecord, ...], int]:
+        return self._store.list_decisions_for_org(
+            self._organization_id, limit=limit, offset=offset
+        )
+
+    def find_decisions_by_investigation(
+        self, investigation_id: str
+    ) -> tuple[DecisionAuditRecord, ...]:
+        return self._store.find_decisions_by_investigation_for_org(
+            self._organization_id, investigation_id
+        )
+
+    def find_feedback_by_idempotency(
+        self, idempotency_key: str
+    ) -> sqlite3.Row | None:
+        return self._store.find_feedback_by_idempotency_for_org(
+            self._organization_id, idempotency_key
+        )
+
+    def find_feedback(self, feedback_id: str) -> sqlite3.Row | None:
+        return self._store.find_feedback_for_org(self._organization_id, feedback_id)
+
+    def has_correction(self, feedback_id: str) -> bool:
+        return self._store.has_correction_for_org(self._organization_id, feedback_id)
+
+    def insert_feedback(
+        self,
+        event: AnalystFeedbackEvent,
+        event_outcomes: dict[str, dict[str, Any]],
+    ) -> None:
+        self._store.insert_feedback_for_org(
+            self._organization_id, event, event_outcomes
+        )
+
+    def feedback_rows(self, decision_id: str | None = None) -> tuple[sqlite3.Row, ...]:
+        return self._store.feedback_rows_for_org(self._organization_id, decision_id)
+
+    def set_projection(self, state: ReliabilityState) -> None:
+        self._store.set_projection_for_org(self._organization_id, state)
+
+    def get_projection(self, agent_id: str) -> ReliabilityState | None:
+        return self._store.get_projection_for_org(self._organization_id, agent_id)
+
+    def list_projections(self) -> tuple[ReliabilityState, ...]:
+        return self._store.list_projections_for_org(self._organization_id)
+
+    def record_reliability_update(
+        self,
+        *,
+        feedback_id: str,
+        agent_id: str,
+        previous_state: dict[str, Any] | None,
+        new_state: dict[str, Any],
+        explanation: str,
+        created_at: str,
+    ) -> None:
+        self._store.record_reliability_update_for_org(
+            self._organization_id,
+            feedback_id=feedback_id,
+            agent_id=agent_id,
+            previous_state=previous_state,
+            new_state=new_state,
+            explanation=explanation,
+            created_at=created_at,
+        )
+
+    def list_reliability_updates(self, agent_id: str) -> tuple[dict[str, Any], ...]:
+        return self._store.list_reliability_updates_for_org(
+            self._organization_id, agent_id
+        )
+
+    def list_feedback_events(self, decision_id: str) -> tuple[dict[str, Any], ...]:
+        return self._store.list_feedback_events_for_org(
+            self._organization_id, decision_id
+        )
+
+
+class FeedbackStore:
+    """Atomic, organization-isolated SQLite store; callers should close it when finished."""
+
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        compatibility_organization_id: str | None = DEFAULT_ORG_ID,
+    ):
         self.path = str(path)
+        self._compatibility_organization_id = (
+            None
+            if compatibility_organization_id is None
+            else _require_organization_id(compatibility_organization_id)
+        )
         self._savepoint_counter = count(1)
         if self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
@@ -55,26 +301,314 @@ class FeedbackStore:
             self._connection.close()
             raise
 
+    def for_organization(self, organization_id: str) -> OrganizationScopedStore:
+        """Return a store wrapper strictly bound to one validated organization_id."""
+        return OrganizationScopedStore(self, organization_id)
+
+    def _legacy_org_id(self) -> str:
+        if self._compatibility_organization_id is None:
+            raise ValueError(
+                "An explicit organization_id is required; unscoped store access is disabled."
+            )
+        return self._compatibility_organization_id
+
+    @staticmethod
+    def _read_schema_version(connection: sqlite3.Connection) -> int:
+        return int(connection.execute("PRAGMA user_version").fetchone()[0])
+
     def _initialize(self) -> None:
         connection = self._connection
+        version = self._read_schema_version(connection)
+        if version > CURRENT_SCHEMA_VERSION:
+            raise ValueError(
+                f"Database schema version {version} is newer than "
+                f"supported version {CURRENT_SCHEMA_VERSION}."
+            )
+        if version == CURRENT_SCHEMA_VERSION:
+            return
+
+        # Toggle PRAGMA foreign_keys outside the exclusive transaction cleanly
+        # so both fresh creation and concurrent legacy migration behave safely.
+        connection.execute("PRAGMA foreign_keys = OFF")
         connection.execute("BEGIN EXCLUSIVE")
         try:
-            version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version > CURRENT_SCHEMA_VERSION:
+            locked_version = self._read_schema_version(connection)
+            if locked_version > CURRENT_SCHEMA_VERSION:
                 raise ValueError(
-                    f"Database schema version {version} is newer than "
+                    f"Database schema version {locked_version} is newer than "
                     f"supported version {CURRENT_SCHEMA_VERSION}."
                 )
-            connection.execute("""
-                CREATE TABLE IF NOT EXISTS decision_audit (
+            if locked_version == CURRENT_SCHEMA_VERSION:
+                connection.commit()
+                return
+
+            existing_tables = {
+                row["name"]
+                for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            }
+            has_legacy_tables = bool(existing_tables & set(_TENANT_TABLES))
+            if not has_legacy_tables:
+                self._create_v3_schema(connection)
+                self._seed_default_organization(connection)
+            else:
+                self._ensure_legacy_v2_tables(connection)
+                self._migrate_legacy_to_v3(connection)
+                fk_violations = connection.execute("PRAGMA foreign_key_check").fetchall()
+                if fk_violations:
+                    raise sqlite3.IntegrityError(
+                        "Legacy database failed foreign-key verification during multi-org migration."
+                    )
+            connection.execute(f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION}")
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.execute("PRAGMA foreign_keys = ON")
+
+    @staticmethod
+    def _seed_default_organization(connection: sqlite3.Connection) -> None:
+        default_stamp = format_utc_timestamp(DEFAULT_POLICY_TIMESTAMP)
+        connection.execute(
+            """
+            INSERT INTO organizations (
+                organization_id, name, status, created_at, updated_at
+            ) VALUES (?, ?, 'active', ?, ?)
+            ON CONFLICT(organization_id) DO NOTHING
+            """,
+            (DEFAULT_ORG_ID, "Default Organization", default_stamp, default_stamp),
+        )
+
+    def _create_v3_schema(self, connection: sqlite3.Connection) -> None:
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS organizations (
+                organization_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active'
+                    CHECK (status IN ('active', 'suspended', 'archived')),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS decision_audit (
+                organization_id TEXT NOT NULL
+                    REFERENCES organizations(organization_id),
+                decision_id TEXT NOT NULL,
+                record_json TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (organization_id, decision_id)
+            )
+        """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS analysts (
+                organization_id TEXT NOT NULL
+                    REFERENCES organizations(organization_id),
+                analyst_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                password_salt TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (organization_id, analyst_id)
+            )
+        """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS feedback_events (
+                organization_id TEXT NOT NULL
+                    REFERENCES organizations(organization_id),
+                feedback_id TEXT NOT NULL,
+                idempotency_key TEXT NOT NULL,
+                decision_id TEXT NOT NULL,
+                event_json TEXT NOT NULL,
+                event_hash TEXT NOT NULL,
+                semantic_fingerprint TEXT NOT NULL,
+                event_outcomes_json TEXT NOT NULL,
+                supersedes_feedback_id TEXT,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (organization_id, feedback_id),
+                UNIQUE (organization_id, idempotency_key),
+                FOREIGN KEY (organization_id, decision_id)
+                    REFERENCES decision_audit(organization_id, decision_id),
+                FOREIGN KEY (organization_id, supersedes_feedback_id)
+                    REFERENCES feedback_events(organization_id, feedback_id)
+            )
+        """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS reliability_projection (
+                organization_id TEXT NOT NULL
+                    REFERENCES organizations(organization_id),
+                agent_id TEXT NOT NULL,
+                eligible_event_count INTEGER NOT NULL,
+                outcome_sum REAL NOT NULL,
+                reliability_index REAL,
+                tier TEXT NOT NULL,
+                basis TEXT NOT NULL,
+                policy_version TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (organization_id, agent_id)
+            )
+        """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS reliability_update_events (
+                update_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                organization_id TEXT NOT NULL
+                    REFERENCES organizations(organization_id),
+                feedback_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                previous_state_json TEXT,
+                new_state_json TEXT NOT NULL,
+                explanation TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                FOREIGN KEY (organization_id, feedback_id)
+                    REFERENCES feedback_events(organization_id, feedback_id)
+            )
+        """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS review_records (
+                organization_id TEXT NOT NULL
+                    REFERENCES organizations(organization_id),
+                decision_id TEXT NOT NULL,
+                review_json TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                PRIMARY KEY (organization_id, decision_id),
+                FOREIGN KEY (organization_id, decision_id)
+                    REFERENCES decision_audit(organization_id, decision_id)
+            )
+        """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS review_events (
+                organization_id TEXT NOT NULL
+                    REFERENCES organizations(organization_id),
+                event_id TEXT NOT NULL,
+                decision_id TEXT NOT NULL,
+                idempotency_key TEXT NOT NULL,
+                actor_id TEXT,
+                event_json TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                sequence INTEGER NOT NULL,
+                PRIMARY KEY (organization_id, event_id),
+                UNIQUE (organization_id, idempotency_key),
+                UNIQUE (organization_id, sequence),
+                FOREIGN KEY (organization_id, decision_id)
+                    REFERENCES decision_audit(organization_id, decision_id),
+                FOREIGN KEY (organization_id, actor_id)
+                    REFERENCES analysts(organization_id, analyst_id)
+            )
+        """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS notifications (
+                organization_id TEXT NOT NULL
+                    REFERENCES organizations(organization_id),
+                notification_id TEXT NOT NULL,
+                dedupe_key TEXT NOT NULL,
+                recipient_id TEXT NOT NULL,
+                decision_id TEXT NOT NULL,
+                event TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                delivery_status TEXT NOT NULL,
+                delivery_error TEXT,
+                read_at TEXT,
+                PRIMARY KEY (organization_id, notification_id),
+                UNIQUE (organization_id, dedupe_key),
+                FOREIGN KEY (organization_id, recipient_id)
+                    REFERENCES analysts(organization_id, analyst_id),
+                FOREIGN KEY (organization_id, decision_id)
+                    REFERENCES decision_audit(organization_id, decision_id)
+            )
+        """)
+        self._create_v3_indexes_and_triggers(connection)
+
+    @staticmethod
+    def _backfill_review_event_sequences(connection: sqlite3.Connection) -> None:
+        null_rows = connection.execute(
+            "SELECT rowid FROM review_events WHERE sequence IS NULL "
+            "ORDER BY created_at, event_id, rowid"
+        ).fetchall()
+        if not null_rows:
+            return
+        next_sequence = (
+            connection.execute(
+                "SELECT COALESCE(MAX(sequence), 0) FROM review_events "
+                "WHERE sequence IS NOT NULL"
+            ).fetchone()[0]
+            + 1
+        )
+        for row in null_rows:
+            connection.execute(
+                "UPDATE review_events SET sequence = ? WHERE rowid = ?",
+                (next_sequence, row["rowid"]),
+            )
+            next_sequence += 1
+
+    @staticmethod
+    def _create_v3_indexes_and_triggers(connection: sqlite3.Connection) -> None:
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS organizations_status_idx
+            ON organizations(status, organization_id)
+        """)
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS decision_audit_org_created_idx
+            ON decision_audit(organization_id, created_at DESC, decision_id)
+        """)
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS analysts_org_enabled_idx
+            ON analysts(organization_id, enabled, analyst_id)
+        """)
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS feedback_decision_idx
+            ON feedback_events(organization_id, decision_id, created_at, feedback_id)
+        """)
+        connection.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS feedback_single_correction_idx
+            ON feedback_events(organization_id, supersedes_feedback_id)
+        """)
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS reliability_update_org_agent_idx
+            ON reliability_update_events(organization_id, agent_id, update_id)
+        """)
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS review_events_decision_idx
+            ON review_events(organization_id, decision_id, sequence)
+        """)
+        connection.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS review_event_sequence_idx
+            ON review_events(organization_id, sequence)
+        """)
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS notification_recipient_idx
+            ON notifications(organization_id, recipient_id, created_at, notification_id)
+        """)
+        for table_name in _TENANT_TABLES:
+            connection.execute(
+                f"""
+                CREATE TRIGGER IF NOT EXISTS prevent_{table_name}_org_reassignment
+                BEFORE UPDATE OF organization_id ON {table_name}
+                WHEN NEW.organization_id IS NOT OLD.organization_id
+                BEGIN
+                    SELECT RAISE(ABORT, 'organization_id is immutable and cannot be reassigned.');
+                END
+                """
+            )
+
+    def _ensure_legacy_v2_tables(self, connection: sqlite3.Connection) -> None:
+        """Normalize v0/v1 databases to v2 shape before multi-org table migration."""
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS decision_audit (
                 decision_id TEXT PRIMARY KEY,
                 record_json TEXT NOT NULL,
                 content_hash TEXT NOT NULL,
                 created_at TEXT NOT NULL
-                )
-            """)
-            connection.execute("""
-                CREATE TABLE IF NOT EXISTS feedback_events (
+            )
+        """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS feedback_events (
                 feedback_id TEXT PRIMARY KEY,
                 idempotency_key TEXT NOT NULL UNIQUE,
                 decision_id TEXT NOT NULL REFERENCES decision_audit(decision_id),
@@ -85,10 +619,10 @@ class FeedbackStore:
                 supersedes_feedback_id TEXT UNIQUE
                     REFERENCES feedback_events(feedback_id),
                 created_at TEXT NOT NULL
-                )
-            """)
-            connection.execute("""
-                CREATE TABLE IF NOT EXISTS reliability_projection (
+            )
+        """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS reliability_projection (
                 agent_id TEXT PRIMARY KEY,
                 eligible_event_count INTEGER NOT NULL,
                 outcome_sum REAL NOT NULL,
@@ -97,10 +631,10 @@ class FeedbackStore:
                 basis TEXT NOT NULL,
                 policy_version TEXT NOT NULL,
                 updated_at TEXT NOT NULL
-                )
-            """)
-            connection.execute("""
-                CREATE TABLE IF NOT EXISTS reliability_update_events (
+            )
+        """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS reliability_update_events (
                 update_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 feedback_id TEXT NOT NULL REFERENCES feedback_events(feedback_id),
                 agent_id TEXT NOT NULL,
@@ -109,28 +643,28 @@ class FeedbackStore:
                 explanation TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 content_hash TEXT NOT NULL
-                )
-            """)
-            connection.execute("""
-                CREATE TABLE IF NOT EXISTS analysts (
+            )
+        """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS analysts (
                 analyst_id TEXT PRIMARY KEY,
                 role TEXT NOT NULL,
                 password_salt TEXT NOT NULL,
                 password_hash TEXT NOT NULL,
                 enabled INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT NOT NULL
-                )
-            """)
-            connection.execute("""
-                CREATE TABLE IF NOT EXISTS review_records (
+            )
+        """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS review_records (
                 decision_id TEXT PRIMARY KEY
                     REFERENCES decision_audit(decision_id),
                 review_json TEXT NOT NULL,
                 content_hash TEXT NOT NULL
-                )
-            """)
-            connection.execute("""
-                CREATE TABLE IF NOT EXISTS review_events (
+            )
+        """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS review_events (
                 event_id TEXT PRIMARY KEY,
                 decision_id TEXT NOT NULL REFERENCES decision_audit(decision_id),
                 idempotency_key TEXT NOT NULL UNIQUE,
@@ -139,18 +673,10 @@ class FeedbackStore:
                 content_hash TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 sequence INTEGER
-                )
-            """)
-            self._ensure_column("review_events", "sequence", "INTEGER")
-            connection.execute(
-                "UPDATE review_events SET sequence = rowid WHERE sequence IS NULL"
             )
-            connection.execute(
-                "CREATE UNIQUE INDEX IF NOT EXISTS review_event_sequence_idx "
-                "ON review_events(sequence)"
-            )
-            connection.execute("""
-                CREATE TABLE IF NOT EXISTS notifications (
+        """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS notifications (
                 notification_id TEXT PRIMARY KEY,
                 dedupe_key TEXT NOT NULL UNIQUE,
                 recipient_id TEXT NOT NULL REFERENCES analysts(analyst_id),
@@ -161,41 +687,330 @@ class FeedbackStore:
                 delivery_status TEXT NOT NULL,
                 delivery_error TEXT,
                 read_at TEXT
-                )
-            """)
-            connection.execute("""
-                CREATE INDEX IF NOT EXISTS notification_recipient_idx
-                ON notifications(recipient_id, created_at, notification_id)
-            """)
-            self._ensure_column(
-                "feedback_events", "supersedes_feedback_id", "TEXT"
             )
-            had_reliability_hash = (
-                "content_hash"
-                in self._table_columns("reliability_update_events")
+        """)
+        self._ensure_column("review_events", "sequence", "INTEGER")
+        self._backfill_review_event_sequences(connection)
+        self._ensure_column("feedback_events", "supersedes_feedback_id", "TEXT")
+        had_reliability_hash = (
+            "content_hash" in self._table_columns("reliability_update_events")
+        )
+        if not had_reliability_hash:
+            self._ensure_column("reliability_update_events", "content_hash", "TEXT")
+        if not had_reliability_hash or connection.execute(
+            "SELECT 1 FROM reliability_update_events "
+            "WHERE content_hash IS NULL LIMIT 1"
+        ).fetchone():
+            self._backfill_reliability_hashes()
+
+    def _migrate_legacy_to_v3(self, connection: sqlite3.Connection) -> None:
+        """Backfill legacy rows into default-org and upgrade PKs/FKs atomically."""
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS organizations (
+                organization_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active'
+                    CHECK (status IN ('active', 'suspended', 'archived')),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
             )
-            if not had_reliability_hash:
-                self._ensure_column(
-                    "reliability_update_events", "content_hash", "TEXT"
-                )
-            if not had_reliability_hash or self._connection.execute(
-                "SELECT 1 FROM reliability_update_events "
-                "WHERE content_hash IS NULL LIMIT 1"
-            ).fetchone():
-                self._backfill_reliability_hashes()
-            connection.execute("""
-                CREATE INDEX IF NOT EXISTS feedback_decision_idx
-                ON feedback_events(decision_id, created_at, feedback_id)
-            """)
-            connection.execute("""
-                CREATE UNIQUE INDEX IF NOT EXISTS feedback_single_correction_idx
-                ON feedback_events(supersedes_feedback_id)
-            """)
-            connection.execute(f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION}")
-            connection.commit()
-        except Exception:
-            connection.rollback()
-            raise
+        """)
+        self._seed_default_organization(connection)
+
+        # Preserve every existing ID, JSON payload, timestamp, and content hash exactly;
+        # table swap is required in SQLite to convert single-column PKs/UNIQUEs into
+        # composite (organization_id, ...) constraints and cross-table tenant FKs.
+        connection.execute("""
+            CREATE TABLE decision_audit__v3_tmp (
+                organization_id TEXT NOT NULL
+                    REFERENCES organizations(organization_id),
+                decision_id TEXT NOT NULL,
+                record_json TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (organization_id, decision_id)
+            )
+        """)
+        has_org_col = "organization_id" in self._table_columns("decision_audit")
+        connection.execute(
+            f"""
+            INSERT INTO decision_audit__v3_tmp (
+                organization_id, decision_id, record_json, content_hash, created_at
+            )
+            SELECT {"COALESCE(organization_id, ?)" if has_org_col else "?"},
+                   decision_id, record_json, content_hash, created_at
+            FROM decision_audit
+            """,
+            (DEFAULT_ORG_ID,),
+        )
+
+        connection.execute("""
+            CREATE TABLE analysts__v3_tmp (
+                organization_id TEXT NOT NULL
+                    REFERENCES organizations(organization_id),
+                analyst_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                password_salt TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (organization_id, analyst_id)
+            )
+        """)
+        has_org_col = "organization_id" in self._table_columns("analysts")
+        connection.execute(
+            f"""
+            INSERT INTO analysts__v3_tmp (
+                organization_id, analyst_id, role, password_salt,
+                password_hash, enabled, created_at
+            )
+            SELECT {"COALESCE(organization_id, ?)" if has_org_col else "?"},
+                   analyst_id, role, password_salt, password_hash, enabled, created_at
+            FROM analysts
+            """,
+            (DEFAULT_ORG_ID,),
+        )
+
+        connection.execute("""
+            CREATE TABLE feedback_events__v3_tmp (
+                organization_id TEXT NOT NULL
+                    REFERENCES organizations(organization_id),
+                feedback_id TEXT NOT NULL,
+                idempotency_key TEXT NOT NULL,
+                decision_id TEXT NOT NULL,
+                event_json TEXT NOT NULL,
+                event_hash TEXT NOT NULL,
+                semantic_fingerprint TEXT NOT NULL,
+                event_outcomes_json TEXT NOT NULL,
+                supersedes_feedback_id TEXT,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (organization_id, feedback_id),
+                UNIQUE (organization_id, idempotency_key),
+                FOREIGN KEY (organization_id, decision_id)
+                    REFERENCES decision_audit(organization_id, decision_id),
+                FOREIGN KEY (organization_id, supersedes_feedback_id)
+                    REFERENCES feedback_events(organization_id, feedback_id)
+            )
+        """)
+        has_org_col = "organization_id" in self._table_columns("feedback_events")
+        connection.execute(
+            f"""
+            INSERT INTO feedback_events__v3_tmp (
+                organization_id, feedback_id, idempotency_key, decision_id,
+                event_json, event_hash, semantic_fingerprint,
+                event_outcomes_json, supersedes_feedback_id, created_at
+            )
+            SELECT {"COALESCE(organization_id, ?)" if has_org_col else "?"},
+                   feedback_id, idempotency_key, decision_id,
+                   event_json, event_hash, semantic_fingerprint,
+                   event_outcomes_json, supersedes_feedback_id, created_at
+            FROM feedback_events
+            """,
+            (DEFAULT_ORG_ID,),
+        )
+
+        connection.execute("""
+            CREATE TABLE reliability_projection__v3_tmp (
+                organization_id TEXT NOT NULL
+                    REFERENCES organizations(organization_id),
+                agent_id TEXT NOT NULL,
+                eligible_event_count INTEGER NOT NULL,
+                outcome_sum REAL NOT NULL,
+                reliability_index REAL,
+                tier TEXT NOT NULL,
+                basis TEXT NOT NULL,
+                policy_version TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (organization_id, agent_id)
+            )
+        """)
+        has_org_col = "organization_id" in self._table_columns("reliability_projection")
+        connection.execute(
+            f"""
+            INSERT INTO reliability_projection__v3_tmp (
+                organization_id, agent_id, eligible_event_count, outcome_sum,
+                reliability_index, tier, basis, policy_version, updated_at
+            )
+            SELECT {"COALESCE(organization_id, ?)" if has_org_col else "?"},
+                   agent_id, eligible_event_count, outcome_sum,
+                   reliability_index, tier, basis, policy_version, updated_at
+            FROM reliability_projection
+            """,
+            (DEFAULT_ORG_ID,),
+        )
+
+        connection.execute("""
+            CREATE TABLE reliability_update_events__v3_tmp (
+                update_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                organization_id TEXT NOT NULL
+                    REFERENCES organizations(organization_id),
+                feedback_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                previous_state_json TEXT,
+                new_state_json TEXT NOT NULL,
+                explanation TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                FOREIGN KEY (organization_id, feedback_id)
+                    REFERENCES feedback_events(organization_id, feedback_id)
+            )
+        """)
+        has_org_col = "organization_id" in self._table_columns("reliability_update_events")
+        connection.execute(
+            f"""
+            INSERT INTO reliability_update_events__v3_tmp (
+                update_id, organization_id, feedback_id, agent_id,
+                previous_state_json, new_state_json, explanation,
+                created_at, content_hash
+            )
+            SELECT update_id,
+                   {"COALESCE(organization_id, ?)" if has_org_col else "?"},
+                   feedback_id, agent_id, previous_state_json,
+                   new_state_json, explanation, created_at, content_hash
+            FROM reliability_update_events
+            """,
+            (DEFAULT_ORG_ID,),
+        )
+
+        connection.execute("""
+            CREATE TABLE review_records__v3_tmp (
+                organization_id TEXT NOT NULL
+                    REFERENCES organizations(organization_id),
+                decision_id TEXT NOT NULL,
+                review_json TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                PRIMARY KEY (organization_id, decision_id),
+                FOREIGN KEY (organization_id, decision_id)
+                    REFERENCES decision_audit(organization_id, decision_id)
+            )
+        """)
+        has_org_col = "organization_id" in self._table_columns("review_records")
+        connection.execute(
+            f"""
+            INSERT INTO review_records__v3_tmp (
+                organization_id, decision_id, review_json, content_hash
+            )
+            SELECT {"COALESCE(organization_id, ?)" if has_org_col else "?"},
+                   decision_id, review_json, content_hash
+            FROM review_records
+            """,
+            (DEFAULT_ORG_ID,),
+        )
+
+        connection.execute("""
+            CREATE TABLE review_events__v3_tmp (
+                organization_id TEXT NOT NULL
+                    REFERENCES organizations(organization_id),
+                event_id TEXT NOT NULL,
+                decision_id TEXT NOT NULL,
+                idempotency_key TEXT NOT NULL,
+                actor_id TEXT,
+                event_json TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                sequence INTEGER NOT NULL,
+                PRIMARY KEY (organization_id, event_id),
+                UNIQUE (organization_id, idempotency_key),
+                UNIQUE (organization_id, sequence),
+                FOREIGN KEY (organization_id, decision_id)
+                    REFERENCES decision_audit(organization_id, decision_id),
+                FOREIGN KEY (organization_id, actor_id)
+                    REFERENCES analysts(organization_id, analyst_id)
+            )
+        """)
+        has_org_col = "organization_id" in self._table_columns("review_events")
+        connection.execute(
+            f"""
+            INSERT INTO review_events__v3_tmp (
+                organization_id, event_id, decision_id, idempotency_key,
+                actor_id, event_json, content_hash, created_at, sequence
+            )
+            SELECT {"COALESCE(organization_id, ?)" if has_org_col else "?"},
+                   event_id, decision_id, idempotency_key,
+                   actor_id, event_json, content_hash, created_at,
+                   COALESCE(sequence, rowid)
+            FROM review_events
+            """,
+            (DEFAULT_ORG_ID,),
+        )
+
+        connection.execute("""
+            CREATE TABLE notifications__v3_tmp (
+                organization_id TEXT NOT NULL
+                    REFERENCES organizations(organization_id),
+                notification_id TEXT NOT NULL,
+                dedupe_key TEXT NOT NULL,
+                recipient_id TEXT NOT NULL,
+                decision_id TEXT NOT NULL,
+                event TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                delivery_status TEXT NOT NULL,
+                delivery_error TEXT,
+                read_at TEXT,
+                PRIMARY KEY (organization_id, notification_id),
+                UNIQUE (organization_id, dedupe_key),
+                FOREIGN KEY (organization_id, recipient_id)
+                    REFERENCES analysts(organization_id, analyst_id),
+                FOREIGN KEY (organization_id, decision_id)
+                    REFERENCES decision_audit(organization_id, decision_id)
+            )
+        """)
+        has_org_col = "organization_id" in self._table_columns("notifications")
+        connection.execute(
+            f"""
+            INSERT INTO notifications__v3_tmp (
+                organization_id, notification_id, dedupe_key, recipient_id,
+                decision_id, event, payload_json, created_at,
+                delivery_status, delivery_error, read_at
+            )
+            SELECT {"COALESCE(organization_id, ?)" if has_org_col else "?"},
+                   notification_id, dedupe_key, recipient_id,
+                   decision_id, event, payload_json, created_at,
+                   delivery_status, delivery_error, read_at
+            FROM notifications
+            """,
+            (DEFAULT_ORG_ID,),
+        )
+
+        for table_name in (
+            "notifications",
+            "review_events",
+            "review_records",
+            "reliability_update_events",
+            "reliability_projection",
+            "feedback_events",
+            "analysts",
+            "decision_audit",
+        ):
+            connection.execute(f"DROP TABLE {table_name}")
+            connection.execute(
+                f"ALTER TABLE {table_name}__v3_tmp RENAME TO {table_name}"
+            )
+
+        self._create_v3_indexes_and_triggers(connection)
+
+    @staticmethod
+    def _backfill_review_event_sequences(connection: sqlite3.Connection) -> None:
+        null_rows = connection.execute(
+            "SELECT rowid FROM review_events WHERE sequence IS NULL "
+            "ORDER BY created_at, event_id, rowid"
+        ).fetchall()
+        if not null_rows:
+            return
+        next_sequence = (
+            connection.execute(
+                "SELECT COALESCE(MAX(sequence), 0) FROM review_events "
+                "WHERE sequence IS NOT NULL"
+            ).fetchone()[0]
+            + 1
+        )
+        for row in null_rows:
+            connection.execute(
+                "UPDATE review_events SET sequence = ? WHERE rowid = ?",
+                (next_sequence, row["rowid"]),
+            )
+            next_sequence += 1
 
     def _table_columns(self, table_name: str) -> set[str]:
         rows = self._connection.execute(
@@ -303,56 +1118,218 @@ class FeedbackStore:
                 self._connection.commit()
             self._secure_sqlite_files(create=False)
 
-    def put_analyst(
+    # ------------------------------------------------------------------
+    # Organization lifecycle operations
+    # ------------------------------------------------------------------
+
+    def create_organization(
         self,
+        organization_id: str,
+        *,
+        name: str,
+        status: str = "active",
+        created_at: str | None = None,
+        updated_at: str | None = None,
+        exist_ok: bool = False,
+    ) -> dict[str, Any]:
+        org_id = _require_organization_id(organization_id)
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("organization name must be a non-empty string.")
+        cleaned_name = name.strip()
+        if status not in _VALID_ORGANIZATION_STATUSES:
+            raise ValueError(
+                f"status must be one of {sorted(_VALID_ORGANIZATION_STATUSES)}."
+            )
+        created_stamp = created_at or _utc_now_iso()
+        updated_stamp = updated_at or created_stamp
+        with self.transaction() as connection:
+            existing = connection.execute(
+                "SELECT organization_id, name, status, created_at, updated_at "
+                "FROM organizations WHERE organization_id = ?",
+                (org_id,),
+            ).fetchone()
+            if existing is not None:
+                if exist_ok:
+                    return dict(existing)
+                raise ValueError(f"Organization {org_id!r} already exists.")
+            connection.execute(
+                """
+                INSERT INTO organizations (
+                    organization_id, name, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (org_id, cleaned_name, status, created_stamp, updated_stamp),
+            )
+        org = self.get_organization(org_id)
+        assert org is not None
+        return org
+
+    def get_organization(self, organization_id: str) -> dict[str, Any] | None:
+        org_id = _require_organization_id(organization_id)
+        row = self._connection.execute(
+            "SELECT organization_id, name, status, created_at, updated_at "
+            "FROM organizations WHERE organization_id = ?",
+            (org_id,),
+        ).fetchone()
+        return None if row is None else dict(row)
+
+    def list_organizations(
+        self, *, status: str | None = None
+    ) -> tuple[dict[str, Any], ...]:
+        if status is not None:
+            if status not in _VALID_ORGANIZATION_STATUSES:
+                raise ValueError(
+                    f"status must be one of {sorted(_VALID_ORGANIZATION_STATUSES)}."
+                )
+            rows = self._connection.execute(
+                "SELECT organization_id, name, status, created_at, updated_at "
+                "FROM organizations WHERE status = ? ORDER BY organization_id",
+                (status,),
+            ).fetchall()
+        else:
+            rows = self._connection.execute(
+                "SELECT organization_id, name, status, created_at, updated_at "
+                "FROM organizations ORDER BY organization_id"
+            ).fetchall()
+        return tuple(dict(row) for row in rows)
+
+    def update_organization(
+        self,
+        organization_id: str,
+        *,
+        name: str | None = None,
+        status: str | None = None,
+        updated_at: str | None = None,
+    ) -> dict[str, Any]:
+        org_id = _require_organization_id(organization_id)
+        with self.transaction() as connection:
+            existing = connection.execute(
+                "SELECT organization_id, name, status, created_at, updated_at "
+                "FROM organizations WHERE organization_id = ?",
+                (org_id,),
+            ).fetchone()
+            if existing is None:
+                raise ValueError(f"Organization {org_id!r} does not exist.")
+            next_name = existing["name"] if name is None else name.strip()
+            if not isinstance(next_name, str) or not next_name:
+                raise ValueError("organization name must be a non-empty string.")
+            next_status = existing["status"] if status is None else status
+            if next_status not in _VALID_ORGANIZATION_STATUSES:
+                raise ValueError(
+                    f"status must be one of {sorted(_VALID_ORGANIZATION_STATUSES)}."
+                )
+            next_updated = updated_at or _utc_now_iso()
+            connection.execute(
+                """
+                UPDATE organizations
+                SET name = ?, status = ?, updated_at = ?
+                WHERE organization_id = ?
+                """,
+                (next_name, next_status, next_updated, org_id),
+            )
+        updated = self.get_organization(org_id)
+        assert updated is not None
+        return updated
+
+    # ------------------------------------------------------------------
+    # Organization-scoped analyst operations
+    # ------------------------------------------------------------------
+
+    def put_analyst_for_org(
+        self,
+        organization_id: str,
         analyst_id: str,
         role: str,
         password_salt: str,
         password_hash: str,
         created_at: str,
     ) -> None:
+        org_id = _require_organization_id(organization_id)
         with self.transaction() as connection:
             connection.execute(
-                """INSERT INTO analysts
-                    (analyst_id, role, password_salt, password_hash, enabled, created_at)
-                VALUES (?, ?, ?, ?, 1, ?)
-                ON CONFLICT(analyst_id) DO UPDATE SET
+                """INSERT INTO analysts (
+                    organization_id, analyst_id, role, password_salt,
+                    password_hash, enabled, created_at
+                ) VALUES (?, ?, ?, ?, ?, 1, ?)
+                ON CONFLICT(organization_id, analyst_id) DO UPDATE SET
                     role = excluded.role,
                     password_salt = excluded.password_salt,
                     password_hash = excluded.password_hash,
                     enabled = 1""",
-                (analyst_id, role, password_salt, password_hash, created_at),
+                (org_id, analyst_id, role, password_salt, password_hash, created_at),
             )
 
-    def get_analyst(self, analyst_id: str) -> dict[str, Any] | None:
+    def get_analyst_for_org(
+        self, organization_id: str, analyst_id: str
+    ) -> dict[str, Any] | None:
+        org_id = _require_organization_id(organization_id)
         row = self._connection.execute(
-            "SELECT analyst_id, role, password_salt, password_hash, enabled, created_at "
-            "FROM analysts WHERE analyst_id = ?",
-            (analyst_id,),
+            "SELECT organization_id, analyst_id, role, password_salt, password_hash, "
+            "enabled, created_at FROM analysts "
+            "WHERE organization_id = ? AND analyst_id = ?",
+            (org_id, analyst_id),
         ).fetchone()
         return None if row is None else dict(row)
 
-    def list_analysts(self) -> tuple[dict[str, Any], ...]:
+    def list_analysts_for_org(
+        self, organization_id: str
+    ) -> tuple[dict[str, Any], ...]:
+        org_id = _require_organization_id(organization_id)
         rows = self._connection.execute(
-            "SELECT analyst_id, role, enabled, created_at FROM analysts "
-            "WHERE enabled = 1 ORDER BY analyst_id"
+            "SELECT organization_id, analyst_id, role, enabled, created_at "
+            "FROM analysts WHERE organization_id = ? AND enabled = 1 "
+            "ORDER BY analyst_id",
+            (org_id,),
         ).fetchall()
         return tuple(dict(row) for row in rows)
 
-    def create_review(self, decision_id: str, review: dict[str, Any]) -> bool:
-        serialized = canonical_json(review)
+    def disable_analyst_for_org(
+        self, organization_id: str, analyst_id: str
+    ) -> bool:
+        org_id = _require_organization_id(organization_id)
         cursor = self._connection.execute(
-            "INSERT OR IGNORE INTO review_records "
-            "(decision_id, review_json, content_hash) VALUES (?, ?, ?)",
-            (decision_id, serialized, _digest(serialized)),
+            "UPDATE analysts SET enabled = 0 "
+            "WHERE organization_id = ? AND analyst_id = ? AND enabled = 1",
+            (org_id, analyst_id),
         )
         return cursor.rowcount == 1
 
-    def get_review(self, decision_id: str) -> dict[str, Any] | None:
+    def delete_analyst_for_org(
+        self, organization_id: str, analyst_id: str
+    ) -> bool:
+        org_id = _require_organization_id(organization_id)
+        cursor = self._connection.execute(
+            "DELETE FROM analysts WHERE organization_id = ? AND analyst_id = ?",
+            (org_id, analyst_id),
+        )
+        return cursor.rowcount == 1
+
+    # ------------------------------------------------------------------
+    # Organization-scoped review & notification operations
+    # ------------------------------------------------------------------
+
+    def create_review_for_org(
+        self, organization_id: str, decision_id: str, review: dict[str, Any]
+    ) -> bool:
+        org_id = _require_organization_id(organization_id)
+        _assert_payload_org_alignment(review, org_id, "Review")
+        serialized = canonical_json(review)
+        cursor = self._connection.execute(
+            "INSERT INTO review_records "
+            "(organization_id, decision_id, review_json, content_hash) "
+            "VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
+            (org_id, decision_id, serialized, _digest(serialized)),
+        )
+        return cursor.rowcount == 1
+
+    def get_review_for_org(
+        self, organization_id: str, decision_id: str
+    ) -> dict[str, Any] | None:
+        org_id = _require_organization_id(organization_id)
         row = self._connection.execute(
             "SELECT review_json, content_hash FROM review_records "
-            "WHERE decision_id = ?",
-            (decision_id,),
+            "WHERE organization_id = ? AND decision_id = ?",
+            (org_id, decision_id),
         ).fetchone()
         if row is None:
             return None
@@ -360,49 +1337,80 @@ class FeedbackStore:
             raise ValueError(f"Review integrity check failed for {decision_id}.")
         return json.loads(row["review_json"])
 
-    def update_review(self, decision_id: str, review: dict[str, Any]) -> None:
+    def update_review_for_org(
+        self, organization_id: str, decision_id: str, review: dict[str, Any]
+    ) -> None:
+        org_id = _require_organization_id(organization_id)
+        _assert_payload_org_alignment(review, org_id, "Review")
         serialized = canonical_json(review)
         cursor = self._connection.execute(
             "UPDATE review_records SET review_json = ?, content_hash = ? "
-            "WHERE decision_id = ?",
-            (serialized, _digest(serialized), decision_id),
+            "WHERE organization_id = ? AND decision_id = ?",
+            (serialized, _digest(serialized), org_id, decision_id),
         )
         if cursor.rowcount != 1:
-            raise ValueError(f"Review for {decision_id} does not exist.")
+            raise ValueError(
+                f"Review for {decision_id} does not exist in organization {org_id!r}."
+            )
 
-    def list_reviews(self) -> tuple[dict[str, Any], ...]:
+    def list_reviews_for_org(
+        self, organization_id: str
+    ) -> tuple[dict[str, Any], ...]:
+        org_id = _require_organization_id(organization_id)
         rows = self._connection.execute(
-            "SELECT decision_id FROM review_records ORDER BY decision_id"
+            "SELECT decision_id FROM review_records "
+            "WHERE organization_id = ? ORDER BY decision_id",
+            (org_id,),
         ).fetchall()
         return tuple(
             review for row in rows
-            if (review := self.get_review(row["decision_id"])) is not None
+            if (review := self.get_review_for_org(org_id, row["decision_id"])) is not None
         )
 
-    def append_review_event(self, event: dict[str, Any]) -> bool:
+    def append_review_event_for_org(
+        self, organization_id: str, event: dict[str, Any]
+    ) -> bool:
+        org_id = _require_organization_id(organization_id)
+        _assert_payload_org_alignment(event, org_id, "Review event")
+        event_copy = dict(event)
         sequence = self._connection.execute(
-            "SELECT COALESCE(MAX(sequence), 0) + 1 FROM review_events"
+            "SELECT COALESCE(MAX(sequence), 0) + 1 FROM review_events "
+            "WHERE organization_id = ?",
+            (org_id,),
         ).fetchone()[0]
-        event["sequence"] = sequence
-        serialized = canonical_json(event)
+        event_copy["sequence"] = sequence
+        serialized = canonical_json(event_copy)
         cursor = self._connection.execute(
-            """INSERT OR IGNORE INTO review_events
-                (event_id, decision_id, idempotency_key, actor_id,
-                  event_json, content_hash, created_at, sequence)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            """INSERT INTO review_events
+                (organization_id, event_id, decision_id, idempotency_key,
+                 actor_id, event_json, content_hash, created_at, sequence)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT DO NOTHING""",
             (
-                event["event_id"], event["decision_id"],
-                event["idempotency_key"], event["actor_id"], serialized,
-                _digest(serialized), event["created_at"], sequence,
+                org_id,
+                event_copy["event_id"],
+                event_copy["decision_id"],
+                event_copy["idempotency_key"],
+                event_copy["actor_id"],
+                serialized,
+                _digest(serialized),
+                event_copy["created_at"],
+                sequence,
             ),
         )
-        return cursor.rowcount == 1
+        if cursor.rowcount == 1:
+            event["sequence"] = sequence
+            return True
+        return False
 
-    def find_review_event(self, idempotency_key: str) -> dict[str, Any] | None:
+    def find_review_event_for_org(
+        self, organization_id: str, idempotency_key: str
+    ) -> dict[str, Any] | None:
+        org_id = _require_organization_id(organization_id)
         row = self._connection.execute(
             "SELECT event_json, content_hash FROM review_events "
-            "WHERE idempotency_key = ?",
-            (idempotency_key,),
+            "WHERE organization_id = ? AND idempotency_key = ?",
+            (org_id, idempotency_key),
         ).fetchone()
         if row is None:
             return None
@@ -410,11 +1418,14 @@ class FeedbackStore:
             raise ValueError("Review event integrity verification failed.")
         return json.loads(row["event_json"])
 
-    def list_review_events(self, decision_id: str) -> tuple[dict[str, Any], ...]:
+    def list_review_events_for_org(
+        self, organization_id: str, decision_id: str
+    ) -> tuple[dict[str, Any], ...]:
+        org_id = _require_organization_id(organization_id)
         rows = self._connection.execute(
             "SELECT event_json, content_hash FROM review_events "
-            "WHERE decision_id = ? ORDER BY sequence",
-            (decision_id,),
+            "WHERE organization_id = ? AND decision_id = ? ORDER BY sequence",
+            (org_id, decision_id),
         ).fetchall()
         events = []
         for row in rows:
@@ -423,29 +1434,45 @@ class FeedbackStore:
             events.append(json.loads(row["event_json"]))
         return tuple(events)
 
-    def add_notification(self, notification: dict[str, Any]) -> bool:
+    def add_notification_for_org(
+        self, organization_id: str, notification: dict[str, Any]
+    ) -> bool:
+        org_id = _require_organization_id(organization_id)
+        _assert_payload_org_alignment(notification, org_id, "Notification")
         cursor = self._connection.execute(
-            """INSERT OR IGNORE INTO notifications
-                (notification_id, dedupe_key, recipient_id, decision_id,
-                 event, payload_json, created_at, delivery_status, delivery_error)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            """INSERT INTO notifications
+                (organization_id, notification_id, dedupe_key, recipient_id,
+                 decision_id, event, payload_json, created_at, delivery_status,
+                 delivery_error)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT DO NOTHING""",
             (
-                notification["notification_id"], notification["dedupe_key"],
-                notification["recipient_id"], notification["decision_id"],
-                notification["event"], canonical_json(notification["payload"]),
-                notification["created_at"], notification["delivery_status"],
+                org_id,
+                notification["notification_id"],
+                notification["dedupe_key"],
+                notification["recipient_id"],
+                notification["decision_id"],
+                notification["event"],
+                canonical_json(notification["payload"]),
+                notification["created_at"],
+                notification["delivery_status"],
                 notification.get("delivery_error"),
             ),
         )
         return cursor.rowcount == 1
 
-    def list_notifications(self, recipient_id: str) -> tuple[dict[str, Any], ...]:
+    def list_notifications_for_org(
+        self, organization_id: str, recipient_id: str
+    ) -> tuple[dict[str, Any], ...]:
+        org_id = _require_organization_id(organization_id)
         rows = self._connection.execute(
-            "SELECT * FROM notifications WHERE recipient_id = ? "
+            "SELECT * FROM notifications "
+            "WHERE organization_id = ? AND recipient_id = ? "
             "ORDER BY created_at DESC, notification_id DESC",
-            (recipient_id,),
+            (org_id, recipient_id),
         ).fetchall()
         return tuple({
+            "organization_id": row["organization_id"],
             "notification_id": row["notification_id"],
             "recipient_id": row["recipient_id"],
             "decision_id": row["decision_id"],
@@ -457,27 +1484,46 @@ class FeedbackStore:
             "read_at": row["read_at"],
         } for row in rows)
 
-    def mark_notification_read(
-        self, notification_id: str, recipient_id: str, read_at: str
+    def mark_notification_read_for_org(
+        self,
+        organization_id: str,
+        notification_id: str,
+        recipient_id: str,
+        read_at: str,
     ) -> bool:
+        org_id = _require_organization_id(organization_id)
         cursor = self._connection.execute(
             "UPDATE notifications SET read_at = COALESCE(read_at, ?) "
-            "WHERE notification_id = ? AND recipient_id = ?",
-            (read_at, notification_id, recipient_id),
+            "WHERE organization_id = ? AND notification_id = ? AND recipient_id = ?",
+            (read_at, org_id, notification_id, recipient_id),
         )
         return cursor.rowcount == 1
 
-    def close(self) -> None:
-        self._connection.close()
+    def delete_notification_for_org(
+        self, organization_id: str, notification_id: str
+    ) -> bool:
+        org_id = _require_organization_id(organization_id)
+        cursor = self._connection.execute(
+            "DELETE FROM notifications WHERE organization_id = ? AND notification_id = ?",
+            (org_id, notification_id),
+        )
+        return cursor.rowcount == 1
 
-    def record_decision(self, record: DecisionAuditRecord) -> bool:
+    # ------------------------------------------------------------------
+    # Organization-scoped decision, feedback & reliability operations
+    # ------------------------------------------------------------------
+
+    def record_decision_for_org(
+        self, organization_id: str, record: DecisionAuditRecord
+    ) -> bool:
+        org_id = _require_organization_id(organization_id)
         serialized = canonical_json(record.to_dict())
         content_hash = _digest(serialized)
         with self.transaction() as connection:
             existing = connection.execute(
                 "SELECT record_json, content_hash FROM decision_audit "
-                "WHERE decision_id = ?",
-                (record.decision_id,),
+                "WHERE organization_id = ? AND decision_id = ?",
+                (org_id, record.decision_id),
             ).fetchone()
             if existing is not None:
                 if _digest(existing["record_json"]) != existing["content_hash"]:
@@ -494,10 +1540,11 @@ class FeedbackStore:
             connection.execute(
                 """
                 INSERT INTO decision_audit
-                    (decision_id, record_json, content_hash, created_at)
-                VALUES (?, ?, ?, ?)
+                    (organization_id, decision_id, record_json, content_hash, created_at)
+                VALUES (?, ?, ?, ?, ?)
                 """,
                 (
+                    org_id,
                     record.decision_id,
                     serialized,
                     content_hash,
@@ -506,11 +1553,14 @@ class FeedbackStore:
             )
         return True
 
-    def get_decision(self, decision_id: str) -> DecisionAuditRecord | None:
+    def get_decision_for_org(
+        self, organization_id: str, decision_id: str
+    ) -> DecisionAuditRecord | None:
+        org_id = _require_organization_id(organization_id)
         row = self._connection.execute(
             "SELECT record_json, content_hash FROM decision_audit "
-            "WHERE decision_id = ?",
-            (decision_id,),
+            "WHERE organization_id = ? AND decision_id = ?",
+            (org_id, decision_id),
         ).fetchone()
         if row is None:
             return None
@@ -518,40 +1568,45 @@ class FeedbackStore:
             raise ValueError(f"Decision audit integrity check failed for {decision_id}.")
         return DecisionAuditRecord.from_dict(json.loads(row["record_json"]))
 
-    def list_decisions(
-        self, *, limit: int = 100, offset: int = 0
+    def list_decisions_for_org(
+        self, organization_id: str, *, limit: int = 100, offset: int = 0
     ) -> tuple[tuple[DecisionAuditRecord, ...], int]:
+        org_id = _require_organization_id(organization_id)
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
             raise ValueError("limit must be a positive integer.")
         if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
             raise ValueError("offset must be a non-negative integer.")
         total = self._connection.execute(
-            "SELECT COUNT(*) FROM decision_audit"
+            "SELECT COUNT(*) FROM decision_audit WHERE organization_id = ?",
+            (org_id,),
         ).fetchone()[0]
         rows = self._connection.execute(
-            "SELECT decision_id FROM decision_audit "
+            "SELECT decision_id FROM decision_audit WHERE organization_id = ? "
             "ORDER BY created_at DESC, decision_id LIMIT ? OFFSET ?",
-            (limit, offset),
+            (org_id, limit, offset),
         ).fetchall()
         records = tuple(
             record
             for row in rows
-            if (record := self.get_decision(row["decision_id"])) is not None
+            if (record := self.get_decision_for_org(org_id, row["decision_id"]))
+            is not None
         )
         return records, total
 
-    def find_decisions_by_investigation(
-        self, investigation_id: str
+    def find_decisions_by_investigation_for_org(
+        self, organization_id: str, investigation_id: str
     ) -> tuple[DecisionAuditRecord, ...]:
+        org_id = _require_organization_id(organization_id)
         if not isinstance(investigation_id, str) or not investigation_id.strip():
             raise ValueError("investigation_id must be a non-empty string.")
         decision_ids = self._connection.execute(
-            "SELECT decision_id FROM decision_audit "
-            "ORDER BY created_at DESC, decision_id"
+            "SELECT decision_id FROM decision_audit WHERE organization_id = ? "
+            "ORDER BY created_at DESC, decision_id",
+            (org_id,),
         ).fetchall()
         matches = []
         for row in decision_ids:
-            record = self.get_decision(row["decision_id"])
+            record = self.get_decision_for_org(org_id, row["decision_id"])
             if (
                 record is not None
                 and record.context.investigation_id == investigation_id
@@ -559,21 +1614,27 @@ class FeedbackStore:
                 matches.append(record)
         return tuple(matches)
 
-    def find_feedback_by_idempotency(
-        self, idempotency_key: str
+    def find_feedback_by_idempotency_for_org(
+        self, organization_id: str, idempotency_key: str
     ) -> sqlite3.Row | None:
+        org_id = _require_organization_id(organization_id)
         row = self._connection.execute(
-            "SELECT * FROM feedback_events WHERE idempotency_key = ?",
-            (idempotency_key,),
+            "SELECT * FROM feedback_events "
+            "WHERE organization_id = ? AND idempotency_key = ?",
+            (org_id, idempotency_key),
         ).fetchone()
         if row is not None:
             self._verify_feedback_row(row)
         return row
 
-    def find_feedback(self, feedback_id: str) -> sqlite3.Row | None:
+    def find_feedback_for_org(
+        self, organization_id: str, feedback_id: str
+    ) -> sqlite3.Row | None:
+        org_id = _require_organization_id(organization_id)
         row = self._connection.execute(
-            "SELECT * FROM feedback_events WHERE feedback_id = ?",
-            (feedback_id,),
+            "SELECT * FROM feedback_events "
+            "WHERE organization_id = ? AND feedback_id = ?",
+            (org_id, feedback_id),
         ).fetchone()
         if row is not None:
             self._verify_feedback_row(row)
@@ -598,31 +1659,37 @@ class FeedbackStore:
                 f"Feedback audit integrity check failed for {row['feedback_id']}."
             )
 
-    def has_correction(self, feedback_id: str) -> bool:
+    def has_correction_for_org(
+        self, organization_id: str, feedback_id: str
+    ) -> bool:
+        org_id = _require_organization_id(organization_id)
         row = self._connection.execute(
             "SELECT 1 FROM feedback_events "
-            "WHERE supersedes_feedback_id = ? LIMIT 1",
-            (feedback_id,),
+            "WHERE organization_id = ? AND supersedes_feedback_id = ? LIMIT 1",
+            (org_id, feedback_id),
         ).fetchone()
         return row is not None
 
-    def insert_feedback(
+    def insert_feedback_for_org(
         self,
+        organization_id: str,
         event: AnalystFeedbackEvent,
         event_outcomes: dict[str, dict[str, Any]],
     ) -> None:
+        org_id = _require_organization_id(organization_id)
         serialized = canonical_json(event.to_dict())
         fingerprint = _digest(canonical_json(event.fingerprint_payload()))
         outcomes_json = canonical_json(event_outcomes)
         self._connection.execute(
             """
             INSERT INTO feedback_events (
-                feedback_id, idempotency_key, decision_id, event_json,
-                event_hash, semantic_fingerprint, event_outcomes_json,
-                supersedes_feedback_id, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                organization_id, feedback_id, idempotency_key, decision_id,
+                event_json, event_hash, semantic_fingerprint,
+                event_outcomes_json, supersedes_feedback_id, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
+                org_id,
                 event.feedback_id,
                 event.idempotency_key,
                 event.decision_id,
@@ -643,29 +1710,38 @@ class FeedbackStore:
             ),
         )
 
-    def feedback_rows(self, decision_id: str | None = None) -> tuple[sqlite3.Row, ...]:
+    def feedback_rows_for_org(
+        self, organization_id: str, decision_id: str | None = None
+    ) -> tuple[sqlite3.Row, ...]:
+        org_id = _require_organization_id(organization_id)
         if decision_id is None:
             rows = self._connection.execute(
-                "SELECT * FROM feedback_events ORDER BY created_at, rowid"
+                "SELECT * FROM feedback_events WHERE organization_id = ? "
+                "ORDER BY created_at, rowid",
+                (org_id,),
             ).fetchall()
         else:
             rows = self._connection.execute(
-                "SELECT * FROM feedback_events WHERE decision_id = ? "
+                "SELECT * FROM feedback_events "
+                "WHERE organization_id = ? AND decision_id = ? "
                 "ORDER BY created_at, rowid",
-                (decision_id,),
+                (org_id, decision_id),
             ).fetchall()
         for row in rows:
             self._verify_feedback_row(row)
         return tuple(rows)
 
-    def set_projection(self, state: ReliabilityState) -> None:
+    def set_projection_for_org(
+        self, organization_id: str, state: ReliabilityState
+    ) -> None:
+        org_id = _require_organization_id(organization_id)
         self._connection.execute(
             """
             INSERT INTO reliability_projection (
-                agent_id, eligible_event_count, outcome_sum,
+                organization_id, agent_id, eligible_event_count, outcome_sum,
                 reliability_index, tier, basis, policy_version, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(agent_id) DO UPDATE SET
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(organization_id, agent_id) DO UPDATE SET
                 eligible_event_count = excluded.eligible_event_count,
                 outcome_sum = excluded.outcome_sum,
                 reliability_index = excluded.reliability_index,
@@ -675,6 +1751,7 @@ class FeedbackStore:
                 updated_at = excluded.updated_at
             """,
             (
+                org_id,
                 state.agent_id,
                 state.eligible_event_count,
                 state.outcome_sum,
@@ -686,15 +1763,33 @@ class FeedbackStore:
             ),
         )
 
-    def get_projection(self, agent_id: str) -> ReliabilityState | None:
+    def get_projection_for_org(
+        self, organization_id: str, agent_id: str
+    ) -> ReliabilityState | None:
+        org_id = _require_organization_id(organization_id)
         row = self._connection.execute(
-            "SELECT * FROM reliability_projection WHERE agent_id = ?",
-            (agent_id,),
+            "SELECT * FROM reliability_projection "
+            "WHERE organization_id = ? AND agent_id = ?",
+            (org_id, agent_id),
         ).fetchone()
         if row is None:
             return None
+        return self._row_to_reliability_state(row)
+
+    def list_projections_for_org(
+        self, organization_id: str
+    ) -> tuple[ReliabilityState, ...]:
+        org_id = _require_organization_id(organization_id)
+        rows = self._connection.execute(
+            "SELECT * FROM reliability_projection "
+            "WHERE organization_id = ? ORDER BY agent_id",
+            (org_id,),
+        ).fetchall()
+        return tuple(self._row_to_reliability_state(row) for row in rows)
+
+    @staticmethod
+    def _row_to_reliability_state(row: sqlite3.Row) -> ReliabilityState:
         from agents.decision_intelligence import ReliabilityTier
-        from datetime import datetime
 
         return ReliabilityState(
             agent_id=row["agent_id"],
@@ -707,8 +1802,9 @@ class FeedbackStore:
             updated_at=datetime.fromisoformat(row["updated_at"]),
         )
 
-    def record_reliability_update(
+    def record_reliability_update_for_org(
         self,
+        organization_id: str,
         *,
         feedback_id: str,
         agent_id: str,
@@ -717,6 +1813,7 @@ class FeedbackStore:
         explanation: str,
         created_at: str,
     ) -> None:
+        org_id = _require_organization_id(organization_id)
         previous_json = (
             None if previous_state is None else canonical_json(previous_state)
         )
@@ -732,11 +1829,12 @@ class FeedbackStore:
         self._connection.execute(
             """
             INSERT INTO reliability_update_events (
-                feedback_id, agent_id, previous_state_json,
+                organization_id, feedback_id, agent_id, previous_state_json,
                 new_state_json, explanation, created_at, content_hash
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
+                org_id,
                 feedback_id,
                 agent_id,
                 previous_json,
@@ -747,16 +1845,19 @@ class FeedbackStore:
             ),
         )
 
-    def list_reliability_updates(self, agent_id: str) -> tuple[dict[str, Any], ...]:
+    def list_reliability_updates_for_org(
+        self, organization_id: str, agent_id: str
+    ) -> tuple[dict[str, Any], ...]:
+        org_id = _require_organization_id(organization_id)
         rows = self._connection.execute(
             """
-            SELECT feedback_id, agent_id, previous_state_json,
+            SELECT organization_id, feedback_id, agent_id, previous_state_json,
                    new_state_json, explanation, created_at, content_hash
             FROM reliability_update_events
-            WHERE agent_id = ?
+            WHERE organization_id = ? AND agent_id = ?
             ORDER BY update_id
             """,
-            (agent_id,),
+            (org_id, agent_id),
         ).fetchall()
         for row in rows:
             previous_state = (
@@ -779,6 +1880,7 @@ class FeedbackStore:
                 )
         return tuple(
             {
+                "organization_id": row["organization_id"],
                 "feedback_id": row["feedback_id"],
                 "agent_id": row["agent_id"],
                 "previous_state": (
@@ -792,9 +1894,10 @@ class FeedbackStore:
             for row in rows
         )
 
-    def list_feedback_events(
-        self, decision_id: str
+    def list_feedback_events_for_org(
+        self, organization_id: str, decision_id: str
     ) -> tuple[dict[str, Any], ...]:
+        org_id = _require_organization_id(organization_id)
         rows = self._connection.execute(
             """
             SELECT child.feedback_id, child.event_json,
@@ -806,11 +1909,12 @@ class FeedbackStore:
                    child.semantic_fingerprint
             FROM feedback_events AS child
             LEFT JOIN feedback_events AS parent
-              ON parent.supersedes_feedback_id = child.feedback_id
-            WHERE child.decision_id = ?
+              ON parent.organization_id = child.organization_id
+             AND parent.supersedes_feedback_id = child.feedback_id
+            WHERE child.organization_id = ? AND child.decision_id = ?
             ORDER BY child.created_at, child.rowid
             """,
-            (decision_id,),
+            (org_id, decision_id),
         ).fetchall()
         result = []
         for row in rows:
@@ -838,6 +1942,150 @@ class FeedbackStore:
                 }
             )
         return tuple(result)
+
+    # ------------------------------------------------------------------
+    # Explicit compatibility wrappers scoped strictly to compatibility_organization_id
+    # (never query across all organizations; raise ValueError when disabled)
+    # ------------------------------------------------------------------
+
+    def put_analyst(
+        self,
+        analyst_id: str,
+        role: str,
+        password_salt: str,
+        password_hash: str,
+        created_at: str,
+    ) -> None:
+        self.put_analyst_for_org(
+            self._legacy_org_id(),
+            analyst_id,
+            role,
+            password_salt,
+            password_hash,
+            created_at,
+        )
+
+    def get_analyst(self, analyst_id: str) -> dict[str, Any] | None:
+        return self.get_analyst_for_org(self._legacy_org_id(), analyst_id)
+
+    def list_analysts(self) -> tuple[dict[str, Any], ...]:
+        return self.list_analysts_for_org(self._legacy_org_id())
+
+    def create_review(self, decision_id: str, review: dict[str, Any]) -> bool:
+        return self.create_review_for_org(
+            self._legacy_org_id(), decision_id, review
+        )
+
+    def get_review(self, decision_id: str) -> dict[str, Any] | None:
+        return self.get_review_for_org(self._legacy_org_id(), decision_id)
+
+    def update_review(self, decision_id: str, review: dict[str, Any]) -> None:
+        self.update_review_for_org(self._legacy_org_id(), decision_id, review)
+
+    def list_reviews(self) -> tuple[dict[str, Any], ...]:
+        return self.list_reviews_for_org(self._legacy_org_id())
+
+    def append_review_event(self, event: dict[str, Any]) -> bool:
+        return self.append_review_event_for_org(self._legacy_org_id(), event)
+
+    def find_review_event(self, idempotency_key: str) -> dict[str, Any] | None:
+        return self.find_review_event_for_org(self._legacy_org_id(), idempotency_key)
+
+    def list_review_events(self, decision_id: str) -> tuple[dict[str, Any], ...]:
+        return self.list_review_events_for_org(self._legacy_org_id(), decision_id)
+
+    def add_notification(self, notification: dict[str, Any]) -> bool:
+        return self.add_notification_for_org(self._legacy_org_id(), notification)
+
+    def list_notifications(self, recipient_id: str) -> tuple[dict[str, Any], ...]:
+        return self.list_notifications_for_org(self._legacy_org_id(), recipient_id)
+
+    def mark_notification_read(
+        self, notification_id: str, recipient_id: str, read_at: str
+    ) -> bool:
+        return self.mark_notification_read_for_org(
+            self._legacy_org_id(), notification_id, recipient_id, read_at
+        )
+
+    def close(self) -> None:
+        self._connection.close()
+
+    def record_decision(self, record: DecisionAuditRecord) -> bool:
+        return self.record_decision_for_org(self._legacy_org_id(), record)
+
+    def get_decision(self, decision_id: str) -> DecisionAuditRecord | None:
+        return self.get_decision_for_org(self._legacy_org_id(), decision_id)
+
+    def list_decisions(
+        self, *, limit: int = 100, offset: int = 0
+    ) -> tuple[tuple[DecisionAuditRecord, ...], int]:
+        return self.list_decisions_for_org(
+            self._legacy_org_id(), limit=limit, offset=offset
+        )
+
+    def find_decisions_by_investigation(
+        self, investigation_id: str
+    ) -> tuple[DecisionAuditRecord, ...]:
+        return self.find_decisions_by_investigation_for_org(
+            self._legacy_org_id(), investigation_id
+        )
+
+    def find_feedback_by_idempotency(
+        self, idempotency_key: str
+    ) -> sqlite3.Row | None:
+        return self.find_feedback_by_idempotency_for_org(
+            self._legacy_org_id(), idempotency_key
+        )
+
+    def find_feedback(self, feedback_id: str) -> sqlite3.Row | None:
+        return self.find_feedback_for_org(self._legacy_org_id(), feedback_id)
+
+    def has_correction(self, feedback_id: str) -> bool:
+        return self.has_correction_for_org(self._legacy_org_id(), feedback_id)
+
+    def insert_feedback(
+        self,
+        event: AnalystFeedbackEvent,
+        event_outcomes: dict[str, dict[str, Any]],
+    ) -> None:
+        self.insert_feedback_for_org(self._legacy_org_id(), event, event_outcomes)
+
+    def feedback_rows(self, decision_id: str | None = None) -> tuple[sqlite3.Row, ...]:
+        return self.feedback_rows_for_org(self._legacy_org_id(), decision_id)
+
+    def set_projection(self, state: ReliabilityState) -> None:
+        self.set_projection_for_org(self._legacy_org_id(), state)
+
+    def get_projection(self, agent_id: str) -> ReliabilityState | None:
+        return self.get_projection_for_org(self._legacy_org_id(), agent_id)
+
+    def record_reliability_update(
+        self,
+        *,
+        feedback_id: str,
+        agent_id: str,
+        previous_state: dict[str, Any] | None,
+        new_state: dict[str, Any],
+        explanation: str,
+        created_at: str,
+    ) -> None:
+        self.record_reliability_update_for_org(
+            self._legacy_org_id(),
+            feedback_id=feedback_id,
+            agent_id=agent_id,
+            previous_state=previous_state,
+            new_state=new_state,
+            explanation=explanation,
+            created_at=created_at,
+        )
+
+    def list_reliability_updates(self, agent_id: str) -> tuple[dict[str, Any], ...]:
+        return self.list_reliability_updates_for_org(self._legacy_org_id(), agent_id)
+
+    def list_feedback_events(
+        self, decision_id: str
+    ) -> tuple[dict[str, Any], ...]:
+        return self.list_feedback_events_for_org(self._legacy_org_id(), decision_id)
 
     @property
     def agent_ids(self) -> tuple[str, ...]:
