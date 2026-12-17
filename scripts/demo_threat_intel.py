@@ -4,8 +4,10 @@ import json
 import argparse
 import csv
 from collections.abc import Mapping
+import math
 import numbers
 import os
+import re
 import sys
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
@@ -20,7 +22,11 @@ from retrieval_artifacts import (
     ArtifactError,
     DOCS_PATH as SHARED_DOCS_PATH,
     MODEL_NAME,
+    NORMALIZE_EMBEDDINGS,
+    _l2_normalize_matrix,
     build_or_reuse_index,
+    validate_corpus_documents,
+    validate_embeddings,
 )
 from agents.cve_enrichment import match_cve_candidates
 from decision.contracts import (
@@ -91,20 +97,76 @@ def load_mitre_documents():
             f"MITRE documents could not be loaded: {error}",
         ) from error
 
-    if not isinstance(documents, list) or not documents:
-        raise RetrievalArtifactError(
-            "The MITRE document collection is empty or malformed.",
+    try:
+        return validate_corpus_documents(documents)
+    except ArtifactError as error:
+        raise RetrievalArtifactError(str(error)) from error
+
+
+def _embedding_runtime_options():
+    options = {}
+    device = os.environ.get("TRUSTSOC_EMBEDDING_DEVICE", "").strip()
+    if device:
+        options["device"] = device
+    cache_dir = os.environ.get("TRUSTSOC_EMBEDDING_CACHE_DIR", "").strip()
+    if cache_dir:
+        options["cache_folder"] = cache_dir
+    offline_raw = os.environ.get("TRUSTSOC_EMBEDDING_OFFLINE", "").strip().lower()
+    if offline_raw in {"1", "true", "yes", "on"}:
+        options["local_files_only"] = True
+    return options
+
+
+def create_embedding_model(model_name=MODEL_NAME):
+    options = _embedding_runtime_options()
+    try:
+        model = (
+            SentenceTransformer(model_name, **options)
+            if options
+            else SentenceTransformer(model_name)
         )
+    except (ImportError, OSError, RuntimeError, ValueError, TypeError) as error:
+        raise RetrievalModelError(
+            f"Failed to initialize embedding model {model_name!r}: {error}"
+        ) from error
 
-    return documents
-
+    if hasattr(model, "get_sentence_embedding_dimension") and callable(
+        model.get_sentence_embedding_dimension
+    ):
+        dim = model.get_sentence_embedding_dimension()
+        if not isinstance(dim, int) or isinstance(dim, bool) or dim <= 0:
+            raise RetrievalModelError(
+                f"Embedding model returned invalid dimension: {dim!r}"
+            )
+    return model
 
 
 def build_mitre_index(documents, model):
     if model is None or not hasattr(model, "encode"):
         raise RetrievalModelError("Embedding model is unavailable for index initialization.")
     try:
-        return build_or_reuse_index(faiss, documents, model, MODEL_NAME)
+        validate_corpus_documents(documents)
+        index = build_or_reuse_index(
+            faiss,
+            documents,
+            model,
+            MODEL_NAME,
+            normalize_embeddings=NORMALIZE_EMBEDDINGS,
+        )
+        if hasattr(model, "get_sentence_embedding_dimension") and callable(
+            model.get_sentence_embedding_dimension
+        ):
+            model_dim = model.get_sentence_embedding_dimension()
+            if (
+                isinstance(model_dim, int)
+                and not isinstance(model_dim, bool)
+                and isinstance(getattr(index, "d", None), int)
+                and index.d != model_dim
+            ):
+                raise RetrievalArtifactError(
+                    f"FAISS index dimension {index.d} does not match model dimension {model_dim}."
+                )
+        return index
     except ArtifactError as error:
         raise RetrievalArtifactError(str(error)) from error
     except (OSError, RuntimeError, ValueError) as error:
@@ -114,37 +176,160 @@ def build_mitre_index(documents, model):
         ) from error
 
 
-def retrieve_mitre_evidence(query, documents, model, index, top_k=5):
-    if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1:
-        raise ValueError("top_k must be at least 1.")
-    if not isinstance(documents, list) or not documents:
-        raise RetrievalArtifactError(
-            "MITRE document corpus is missing or empty.",
-            public_message="Threat intelligence knowledge-base corpus is unavailable.",
-        )
-    if model is None or not hasattr(model, "encode"):
-        raise RetrievalModelError()
-    if index is None or not hasattr(index, "search"):
-        raise RetrievalIndexError(
-            "Retrieval index is unavailable.",
-            public_message="Threat intelligence retrieval index is unavailable.",
+_QUERY_STOPWORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "att", "be", "by", "ck", "find",
+    "for", "from", "in", "into", "is", "it", "mitre", "of", "on", "or",
+    "other", "over", "related", "such", "system", "technique", "techniques",
+    "that", "the", "this", "through", "to", "using", "with",
+})
+
+_BEHAVIOR_QUERY_EXPANSIONS = (
+    (
+        ("lateral movement", "remote service", "remote services", "ssh", "rdp", "smb", "winrm", "telnet"),
+        "remote login interactive remote access valid accounts session telnet VNC RDP SMB SSH",
+    ),
+    (
+        ("automatically transferring", "automated exfiltration", "automated transfer", "exfiltrat"),
+        "automated processing transfer gathered collected data exfiltration channel",
+    ),
+    (
+        ("discovering other computers", "discovering systems", "remote system", "network hosts", "computers and systems"),
+        "remote system discovery listing systems IP address hostname logical identifier network",
+    ),
+    (
+        ("scheduled task", "scheduled job", "schtasks", "crontab", "cron job", "task scheduler"),
+        "scheduled task job scheduler recurring execution startup persistence schtasks cron",
+    ),
+)
+
+
+def expand_retrieval_query(query):
+    """Apply conservative behavior-oriented expansion without injecting attack verdicts."""
+    if not isinstance(query, str) or not query.strip():
+        return ""
+    lowered = query.casefold()
+    additions = []
+    for triggers, expansion in _BEHAVIOR_QUERY_EXPANSIONS:
+        if any(trigger in lowered for trigger in triggers):
+            additions.append(expansion)
+    if not additions:
+        return query
+    return f"{query}\nBehavior concepts: {'; '.join(additions)}"
+
+
+def _tokenize_for_rerank(text):
+    tokens = [
+        tok for tok in re.findall(r"[a-z0-9]{2,}", str(text or "").casefold())
+        if tok not in _QUERY_STOPWORDS
+    ]
+    bigrams = [f"{tokens[i]} {tokens[i + 1]}" for i in range(len(tokens) - 1)]
+    return set(tokens), set(bigrams)
+
+
+def _rerank_mitre_candidates(query, candidates):
+    """Combine normalized vector similarity with lightweight lexical alignment."""
+    if len(candidates) <= 1:
+        return candidates
+    q_tokens, q_bigrams = _tokenize_for_rerank(query)
+    if not q_tokens:
+        return candidates
+
+    scored = []
+    any_lexical_hit = False
+    for index_pos, item in enumerate(candidates):
+        name = str(item.get("name", ""))
+        description = str(item.get("description", ""))
+        tactics_text = " ".join(str(t) for t in (item.get("tactics") or ()))
+        platforms_text = " ".join(str(p) for p in (item.get("platforms") or ()))
+
+        name_tokens, name_bigrams = _tokenize_for_rerank(name)
+        body_tokens, body_bigrams = _tokenize_for_rerank(
+            f"{description} {tactics_text} {platforms_text}"
         )
 
-    try:
-        query_embedding = model.encode(
-            [query],
-            convert_to_numpy=True
+        token_union = name_tokens | body_tokens
+        token_recall = (len(q_tokens & token_union) / len(q_tokens)) if q_tokens else 0.0
+        name_token_hit = (
+            (len(q_tokens & name_tokens) / len(name_tokens))
+            if name_tokens
+            else 0.0
         )
-        query_embedding = np.asarray(query_embedding, dtype="float32")
-    except RetrievalServiceError:
-        raise
-    except (RuntimeError, OSError, ValueError) as error:
-        raise RetrievalEmbeddingError(f"Query encoding failed: {error}") from error
+        bigram_overlap = (
+            (len(q_bigrams & (name_bigrams | body_bigrams)) / len(q_bigrams))
+            if q_bigrams
+            else 0.0
+        )
+        name_phrase_bonus = 0.25 if (q_bigrams & name_bigrams) else 0.0
+        lexical_score = min(
+            1.0,
+            (0.45 * token_recall)
+            + (0.35 * name_token_hit)
+            + (0.20 * bigram_overlap)
+            + name_phrase_bonus,
+        )
+        if lexical_score > 0.0:
+            any_lexical_hit = True
 
+        distance = float(item.get("distance", 0.0))
+        semantic_sim = max(0.0, 1.0 - (distance / 2.0))
+        hybrid_score = (0.72 * semantic_sim) + (0.28 * lexical_score)
+        scored.append((hybrid_score, -distance, -index_pos, item))
+
+    if not any_lexical_hit:
+        return candidates
+
+    scored.sort(key=lambda entry: (entry[0], entry[1], entry[2]), reverse=True)
+    return [entry[3] for entry in scored]
+
+
+def _check_query_embedding(query_embedding, index):
     if query_embedding is None:
         raise RetrievalEmbeddingError("Embedding model returned no embedding vector.")
     if getattr(query_embedding, "size", None) == 0:
         raise RetrievalEmbeddingError("Embedding model returned an empty embedding vector.")
+
+    index_dim = getattr(index, "d", None)
+    expected_dim = (
+        index_dim
+        if isinstance(index_dim, int) and not isinstance(index_dim, bool) and index_dim > 0
+        else None
+    )
+
+    ndim = getattr(query_embedding, "ndim", None)
+    if ndim is not None:
+        if ndim != 2:
+            raise RetrievalEmbeddingError(
+                f"Query embedding must be 2D; got {ndim}D."
+            )
+        shape = getattr(query_embedding, "shape", None)
+        if not isinstance(shape, (tuple, list)) or len(shape) != 2 or shape[0] != 1 or shape[1] <= 0:
+            raise RetrievalEmbeddingError(
+                f"Unexpected query embedding shape: {shape!r}."
+            )
+        if expected_dim is not None and int(shape[1]) != expected_dim:
+            raise RetrievalEmbeddingError(
+                f"Query embedding dimension {int(shape[1])} does not match FAISS index dimension {expected_dim}."
+            )
+    elif isinstance(query_embedding, (list, tuple)):
+        if not query_embedding or not isinstance(query_embedding[0], (list, tuple)) or not query_embedding[0]:
+            raise RetrievalEmbeddingError("Query embedding list must be a non-empty 2D vector.")
+        if expected_dim is not None and len(query_embedding[0]) != expected_dim:
+            raise RetrievalEmbeddingError(
+                f"Query embedding dimension {len(query_embedding[0])} does not match FAISS index dimension {expected_dim}."
+            )
+
+    try:
+        validate_embeddings(
+            query_embedding,
+            expected_count=1 if ndim is not None or isinstance(query_embedding, (list, tuple)) else None,
+            expected_dimension=expected_dim,
+        )
+    except ArtifactError as error:
+        if ndim is None and not isinstance(query_embedding, (list, tuple)):
+            pass
+        else:
+            raise RetrievalEmbeddingError(str(error)) from error
+
     isfinite = getattr(np, "isfinite", None)
     all_fn = getattr(np, "all", None)
     if callable(isfinite) and callable(all_fn) and hasattr(query_embedding, "ndim"):
@@ -153,12 +338,91 @@ def retrieve_mitre_evidence(query, documents, model, index, top_k=5):
                 raise RetrievalEmbeddingError("Embedding vector contained non-finite values.")
         except TypeError:
             pass
+    if isinstance(query_embedding, (list, tuple)):
+        for val in query_embedding[0]:
+            try:
+                if not math.isfinite(float(val)):
+                    raise RetrievalEmbeddingError("Embedding vector contained non-finite values.")
+            except (TypeError, ValueError) as error:
+                raise RetrievalEmbeddingError("Embedding vector contained non-numeric values.") from error
+
+
+def retrieve_mitre_evidence(
+    query,
+    documents,
+    model,
+    index,
+    top_k=5,
+    *,
+    expand_query=True,
+    rerank=True,
+):
+    if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1:
+        raise ValueError("top_k must be at least 1.")
+    if not isinstance(documents, list) or not documents:
+        raise RetrievalArtifactError(
+            "MITRE document corpus is missing or empty.",
+            public_message="Threat intelligence knowledge-base corpus is unavailable.",
+        )
+    seen_tids = set()
+    for pos, doc in enumerate(documents):
+        if not isinstance(doc, Mapping):
+            raise RetrievalArtifactError(
+                f"MITRE document at index {pos} must be a mapping."
+            )
+        tid = doc.get("technique_id")
+        if tid is not None:
+            if not isinstance(tid, str) or not tid.strip():
+                raise RetrievalArtifactError(
+                    f"MITRE document at index {pos} has invalid technique_id."
+                )
+            norm_tid = tid.strip().upper()
+            if norm_tid in seen_tids:
+                raise RetrievalArtifactError(
+                    f"Duplicate technique_id detected in retrieval corpus: {tid}"
+                )
+            seen_tids.add(norm_tid)
+
+    if model is None or not hasattr(model, "encode"):
+        raise RetrievalModelError()
+    if index is None or not hasattr(index, "search"):
+        raise RetrievalIndexError(
+            "Retrieval index is unavailable.",
+            public_message="Threat intelligence retrieval index is unavailable.",
+        )
+
+    effective_query = expand_retrieval_query(query) if expand_query else query
 
     try:
-        distances, indices = index.search(
-            query_embedding,
-            min(top_k, len(documents))
-        )
+        try:
+            query_embedding = model.encode(
+                [effective_query],
+                convert_to_numpy=True,
+                normalize_embeddings=NORMALIZE_EMBEDDINGS,
+            )
+        except TypeError:
+            query_embedding = model.encode(
+                [effective_query],
+                convert_to_numpy=True,
+            )
+        query_embedding = np.asarray(query_embedding, dtype="float32")
+    except RetrievalServiceError:
+        raise
+    except (RuntimeError, OSError, ValueError, TypeError) as error:
+        raise RetrievalEmbeddingError(f"Query encoding failed: {error}") from error
+
+    _check_query_embedding(query_embedding, index)
+    if NORMALIZE_EMBEDDINGS:
+        query_embedding = _l2_normalize_matrix(query_embedding)
+
+    pool_k = (
+        min(max(top_k * 4, 20), len(documents))
+        if rerank and len(documents) > top_k and hasattr(index, "ntotal")
+        else min(top_k, len(documents))
+    )
+
+    try:
+        distances, indices = index.search(query_embedding, pool_k)
     except RetrievalServiceError:
         raise
     except (RuntimeError, OSError, ValueError) as error:
@@ -167,12 +431,8 @@ def retrieve_mitre_evidence(query, documents, model, index, top_k=5):
     if len(distances) == 0 or len(indices) == 0:
         return []
 
-    results = []
-
-    for rank, (distance, document_index) in enumerate(
-        zip(distances[0], indices[0]),
-        start=1
-    ):
+    raw_candidates = []
+    for distance, document_index in zip(distances[0], indices[0]):
         if document_index < 0:
             continue
 
@@ -182,18 +442,29 @@ def retrieve_mitre_evidence(query, documents, model, index, top_k=5):
                 f"FAISS index returned out-of-range document index {idx_int} for corpus size {len(documents)}."
             )
         document = documents[idx_int]
-
-        results.append({
-            "rank": rank,
+        dist_val = float(distance)
+        sim_score = max(0.0, 1.0 - (dist_val / 2.0))
+        raw_candidates.append({
             "source": document.get("source", "MITRE ATT&CK"),
             "technique_id": document.get("technique_id"),
             "name": document.get("name", "Unknown technique"),
             "description": document.get("description", ""),
-            "distance": float(distance),
-            "tactics": document.get("tactics", []),
-            "platforms": document.get("platforms", [])
+            "distance": dist_val,
+            "similarity_score": round(sim_score, 6),
+            "tactics": list(document.get("tactics", [])),
+            "platforms": list(document.get("platforms", [])),
+            "is_subtechnique": document.get("is_subtechnique"),
         })
 
+    ranked = (
+        _rerank_mitre_candidates(effective_query, raw_candidates)
+        if rerank
+        else raw_candidates
+    )[:top_k]
+
+    results = []
+    for rank, item in enumerate(ranked, start=1):
+        results.append({"rank": rank, **item})
     return results
 
 
@@ -296,6 +567,62 @@ def _eligible_alert_view(alert, context=None):
             target = child
         target[parts[-1]] = item.value
     return view
+
+
+def _derive_behavior_descriptors(alert):
+    """Derive concise behavior-oriented retrieval cues strictly from observed telemetry."""
+    descriptors = []
+    service = alert.get("service") if isinstance(alert.get("service"), Mapping) else {}
+    flow = alert.get("flow") if isinstance(alert.get("flow"), Mapping) else {}
+    dst_port = service.get("destination_port")
+    text_blob = " ".join(
+        str(val)
+        for val in (
+            alert.get("process"),
+            alert.get("process_tree"),
+            alert.get("command_line"),
+            alert.get("endpoint_events"),
+            alert.get("user"),
+            alert.get("authentication_events"),
+            alert.get("event_type"),
+            alert.get("rule_name"),
+            alert.get("detection_reason"),
+            alert.get("source_alert"),
+            alert.get("security_event_context"),
+        )
+        if not _is_missing(val)
+    ).casefold()
+
+    if dst_port in {22, 23, 3389, 445, 5985, 5986} or any(
+        tok in text_blob
+        for tok in ("sshd", "ssh ", "rdp", "smb", "winrm", "telnet", "remote service", "remote logon", "psexec")
+    ):
+        descriptors.append(
+            "remote service connection, remote login session, or valid accounts administration"
+        )
+    if any(
+        tok in text_blob
+        for tok in ("schtasks", "task scheduler", "crontab", "cron", "scheduled task", "scheduled job", "at.exe")
+    ):
+        descriptors.append("scheduled task or recurring job execution")
+    if any(
+        tok in text_blob
+        for tok in ("ipconfig", "ifconfig", "arp", "route", "nltest", "net view", "nmap", "whoami", "discovery")
+    ):
+        descriptors.append(
+            "system configuration, local process, user account, or remote system enumeration"
+        )
+    if any(tok in text_blob for tok in ("powershell", "cmd.exe", "/bin/sh", "bash", "script", "encodedcommand")):
+        descriptors.append("command and scripting interpreter execution")
+    fwd_bytes = flow.get("forward_bytes")
+    bwd_bytes = flow.get("backward_bytes")
+    if (
+        isinstance(fwd_bytes, numbers.Real)
+        and isinstance(bwd_bytes, numbers.Real)
+        and fwd_bytes > max(100_000, bwd_bytes * 5)
+    ) or any(tok in text_blob for tok in ("exfiltrat", "outbound transfer", "automated transfer")):
+        descriptors.append("automated or outbound network data transfer")
+    return descriptors
 
 
 def build_retrieval_query(alert, *, context=None):
@@ -401,31 +728,18 @@ def build_retrieval_query(alert, *, context=None):
         if (cleaned := clean_value(value)) is not None
     ]
     if not observations:
-        observed_text = "No usable telemetry or event context supplied."
-    else:
-        source_meta = []
-        if not _is_missing(alert.get("source_type")):
-            source_meta.append(f"Source format: {alert.get('source_type')}")
-        if not _is_missing(alert.get("source_system")):
-            source_meta.append(f"Source system: {alert.get('source_system')}")
-        observed_text = "\n".join([*source_meta, *observations])
+        return "No usable telemetry or event context supplied."
 
-    return f"""
-Retrieve MITRE ATT&CK reference documents for investigating this
-security alert.
-
-Observed telemetry and event context:
-{observed_text}
-
-Focus on techniques whose documented behavior is relevant to the
-supplied network, endpoint, identity, asset, or security-event
-context. Distinguish directly observable evidence from techniques
-requiring telemetry that was not supplied.
-
-Do not infer an attack or protocol from a destination port or metadata alone.
-Numeric flow statistics and alert metadata are observations, not proof of maliciousness.
-Retrieved documents are candidates, not confirmed findings.
-""" 
+    source_meta = []
+    if not _is_missing(alert.get("source_type")):
+        source_meta.append(f"Source format: {alert.get('source_type')}")
+    if not _is_missing(alert.get("source_system")):
+        source_meta.append(f"Source system: {alert.get('source_system')}")
+    descriptors = _derive_behavior_descriptors(alert)
+    lines = [*source_meta, *observations]
+    if descriptors:
+        lines.append(f"Observed activity profile: {'; '.join(descriptors)}")
+    return "\n".join(lines)
 
 
 def _is_missing(value):
@@ -901,7 +1215,13 @@ def validate_mitre_evidence(
             "source": item.get("source", "MITRE ATT&CK"),
             "technique_id": technique_id,
             "technique_name": item.get("name"),
+            "description": item.get("description", ""),
+            "tactics": list(item.get("tactics", [])),
+            "platforms": list(item.get("platforms", [])),
+            "is_subtechnique": item.get("is_subtechnique"),
+            "retrieval_rank": item.get("rank"),
             "retrieval_distance": item.get("distance"),
+            "similarity_score": item.get("similarity_score"),
             "retrieval_status": "candidate_retrieved",
             "applicability": applicability,
             "investigation_priority": "unassessed",
@@ -1241,7 +1561,7 @@ def main():
     print(f"Loaded {len(documents)} documents.")
 
     print(f"Loading embedding model: {MODEL_NAME}")
-    model = SentenceTransformer(MODEL_NAME)
+    model = create_embedding_model(MODEL_NAME)
 
     print("Building FAISS index...")
     index = build_mitre_index(documents, model)

@@ -6,6 +6,7 @@ async function request(path, options = {}) {
   let response;
   try {
     response = await fetch(`${API_ROOT}${path}`, {
+      cache: "no-store",
       ...options,
       headers: {
         ...(analystAuthorization ? { Authorization: analystAuthorization } : {}),

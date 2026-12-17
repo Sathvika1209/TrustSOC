@@ -5,11 +5,13 @@ import json
 from pathlib import Path
 
 import faiss
-import numpy as np
-from sentence_transformers import SentenceTransformer
+from demo_threat_intel import create_embedding_model, retrieve_mitre_evidence
 from retrieval_artifacts import (
+    ArtifactError,
     DOCS_PATH,
     MODEL_NAME,
+    NORMALIZE_EMBEDDINGS,
+    build_or_reuse_index,
     corpus_fingerprint,
     load_validated_index_with_metadata,
 )
@@ -23,8 +25,10 @@ from retrieval_metrics import (
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 BENCHMARK_PATH = PROJECT_DIR / "evaluation" / "retrieval_benchmark.json"
-DEFAULT_REPORT_PATH = PROJECT_DIR / "evaluation" / "retrieval_report.json"
+BASELINE_REPORT_PATH = PROJECT_DIR / "evaluation" / "retrieval_report.json"
+DEFAULT_REPORT_PATH = PROJECT_DIR / "evaluation" / "retrieval_report_phase_4_2.json"
 TOP_K = 5
+TRACKED_CASES = ("LAT-001", "EXFIL-002", "DISC-004", "PERS-001")
 
 
 def _format_metric(value):
@@ -53,6 +57,30 @@ def main():
             f"(default: {DEFAULT_REPORT_PATH})."
         ),
     )
+    parser.add_argument(
+        "--baseline",
+        type=Path,
+        default=BASELINE_REPORT_PATH,
+        help=(
+            "Optional baseline evaluation JSON for comparison "
+            f"(default: {BASELINE_REPORT_PATH})."
+        ),
+    )
+    parser.add_argument(
+        "--no-expand-query",
+        action="store_true",
+        help="Disable behavior-oriented query expansion for ablation comparison.",
+    )
+    parser.add_argument(
+        "--no-rerank",
+        action="store_true",
+        help="Disable hybrid lexical reranking for ablation comparison.",
+    )
+    parser.add_argument(
+        "--rebuild-index",
+        action="store_true",
+        help="Build or refresh the normalized FAISS index before evaluating.",
+    )
     args = parser.parse_args()
     if args.top_k < 1:
         parser.error("--top-k must be at least 1.")
@@ -61,30 +89,50 @@ def main():
     documents = json.loads(DOCS_PATH.read_text(encoding="utf-8"))
     validate_benchmark(benchmark, documents)
 
+    model = create_embedding_model(MODEL_NAME)
+    if args.rebuild_index:
+        build_or_reuse_index(
+            faiss,
+            documents,
+            model,
+            MODEL_NAME,
+            normalize_embeddings=NORMALIZE_EMBEDDINGS,
+        )
+    else:
+        try:
+            load_validated_index_with_metadata(faiss, documents, MODEL_NAME)
+        except ArtifactError:
+            build_or_reuse_index(
+                faiss,
+                documents,
+                model,
+                MODEL_NAME,
+                normalize_embeddings=NORMALIZE_EMBEDDINGS,
+            )
+
     index, index_metadata = load_validated_index_with_metadata(
         faiss, documents, MODEL_NAME
     )
-    model = SentenceTransformer(MODEL_NAME)
     ranked_results_by_case = {}
 
     for case in benchmark["cases"]:
-        embedding = model.encode([case["query"]], convert_to_numpy=True)
-        embedding = np.asarray(embedding, dtype="float32")
-        distances, indices = index.search(
-            embedding, min(args.top_k, len(documents))
+        hits = retrieve_mitre_evidence(
+            case["query"],
+            documents,
+            model,
+            index,
+            top_k=args.top_k,
+            expand_query=not args.no_expand_query,
+            rerank=not args.no_rerank,
         )
-
-        retrieved = []
-        for distance, index_number in zip(distances[0], indices[0]):
-            if index_number < 0:
-                continue
-            document = documents[int(index_number)]
-            retrieved.append({
-                "technique_id": document["technique_id"],
-                "name": document.get("name", "Unknown"),
-                "faiss_squared_l2_distance": float(distance),
-            })
-        ranked_results_by_case[case["case_id"]] = retrieved
+        ranked_results_by_case[case["case_id"]] = [
+            {
+                "technique_id": item["technique_id"],
+                "name": item.get("name", "Unknown"),
+                "faiss_squared_l2_distance": item.get("distance"),
+            }
+            for item in hits
+        ]
 
     report = build_evaluation_report(
         benchmark,
@@ -156,11 +204,53 @@ def main():
 
     write_report(args.report, report)
     print(f"\nStructured report written to: {args.report}")
+    if args.baseline and args.baseline.exists():
+        try:
+            baseline = json.loads(args.baseline.read_text(encoding="utf-8"))
+            print("\n" + "=" * 65)
+            print(f"COMPARISON AGAINST BASELINE ({args.baseline.name})")
+            for metric_name, display_name in (
+                ("precision_at_k", "Mean Precision"),
+                ("recall_at_k", "Mean Recall"),
+                ("hit_at_k", "Mean Hit"),
+                ("judged_coverage_at_k", "Mean judged coverage"),
+            ):
+                b_mean = baseline.get("aggregate_metrics", {}).get(metric_name, {}).get("mean")
+                n_mean = report.get("aggregate_metrics", {}).get(metric_name, {}).get("mean")
+                delta = (
+                    f"{n_mean - b_mean:+.3f}"
+                    if b_mean is not None and n_mean is not None
+                    else "N/A"
+                )
+                print(
+                    f"  {display_name}@{args.top_k}: "
+                    f"{_format_metric(b_mean)} -> {_format_metric(n_mean)} ({delta})"
+                )
+            base_cases = {c["case_id"]: c for c in baseline.get("per_case", [])}
+            new_cases = {c["case_id"]: c for c in report.get("per_case", [])}
+            for cid in TRACKED_CASES:
+                nc = new_cases.get(cid)
+                if nc:
+                    top_ids = [r["technique_id"] for r in nc.get("retrieved_results", [])]
+                    print(
+                        f"  {cid}: hit={nc['metrics'].get('hit_at_k')} "
+                        f"recall={_format_metric(nc['metrics'].get('recall_at_k'))} "
+                        f"top={top_ids}"
+                    )
+            regressions = []
+            for cid, bc in base_cases.items():
+                nc = new_cases.get(cid)
+                if nc and (nc["metrics"].get("hit_at_k", 0) < bc["metrics"].get("hit_at_k", 0)):
+                    regressions.append(cid)
+            print(f"  Regressions in previously hit cases: {regressions or 'None'}")
+        except (OSError, json.JSONDecodeError, KeyError, TypeError) as error:
+            print(f"\nCould not compare baseline {args.baseline}: {error}")
     print(
         "\nLimitations: labels are provisional manual retrieval-relevance "
         "judgments. These metrics evaluate document retrieval only, not "
         "attack detection, classification, or technique applicability. "
-        "FAISS squared-L2 distances are not confidence or risk."
+        "FAISS squared-L2 distances and normalized vector scores are not "
+        "confidence or risk."
     )
 
 

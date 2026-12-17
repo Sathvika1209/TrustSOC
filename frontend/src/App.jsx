@@ -1,23 +1,34 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  assignReview,
   authenticateAnalyst,
   checkHealth,
   clearAnalystCredentials,
-  claimReview,
   createInvestigation,
   getDecision,
   getReliability,
-  listInvestigations,
   listAnalysts,
+  listInvestigations,
   listNotifications,
   listReviews,
   markNotificationRead,
-  startReview,
-  submitReviewDecision,
 } from "./api.js";
-import DecisionDetails from "./components/DecisionDetails.jsx";
 import { normalizeDecisionPhase3 } from "./challenges.js";
+import {
+  NAV_SECTIONS,
+  computeAgentActivityMetrics,
+  computeOverviewMetrics,
+  deduplicateDecisions,
+  describeReviewStatus,
+  partitionReviewQueue,
+  persistActiveSection,
+  persistSelectedDecisionId,
+  persistSidebarCollapsed,
+  resolveActiveSection,
+  resolveSelectedDecisionId,
+  resolveSidebarCollapsed,
+} from "./dashboardState.js";
+import DecisionDetails from "./components/DecisionDetails.jsx";
+import { ExpandedViewerModal } from "./components/InspectableContent.jsx";
 import {
   applyTheme,
   persistTheme,
@@ -25,12 +36,7 @@ import {
   toggleThemeValue,
 } from "./theme.js";
 
-const AGENTS = [
-  ["threat_intelligence", "Threat Intelligence"],
-  ["context_analysis", "Context Analysis"],
-  ["risk_assessment", "Risk Assessment"],
-  ["decision_intelligence", "Decision Intelligence"],
-];
+const POLL_INTERVAL_MS = 30000;
 
 function formatTime(value) {
   if (!value) return "—";
@@ -38,9 +44,13 @@ function formatTime(value) {
   return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
 }
 
-function StatusBadge({ value }) {
-  const label = (value || "unknown").replaceAll("_", " ");
-  return <span className={`status-badge status-${String(value || "unknown").toLowerCase()}`}>{label}</span>;
+function StatusBadge({ value, label }) {
+  const text = label || (value || "unknown").replaceAll("_", " ");
+  return (
+    <span className={`status-badge status-${String(value || "unknown").toLowerCase()}`}>
+      {text}
+    </span>
+  );
 }
 
 function ThemeToggle({ theme, onToggle }) {
@@ -83,16 +93,39 @@ function AnalystLogin({ onAuthenticated, theme, onToggleTheme }) {
   return (
     <main className="login-shell">
       <div className="login-topbar">
-        <ThemeToggle theme={theme} onToggle={onToggleTheme} />
+        <ThemeToggle theme={theme} onToggleTheme={onToggleTheme} />
       </div>
       <form className="login-panel" onSubmit={submit}>
         <div className="brand-mark" aria-hidden="true">◈</div>
         <div className="eyebrow">TRUSTSOC ANALYST ACCESS</div>
         <h1>Sign in to review investigations</h1>
-        <label><span>Analyst ID</span><input value={analystId} onChange={(event) => setAnalystId(event.target.value)} autoComplete="username" required /></label>
-        <label><span>Password</span><input type="password" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete="current-password" required /></label>
-        {error && <div className="inline-error" role="alert">{error}</div>}
-        <button className="button button-primary" type="submit" disabled={submitting}>{submitting ? "Signing in…" : "Sign in"}</button>
+        <label>
+          <span>Analyst ID</span>
+          <input
+            value={analystId}
+            onChange={(event) => setAnalystId(event.target.value)}
+            autoComplete="username"
+            required
+          />
+        </label>
+        <label>
+          <span>Password</span>
+          <input
+            type="password"
+            value={password}
+            onChange={(event) => setPassword(event.target.value)}
+            autoComplete="current-password"
+            required
+          />
+        </label>
+        {error && (
+          <div className="inline-error" role="alert">
+            {error}
+          </div>
+        )}
+        <button className="button button-primary" type="submit" disabled={submitting}>
+          {submitting ? "Signing in…" : "Sign in"}
+        </button>
       </form>
     </main>
   );
@@ -150,19 +183,27 @@ function NewAlertDialog({ onClose, onCreated }) {
   }
 
   return (
-    <div className="modal-backdrop" role="presentation" onMouseDown={(event) => {
-      if (event.target === event.currentTarget) onClose();
-    }}>
+    <div
+      className="modal-backdrop"
+      role="presentation"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
       <section className="modal-card" role="dialog" aria-modal="true" aria-labelledby="new-alert-title">
         <div className="modal-heading">
           <div>
             <div className="eyebrow">Run the existing four-agent workflow</div>
             <h2 id="new-alert-title">New investigation</h2>
           </div>
-          <button className="icon-button" type="button" onClick={onClose} aria-label="Close dialog">×</button>
+          <button className="icon-button" type="button" onClick={onClose} aria-label="Close dialog">
+            ×
+          </button>
         </div>
         <form onSubmit={submit}>
-          <label className="field-label" htmlFor="source-type">Source format</label>
+          <label className="field-label" htmlFor="source-type">
+            Source format
+          </label>
           <select
             id="source-type"
             className="json-input"
@@ -175,7 +216,9 @@ function NewAlertDialog({ onClose, onCreated }) {
             <option value="generic_edr_json">Generic EDR JSON</option>
             <option value="cicids2017">CICIDS2017 flow row (JSON)</option>
           </select>
-          <label className="field-label" htmlFor="alert-payload">Security event payload</label>
+          <label className="field-label" htmlFor="alert-payload">
+            Security event payload
+          </label>
           <textarea
             id="alert-payload"
             className="json-input"
@@ -193,10 +236,18 @@ function NewAlertDialog({ onClose, onCreated }) {
             rows={10}
             required
           />
-          <p className="field-help">The backend validates and normalizes this generic format before inference. Ground-truth labels are excluded; no example alert or fabricated values are prefilled.</p>
-          {error && <div className="inline-error" role="alert">{error}</div>}
+          <p className="field-help">
+            The backend validates and normalizes this generic format before inference. Ground-truth labels are excluded; no example alert or fabricated values are prefilled.
+          </p>
+          {error && (
+            <div className="inline-error" role="alert">
+              {error}
+            </div>
+          )}
           <div className="form-actions">
-            <button type="button" className="button button-secondary" onClick={onClose}>Cancel</button>
+            <button type="button" className="button button-secondary" onClick={onClose}>
+              Cancel
+            </button>
             <button type="submit" className="button button-primary" disabled={submitting}>
               {submitting ? "Running agents…" : "Submit alert"}
             </button>
@@ -209,11 +260,16 @@ function NewAlertDialog({ onClose, onCreated }) {
 
 function App() {
   const [theme, setTheme] = useState(() => resolveInitialTheme());
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => resolveSidebarCollapsed());
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [activeSection, setActiveSection] = useState(() => resolveActiveSection());
+
   const [analyst, setAnalyst] = useState(null);
   const [health, setHealth] = useState("checking");
   const [healthError, setHealthError] = useState("");
   const [decisions, setDecisions] = useState([]);
   const [reviewQueue, setReviewQueue] = useState([]);
+  const [queueFilter, setQueueFilter] = useState("actionable");
   const [notifications, setNotifications] = useState([]);
   const [analysts, setAnalysts] = useState([]);
   const [total, setTotal] = useState(0);
@@ -221,123 +277,205 @@ function App() {
   const [overviewError, setOverviewError] = useState("");
   const [reviewError, setReviewError] = useState("");
   const [reliabilityError, setReliabilityError] = useState("");
-  const [selectedId, setSelectedId] = useState("");
+  const [selectedId, setSelectedId] = useState(() => resolveSelectedDecisionId());
   const [selectedDecision, setSelectedDecision] = useState(null);
   const [decisionRefresh, setDecisionRefresh] = useState(0);
   const [decisionLoading, setDecisionLoading] = useState(false);
   const [decisionError, setDecisionError] = useState("");
+  const [initialLoaded, setInitialLoaded] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [showNewAlert, setShowNewAlert] = useState(false);
   const [query, setQuery] = useState("");
   const [openReview, setOpenReview] = useState(false);
+  const [inspectPayload, setInspectPayload] = useState(null);
 
-  const refreshDashboard = useCallback(async (preferredId = "") => {
-    if (!analyst) return;
-    setRefreshing(true);
-    setOverviewError("");
-    setReliabilityError("");
-    setReviewError("");
-    const [healthResult, listResult, reliabilityResult, reviewResult, notificationResult, analystResult] = await Promise.allSettled([
-      checkHealth(),
-      listInvestigations(),
-      getReliability(),
-      listReviews(),
-      listNotifications(),
-      analyst.role === "review_manager" || analyst.role === "admin"
-        ? listAnalysts()
-        : Promise.resolve({ analysts: [] }),
-    ]);
+  const dashboardReqRef = useRef(0);
+  const decisionReqRef = useRef(0);
+  const selectedIdRef = useRef(selectedId);
+  selectedIdRef.current = selectedId;
 
-    if (healthResult.status === "fulfilled") {
-      setHealth("online");
-      setHealthError("");
-    } else {
-      setHealth("offline");
-      setHealthError(healthResult.reason?.message || "API health check failed.");
-    }
+  const refreshDashboard = useCallback(
+    async (preferredId = "", { silent = false } = {}) => {
+      if (!analyst) return;
+      const requestId = ++dashboardReqRef.current;
+      if (!silent) {
+        setRefreshing(true);
+      }
 
-    if (listResult.status === "fulfilled") {
-      const result = listResult.value;
-      setDecisions(result.decisions);
-      setTotal(result.total);
-      setOverviewError("");
-      setSelectedId((current) => {
-        if (preferredId) return preferredId;
-        if (current && result.decisions.some((item) => item.decision_id === current)) {
-          return current;
+      const [
+        healthResult,
+        listResult,
+        reliabilityResult,
+        reviewResult,
+        notificationResult,
+        analystResult,
+      ] = await Promise.allSettled([
+        checkHealth(),
+        listInvestigations(),
+        getReliability(),
+        listReviews(false),
+        listNotifications(),
+        analyst.role === "review_manager" || analyst.role === "admin"
+          ? listAnalysts()
+          : Promise.resolve({ analysts: [] }),
+      ]);
+
+      if (requestId !== dashboardReqRef.current) {
+        return;
+      }
+
+      if (healthResult.status === "fulfilled") {
+        setHealth("online");
+        setHealthError("");
+      } else {
+        setHealth("offline");
+        setHealthError(healthResult.reason?.message || "API health check failed.");
+      }
+
+      if (listResult.status === "fulfilled") {
+        const result = listResult.value;
+        const uniqueDecisions = deduplicateDecisions(result.decisions);
+        setDecisions(uniqueDecisions);
+        setTotal(result.total ?? uniqueDecisions.length);
+        setOverviewError("");
+
+        const targetId = preferredId || selectedIdRef.current;
+        if (targetId && uniqueDecisions.some((item) => item.decision_id === targetId)) {
+          if (targetId !== selectedIdRef.current) {
+            setSelectedId(targetId);
+            persistSelectedDecisionId(targetId);
+          }
+        } else if (uniqueDecisions[0]?.decision_id) {
+          const fallbackId = uniqueDecisions[0].decision_id;
+          setSelectedId(fallbackId);
+          persistSelectedDecisionId(fallbackId);
+        } else {
+          setSelectedId("");
+          setSelectedDecision(null);
+          persistSelectedDecisionId("");
         }
-        return result.decisions[0]?.decision_id || "";
-      });
-    } else {
-      setOverviewError(listResult.reason?.message || "Could not load investigations.");
-    }
+      } else {
+        setOverviewError(listResult.reason?.message || "Could not load investigations.");
+      }
 
-    if (reliabilityResult.status === "fulfilled") {
-      setReliability(reliabilityResult.value.agents || {});
-      setReliabilityError("");
-    } else {
-      setReliabilityError(reliabilityResult.reason?.message || "Could not load reliability profiles.");
-    }
-    if (reviewResult.status === "fulfilled") {
-      setReviewQueue(reviewResult.value.reviews || []);
-    } else {
-      setReviewError(reviewResult.reason?.message || "Could not load review queue.");
-    }
-    if (notificationResult.status === "fulfilled") {
-      setNotifications(notificationResult.value.notifications || []);
-    }
-    if (analystResult.status === "fulfilled") {
-      setAnalysts(analystResult.value.analysts || []);
-    } else {
-      setAnalysts([]);
-    }
-    setRefreshing(false);
-  }, [analyst]);
+      if (reliabilityResult.status === "fulfilled") {
+        setReliability(reliabilityResult.value.agents || {});
+        setReliabilityError("");
+      } else {
+        setReliabilityError(
+          reliabilityResult.reason?.message || "Could not load reliability profiles.",
+        );
+      }
+
+      if (reviewResult.status === "fulfilled") {
+        setReviewQueue(reviewResult.value.reviews || []);
+        setReviewError("");
+      } else {
+        setReviewError(reviewResult.reason?.message || "Could not load review queue.");
+      }
+
+      if (notificationResult.status === "fulfilled") {
+        setNotifications(notificationResult.value.notifications || []);
+      }
+
+      if (analystResult.status === "fulfilled") {
+        setAnalysts(analystResult.value.analysts || []);
+      } else {
+        setAnalysts([]);
+      }
+
+      setInitialLoaded(true);
+      setRefreshing(false);
+    },
+    [analyst],
+  );
 
   useEffect(() => {
     if (!analyst) return undefined;
     refreshDashboard();
-    return undefined;
+
+    function onVisibilityOrFocus() {
+      if (globalThis?.document?.hidden) return;
+      refreshDashboard("", { silent: true });
+    }
+
+    const timer = globalThis.setInterval(() => {
+      if (!globalThis?.document?.hidden) {
+        refreshDashboard("", { silent: true });
+      }
+    }, POLL_INTERVAL_MS);
+
+    globalThis?.document?.addEventListener?.("visibilitychange", onVisibilityOrFocus);
+    globalThis?.window?.addEventListener?.("focus", onVisibilityOrFocus);
+
+    return () => {
+      globalThis.clearInterval(timer);
+      globalThis?.document?.removeEventListener?.("visibilitychange", onVisibilityOrFocus);
+      globalThis?.window?.removeEventListener?.("focus", onVisibilityOrFocus);
+    };
   }, [analyst, refreshDashboard]);
 
   useEffect(() => {
-    if (!selectedId) {
-      setSelectedDecision(null);
-      setDecisionError("");
-      setDecisionLoading(false);
+    if (!analyst || !selectedId) {
+      if (!selectedId) {
+        setSelectedDecision(null);
+        setDecisionError("");
+        setDecisionLoading(false);
+      }
       return undefined;
     }
-    let active = true;
-    setDecisionLoading(true);
+
+    const requestId = ++decisionReqRef.current;
+    const isSameLoaded = selectedDecision?.decision_id === selectedId;
+    if (!isSameLoaded) {
+      setSelectedDecision(null);
+      setDecisionLoading(true);
+    }
     setDecisionError("");
+
     getDecision(selectedId)
       .then((decision) => {
-        if (active) setSelectedDecision(decision);
+        if (requestId === decisionReqRef.current) {
+          setSelectedDecision(decision);
+          setDecisionError("");
+        }
       })
       .catch((error) => {
-        if (active) {
-          setSelectedDecision(null);
-          setDecisionError(error instanceof Error ? error.message : "Could not load this decision.");
+        if (requestId === decisionReqRef.current) {
+          if (!isSameLoaded) {
+            setSelectedDecision(null);
+          }
+          setDecisionError(
+            error instanceof Error ? error.message : "Could not load this decision.",
+          );
         }
       })
       .finally(() => {
-        if (active) setDecisionLoading(false);
+        if (requestId === decisionReqRef.current) {
+          setDecisionLoading(false);
+        }
       });
-    return () => {
-      active = false;
-    };
-  }, [selectedId, decisionRefresh]);
 
-  const overview = useMemo(() => ({
-    pending: decisions.filter((item) => item.review_required && !["RESOLVED", "NOT_REQUIRED"].includes(item.review_status)).length,
-    awaitingEvidence: decisions.filter((item) => item.review_status === "MORE_EVIDENCE_REQUESTED").length,
-    reviewed: decisions.filter((item) => item.review_status === "RESOLVED").length,
-    decisionStates: decisions.reduce((counts, item) => {
-      const state = item.report_status || "unknown";
-      counts[state] = (counts[state] || 0) + 1;
-      return counts;
-    }, {}),
-  }), [decisions]);
+    return () => {
+      decisionReqRef.current += 1;
+    };
+  }, [analyst, selectedId, decisionRefresh]);
+
+  const partitionedQueue = useMemo(() => partitionReviewQueue(reviewQueue), [reviewQueue]);
+  const displayedQueue =
+    queueFilter === "awaiting"
+      ? partitionedQueue.awaitingEvidence
+      : partitionedQueue.actionable;
+
+  const overview = useMemo(
+    () => computeOverviewMetrics(decisions, reviewQueue),
+    [decisions, reviewQueue],
+  );
+
+  const agentMetrics = useMemo(
+    () => computeAgentActivityMetrics(decisions, selectedDecision),
+    [decisions, selectedDecision],
+  );
 
   const visibleDecisions = useMemo(() => {
     const normalized = query.trim().toLowerCase();
@@ -348,36 +486,78 @@ function App() {
     );
   }, [decisions, query]);
 
+  function selectInvestigation(decisionId, { review = false } = {}) {
+    if (!decisionId) return;
+    if (selectedDecision?.decision_id !== decisionId) {
+      setSelectedDecision(null);
+      setDecisionLoading(true);
+    }
+    setOpenReview(review);
+    setSelectedId(decisionId);
+    persistSelectedDecisionId(decisionId);
+    setDecisionRefresh((current) => current + 1);
+    globalThis?.document
+      ?.getElementById("investigation-details")
+      ?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+  }
+
   async function handleCreated(decision) {
-    setSelectedId(decision.decision_id);
     setSelectedDecision(decision);
+    setDecisionLoading(false);
     setOpenReview(true);
+    setSelectedId(decision.decision_id);
+    persistSelectedDecisionId(decision.decision_id);
     await refreshDashboard(decision.decision_id);
+    setDecisionRefresh((current) => current + 1);
   }
 
   async function handleReviewUpdated() {
-    const currentId = selectedId;
-    const [updatedDecision] = await Promise.all([
-      getDecision(currentId),
+    const currentId = selectedIdRef.current;
+    await Promise.all([
       refreshDashboard(currentId),
+      currentId
+        ? getDecision(currentId).then((fresh) => {
+            if (selectedIdRef.current === currentId) {
+              setSelectedDecision(fresh);
+            }
+          })
+        : Promise.resolve(),
     ]);
-    setSelectedDecision(updatedDecision);
   }
 
   async function openNotification(notification) {
     if (!notification.read_at) {
       await markNotificationRead(notification.notification_id);
     }
-    setSelectedId(notification.decision_id);
-    setOpenReview(true);
+    selectInvestigation(notification.decision_id, { review: true });
     await refreshDashboard(notification.decision_id);
   }
 
   function signOut() {
     clearAnalystCredentials();
     setAnalyst(null);
+    setDecisions([]);
     setReviewQueue([]);
     setNotifications([]);
+    setSelectedDecision(null);
+    setInitialLoaded(false);
+  }
+
+  function handleNavigateSection(section) {
+    setActiveSection(section.id);
+    persistActiveSection(section.id);
+    setMobileMenuOpen(false);
+    globalThis?.document
+      ?.getElementById(section.targetId)
+      ?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+  }
+
+  function handleToggleSidebar() {
+    setSidebarCollapsed((current) => {
+      const next = !current;
+      persistSidebarCollapsed(next);
+      return next;
+    });
   }
 
   useEffect(() => {
@@ -402,45 +582,163 @@ function App() {
     );
   }
 
+  const activeNavMeta =
+    NAV_SECTIONS.find((item) => item.id === activeSection) || NAV_SECTIONS[0];
+
   return (
-    <div className="app-shell">
-      <aside className="sidebar">
-        <a className="brand" href="#" onClick={(event) => event.preventDefault()}>
-          <span className="brand-mark" aria-hidden="true">
-            <svg viewBox="0 0 32 32"><path d="M16 3 27 8v7c0 7.1-4.6 12.2-11 14-6.4-1.8-11-6.9-11-14V8l11-5Z" /><path d="m11 16 3.2 3.2L21.5 12" /></svg>
-          </span>
-          <span><strong>TrustSOC</strong><small>DECISION INTELLIGENCE</small></span>
-        </a>
-        <div className="side-label">WORKSPACE</div>
-        <div className="side-nav-item active"><span className="nav-glyph">◫</span> Operations</div>
-        <div className="side-nav-item"><span className="nav-glyph">⌕</span> Investigations <span className="nav-count">{total}</span></div>
-        <div className="side-nav-item"><span className="nav-glyph">▤</span> Review queue <span className="nav-count">{reviewQueue.length}</span></div>
-        <div className="side-label side-label-lower">SYSTEM</div>
-        <div className="side-nav-item"><span className="nav-glyph">◉</span> Agent reliability</div>
-        <div className="sidebar-spacer" />
-        <div className="sidebar-note">
-          <span className={`health-dot ${health}`} />
-          <div><strong>{health === "online" ? "API connected" : health === "checking" ? "Connecting…" : "API unavailable"}</strong>
-            <small>{health === "online" ? "Local workflow active" : "Check backend service"}</small></div>
+    <div className={`app-shell ${sidebarCollapsed ? "sidebar-collapsed" : ""}`}>
+      {mobileMenuOpen && (
+        <div
+          className="sidebar-backdrop"
+          role="presentation"
+          onClick={() => setMobileMenuOpen(false)}
+        />
+      )}
+
+      <aside className={`sidebar ${mobileMenuOpen ? "mobile-open" : ""}`} aria-label="Workspace navigation">
+        <div className="sidebar-top-row">
+          <a className="brand" href="#" onClick={(event) => event.preventDefault()} title="TrustSOC">
+            <span className="brand-mark" aria-hidden="true">
+              <svg viewBox="0 0 32 32">
+                <path d="M16 3 27 8v7c0 7.1-4.6 12.2-11 14-6.4-1.8-11-6.9-11-14V8l11-5Z" />
+                <path d="m11 16 3.2 3.2L21.5 12" />
+              </svg>
+            </span>
+            {!sidebarCollapsed && (
+              <span>
+                <strong>TrustSOC</strong>
+                <small>DECISION INTELLIGENCE</small>
+              </span>
+            )}
+          </a>
+          <button
+            type="button"
+            className="sidebar-collapse-btn"
+            onClick={handleToggleSidebar}
+            aria-expanded={!sidebarCollapsed}
+            aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+            title={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+          >
+            {sidebarCollapsed ? "»" : "«"}
+          </button>
         </div>
-        <div className="sidebar-analyst"><strong>{analyst.analyst_id}</strong><span>{analyst.role.replaceAll("_", " ")}</span><button type="button" onClick={signOut}>Sign out</button></div>
-        <div className="sidebar-foot">TrustSOC · local academic demo</div>
+
+        <nav className="sidebar-nav">
+          {!sidebarCollapsed && <div className="side-label">WORKSPACE</div>}
+          {NAV_SECTIONS.map((section) => {
+            const count =
+              section.id === "investigations"
+                ? total
+                : section.id === "review-queue"
+                  ? partitionedQueue.actionable.length
+                  : null;
+            return (
+              <button
+                key={section.id}
+                type="button"
+                className={`side-nav-item ${activeSection === section.id ? "active" : ""}`}
+                onClick={() => handleNavigateSection(section)}
+                title={section.label}
+                aria-label={section.label}
+                aria-current={activeSection === section.id ? "page" : undefined}
+              >
+                <span className="nav-glyph" aria-hidden="true">
+                  {section.icon}
+                </span>
+                {!sidebarCollapsed && (
+                  <>
+                    <span className="nav-label">{section.label}</span>
+                    {count !== null && <span className="nav-count">{count}</span>}
+                  </>
+                )}
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="sidebar-spacer" />
+
+        <div
+          className="sidebar-note"
+          title={health === "online" ? "API connected" : health === "checking" ? "Connecting" : "API unavailable"}
+        >
+          <span className={`health-dot ${health}`} />
+          {!sidebarCollapsed && (
+            <div>
+              <strong>
+                {health === "online"
+                  ? "API connected"
+                  : health === "checking"
+                    ? "Connecting…"
+                    : "API unavailable"}
+              </strong>
+              <small>
+                {health === "online" ? "Local workflow active" : "Check backend service"}
+              </small>
+            </div>
+          )}
+        </div>
+
+        <div className="sidebar-analyst" title={`${analyst.analyst_id} (${analyst.role})`}>
+          {sidebarCollapsed ? (
+            <button type="button" onClick={signOut} title="Sign out" aria-label="Sign out">
+              ⎋
+            </button>
+          ) : (
+            <>
+              <strong>{analyst.analyst_id}</strong>
+              <span>{analyst.role.replaceAll("_", " ")}</span>
+              <button type="button" onClick={signOut}>
+                Sign out
+              </button>
+            </>
+          )}
+        </div>
+
+        {!sidebarCollapsed && <div className="sidebar-foot">TrustSOC · Decision platform</div>}
       </aside>
 
       <main className="main-content">
         <header className="topbar">
-          <div className="breadcrumb">Security Operations <span>/</span> Overview</div>
+          <div className="topbar-left">
+            <button
+              type="button"
+              className="button button-secondary compact mobile-nav-toggle"
+              onClick={() => setMobileMenuOpen((open) => !open)}
+              aria-label="Toggle navigation menu"
+            >
+              ☰
+            </button>
+            <div className="breadcrumb">
+              Security Operations <span>/</span> {activeNavMeta.label}
+            </div>
+          </div>
           <div className="topbar-actions">
             <ThemeToggle theme={theme} onToggle={handleToggleTheme} />
-            <div className={`connection-pill ${health}`}><span className="health-dot" />{health === "online" ? "Connected" : health === "checking" ? "Connecting" : "Disconnected"}</div>
-            <button className="button button-secondary refresh-button" onClick={() => refreshDashboard()} disabled={refreshing}>
+            <div className={`connection-pill ${health}`}>
+              <span className="health-dot" />
+              {health === "online" ? "Connected" : health === "checking" ? "Connecting" : "Disconnected"}
+            </div>
+            <button
+              className="button button-secondary refresh-button"
+              onClick={() => {
+                refreshDashboard();
+                setDecisionRefresh((c) => c + 1);
+              }}
+              disabled={refreshing}
+            >
               <span className={refreshing ? "refresh-icon spinning" : "refresh-icon"}>↻</span>
               {refreshing ? "Refreshing" : "Refresh"}
             </button>
-            <span className="notification-count" aria-label={`${notifications.filter((item) => !item.read_at).length} unread notifications`}>
+            <span
+              className="notification-count"
+              aria-label={`${notifications.filter((item) => !item.read_at).length} unread notifications`}
+            >
               ♢ {notifications.filter((item) => !item.read_at).length}
             </span>
-            <button className="button button-primary" onClick={() => setShowNewAlert(true)}>＋ <span>New investigation</span></button>
+            <button className="button button-primary" onClick={() => setShowNewAlert(true)}>
+              ＋ <span>New investigation</span>
+            </button>
           </div>
         </header>
 
@@ -453,128 +751,338 @@ function App() {
 
         <section className="page-heading">
           <div>
-            <div className="eyebrow">SOC WORKSPACE <span className="heading-dot" /> LIVE FROM TRUSTSOC API</div>
+            <div className="eyebrow">
+              SOC WORKSPACE <span className="heading-dot" /> LIVE FROM TRUSTSOC API
+            </div>
             <h1>Security operations</h1>
             <p>Evidence-led investigations, specialist analysis, and accountable decisions.</p>
           </div>
-          <div className="last-updated">Local database <span>·</span> {refreshing ? "Syncing…" : "Synchronized"}</div>
+          <div className="last-updated">
+            Local database <span>·</span> {refreshing ? "Syncing…" : "Synchronized"}
+          </div>
         </section>
 
         <section className="overview-grid" aria-label="SOC overview">
-          <OverviewCard label="Total investigations" value={overviewError ? "—" : total} detail="Persisted decision records" accent="accent-cyan" />
-          <OverviewCard label="Needs analyst review" value={overviewError ? "—" : overview.pending} detail="Open persisted reviews" accent="accent-amber" />
-          <OverviewCard label="Awaiting evidence" value={overviewError ? "—" : overview.awaitingEvidence} detail="Additional evidence requested" accent="accent-violet" />
-          <OverviewCard label="Resolved reviews" value={overviewError ? "—" : overview.reviewed} detail="Feedback and resolution persisted" accent="accent-green" />
+          <OverviewCard
+            label="Total investigations"
+            value={overviewError ? "—" : !initialLoaded ? "…" : total}
+            detail="Persisted decision records"
+            accent="accent-cyan"
+          />
+          <OverviewCard
+            label="Needs analyst action"
+            value={overviewError ? "—" : !initialLoaded ? "…" : overview.needsAction}
+            detail="Pending, assigned, in review, or reopened"
+            accent="accent-amber"
+          />
+          <OverviewCard
+            label="Awaiting evidence"
+            value={overviewError ? "—" : !initialLoaded ? "…" : overview.awaitingEvidence}
+            detail="Submitted with Request More Evidence"
+            accent="accent-violet"
+          />
+          <OverviewCard
+            label="Resolved reviews"
+            value={overviewError ? "—" : !initialLoaded ? "…" : overview.reviewed}
+            detail="Completed decisions & feedback"
+            accent="accent-green"
+          />
         </section>
 
         <section className="content-card review-queue-section" id="review-queue">
           <div className="section-heading">
-            <div><div className="eyebrow">HUMAN REVIEW</div><h2>SOC review queue <span className="subtle-count">{reviewQueue.length}</span></h2></div>
-            <span className="queue-overdue">{reviewQueue.filter((item) => item.overdue).length} overdue</span>
+            <div>
+              <div className="eyebrow">HUMAN REVIEW</div>
+              <h2>
+                SOC review queue{" "}
+                <span className="subtle-count">{partitionedQueue.actionable.length} actionable</span>
+              </h2>
+            </div>
+            <div className="table-actions">
+              <div className="filter-row" role="group" aria-label="Review queue filter">
+                <button
+                  type="button"
+                  className={`filter-pill ${queueFilter === "actionable" ? "active" : ""}`}
+                  onClick={() => setQueueFilter("actionable")}
+                >
+                  Needs action ({partitionedQueue.actionable.length})
+                </button>
+                <button
+                  type="button"
+                  className={`filter-pill ${queueFilter === "awaiting" ? "active" : ""}`}
+                  onClick={() => setQueueFilter("awaiting")}
+                >
+                  Awaiting evidence ({partitionedQueue.awaitingEvidence.length})
+                </button>
+              </div>
+              <span className="queue-overdue">
+                {partitionedQueue.actionable.filter((item) => item.overdue).length} overdue
+              </span>
+            </div>
           </div>
-          {reviewError ? <div className="subtle-error">{reviewError}</div> : reviewQueue.length ? (
+
+          {reviewError ? (
+            <div className="subtle-error">{reviewError}</div>
+          ) : !initialLoaded && refreshing ? (
+            <div className="detail-loading">
+              <span className="spinner" /> Loading review queue…
+            </div>
+          ) : displayedQueue.length ? (
             <div className="table-scroll">
               <table className="investigation-table review-queue-table">
-                <thead><tr><th>INVESTIGATION</th><th>PRIORITY</th><th>CONFIDENCE</th><th>REVIEW STATUS</th><th>ASSIGNED ANALYST</th><th>EVIDENCE / CHALLENGES</th><th>DUE</th></tr></thead>
-                <tbody>{reviewQueue.map((item) => {
-                  const phase3 = normalizeDecisionPhase3(item);
-                  const blockingCount = phase3.blockingChallengeIds.length;
-                  const reopenedCount = phase3.reopenedChallengeIds.length;
-                  const totalChallenges = phase3.counts.total;
-                  return (
-                  <tr key={item.decision_id} className={selectedId === item.decision_id ? "selected-row" : ""} onClick={() => { setSelectedId(item.decision_id); setOpenReview(true); }} tabIndex={0} onKeyDown={(event) => { if (event.key === "Enter") { setSelectedId(item.decision_id); setOpenReview(true); } }}>
-                    <td><strong className="id-text">{item.investigation_id}</strong><span className="subline">{item.decision_id}</span></td>
-                    <td><StatusBadge value={item.priority || "unassessed"} /></td>
-                    <td><StatusBadge value={item.confidence || "unassessed"} /></td>
-                    <td>
-                      <StatusBadge value={item.status} />
-                      {item.overdue && <span className="overdue-mark">Overdue</span>}
-                      {reopenedCount > 0 && <span className="overdue-mark">Reopened ({reopenedCount})</span>}
-                    </td>
-                    <td>{item.assigned_analyst_id || "Unassigned"}</td>
-                    <td>
-                      <span>{item.evidence_count} items · {item.conflicts.length} conflicts</span>
-                      {totalChallenges > 0 && (
-                        <span className="subline">
-                          {blockingCount > 0 ? `${blockingCount} blocking challenge${blockingCount === 1 ? "" : "s"}` : `${totalChallenges} challenge${totalChallenges === 1 ? "" : "s"} resolved/advisory`}
-                        </span>
-                      )}
-                    </td>
-                    <td className="timestamp-cell">{formatTime(item.due_at)}</td>
+                <thead>
+                  <tr>
+                    <th>INVESTIGATION</th>
+                    <th>PRIORITY</th>
+                    <th>CONFIDENCE</th>
+                    <th>REVIEW STATE</th>
+                    <th>ASSIGNED ANALYST</th>
+                    <th>EVIDENCE / CHALLENGES</th>
+                    <th>DUE</th>
                   </tr>
-                  );
-                })}</tbody>
+                </thead>
+                <tbody>
+                  {displayedQueue.map((item) => {
+                    const phase3 = normalizeDecisionPhase3(item);
+                    const blockingCount = phase3.blockingChallengeIds.length;
+                    const reopenedCount = phase3.reopenedChallengeIds.length;
+                    const totalChallenges = phase3.counts.total;
+                    return (
+                      <tr
+                        key={item.decision_id}
+                        className={selectedId === item.decision_id ? "selected-row" : ""}
+                        onClick={() => selectInvestigation(item.decision_id, { review: true })}
+                        tabIndex={0}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") {
+                            selectInvestigation(item.decision_id, { review: true });
+                          }
+                        }}
+                      >
+                        <td>
+                          <strong className="id-text">{item.investigation_id}</strong>
+                          <span className="subline">{item.decision_id}</span>
+                        </td>
+                        <td>
+                          <StatusBadge value={item.priority || "unassessed"} />
+                        </td>
+                        <td>
+                          <StatusBadge value={item.confidence || "unassessed"} />
+                        </td>
+                        <td>
+                          <StatusBadge value={item.status} />
+                          <span className="subline">{describeReviewStatus(item.status)}</span>
+                          {item.overdue && <span className="overdue-mark">Overdue</span>}
+                          {reopenedCount > 0 && (
+                            <span className="overdue-mark">Reopened ({reopenedCount})</span>
+                          )}
+                        </td>
+                        <td>{item.assigned_analyst_id || "Unassigned"}</td>
+                        <td>
+                          <span>
+                            {item.evidence_count} items · {item.conflicts.length} conflicts
+                          </span>
+                          {totalChallenges > 0 && (
+                            <span className="subline">
+                              {blockingCount > 0
+                                ? `${blockingCount} unresolved material challenge${blockingCount === 1 ? "" : "s"}`
+                                : `${totalChallenges} challenge${totalChallenges === 1 ? "" : "s"} resolved/advisory`}
+                            </span>
+                          )}
+                        </td>
+                        <td className="timestamp-cell">{formatTime(item.due_at)}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
               </table>
             </div>
-          ) : <div className="empty-state compact-empty">No open reviews are assigned or available to this analyst.</div>}
+          ) : (
+            <div className="empty-state compact-empty">
+              {queueFilter === "awaiting"
+                ? "No reviews are currently awaiting additional evidence."
+                : "No immediate analyst actions are pending. Submitted and resolved investigations remain visible in Recent investigations below."}
+            </div>
+          )}
         </section>
 
         <section className="content-card notification-panel">
-          <div className="section-heading"><div><div className="eyebrow">IN-APPLICATION</div><h2>Analyst notifications <span className="subtle-count">{notifications.filter((item) => !item.read_at).length} unread</span></h2></div></div>
-          {notifications.length ? <div className="notification-list">{notifications.slice(0, 8).map((notification) => (
-            <button type="button" className={`notification-item ${notification.read_at ? "is-read" : ""}`} key={notification.notification_id} onClick={() => openNotification(notification)}>
-              <span className="notification-event"><StatusBadge value={notification.event} /><span>{formatTime(notification.created_at)}</span></span>
-              <strong>{notification.payload?.investigation_id || notification.decision_id}</strong>
-              <span>{notification.delivery_status}{notification.delivery_error ? ` · ${notification.delivery_error}` : ""}</span>
-            </button>
-          ))}</div> : <div className="empty-state compact-empty">No persisted notifications for this analyst.</div>}
+          <div className="section-heading">
+            <div>
+              <div className="eyebrow">IN-APPLICATION</div>
+              <h2>
+                Analyst notifications{" "}
+                <span className="subtle-count">
+                  {notifications.filter((item) => !item.read_at).length} unread
+                </span>
+              </h2>
+            </div>
+          </div>
+          {notifications.length ? (
+            <div className="notification-list">
+              {notifications.slice(0, 8).map((notification) => (
+                <button
+                  type="button"
+                  className={`notification-item ${notification.read_at ? "is-read" : ""}`}
+                  key={notification.notification_id}
+                  onClick={() => openNotification(notification)}
+                >
+                  <span className="notification-event">
+                    <StatusBadge value={notification.event} />
+                    <span>{formatTime(notification.created_at)}</span>
+                  </span>
+                  <strong>{notification.payload?.investigation_id || notification.decision_id}</strong>
+                  <span>
+                    {notification.delivery_status}
+                    {notification.delivery_error ? ` · ${notification.delivery_error}` : ""}
+                  </span>
+                </button>
+              ))}
+            </div>
+          ) : (
+            <div className="empty-state compact-empty">
+              No persisted notifications for this analyst.
+            </div>
+          )}
         </section>
 
-        <section className="content-card investigation-card">
+        <section className="content-card investigation-card" id="investigations-section">
           <div className="section-heading">
             <div>
               <div className="eyebrow">INVESTIGATION QUEUE</div>
-              <h2>Recent investigations <span className="subtle-count">{overviewError ? "" : total}</span></h2>
+              <h2>
+                Recent investigations <span className="subtle-count">{overviewError ? "" : total}</span>
+              </h2>
             </div>
             <div className="table-actions">
               <label className="search-box">
                 <span aria-hidden="true">⌕</span>
-                <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search investigations" aria-label="Search investigations" />
+                <input
+                  value={query}
+                  onChange={(event) => setQuery(event.target.value)}
+                  placeholder="Search investigations"
+                  aria-label="Search investigations"
+                />
               </label>
-              <button className="button button-secondary compact" onClick={() => refreshDashboard()} disabled={refreshing}>↻</button>
+              <button
+                className="button button-secondary compact"
+                onClick={() => {
+                  refreshDashboard();
+                  setDecisionRefresh((c) => c + 1);
+                }}
+                disabled={refreshing}
+                title="Refresh investigations and reports"
+              >
+                ↻
+              </button>
             </div>
           </div>
           {overviewError ? (
-            <div className="empty-state"><div className="empty-icon">!</div><strong>Investigation list unavailable</strong><span>{overviewError}</span></div>
+            <div className="empty-state">
+              <div className="empty-icon">!</div>
+              <strong>Investigation list unavailable</strong>
+              <span>{overviewError}</span>
+            </div>
+          ) : !initialLoaded && refreshing ? (
+            <div className="detail-loading">
+              <span className="spinner" /> Loading persisted investigations…
+            </div>
           ) : decisions.length === 0 ? (
-            <div className="empty-state"><div className="empty-icon">⌕</div><strong>No investigations yet</strong><span>Submit an alert to run the real TrustSOC workflow and create the first persisted decision.</span><button className="button button-primary" onClick={() => setShowNewAlert(true)}>Start an investigation</button></div>
+            <div className="empty-state">
+              <div className="empty-icon">⌕</div>
+              <strong>No investigations yet</strong>
+              <span>
+                Submit an alert to run the real TrustSOC workflow and create the first persisted decision.
+              </span>
+              <button className="button button-primary" onClick={() => setShowNewAlert(true)}>
+                Start an investigation
+              </button>
+            </div>
           ) : visibleDecisions.length === 0 ? (
             <div className="empty-state compact-empty">No investigations match “{query}”.</div>
           ) : (
             <div className="table-scroll">
               <table className="investigation-table">
-                <thead><tr><th>INVESTIGATION / ALERT</th><th>DECISION</th><th>SUFFICIENCY &amp; CHALLENGES</th><th>REVIEW</th><th>AGENT ACTIVITY</th><th>CREATED</th><th /></tr></thead>
+                <thead>
+                  <tr>
+                    <th>INVESTIGATION / ALERT</th>
+                    <th>DECISION</th>
+                    <th>SUFFICIENCY &amp; CHALLENGES</th>
+                    <th>REVIEW</th>
+                    <th>AGENT ACTIVITY</th>
+                    <th>CREATED</th>
+                    <th />
+                  </tr>
+                </thead>
                 <tbody>
                   {visibleDecisions.map((item) => {
                     const phase3 = normalizeDecisionPhase3(item);
                     const overallStatus = phase3.evidenceSufficiency?.overall?.status;
                     return (
-                    <tr key={item.decision_id} className={selectedId === item.decision_id ? "selected-row" : ""} onClick={() => { setSelectedId(item.decision_id); setOpenReview(false); }} tabIndex={0} onKeyDown={(event) => { if (event.key === "Enter") { setSelectedId(item.decision_id); setOpenReview(false); } }}>
-                      <td><strong className="id-text">{item.investigation_id || "Investigation"}</strong><span className="subline">{item.alert_id || item.decision_id}</span></td>
-                      <td><StatusBadge value={item.decision_status} /></td>
-                      <td>
-                        {overallStatus ? <StatusBadge value={overallStatus} /> : <span className="muted">Legacy record</span>}
-                        {phase3.counts.total > 0 && (
-                          <span className="subline">
-                            {phase3.blockingChallengeIds.length > 0
-                              ? `${phase3.blockingChallengeIds.length} blocking · ${phase3.counts.total} total`
-                              : `${phase3.counts.total} challenge${phase3.counts.total === 1 ? "" : "s"}`}
-                            {phase3.reopenedChallengeIds.length > 0 ? ` · ${phase3.reopenedChallengeIds.length} reopened` : ""}
-                          </span>
-                        )}
-                      </td>
-                      <td>
-                        <StatusBadge value={item.review_status} />
-                        {phase3.reopenedChallengeIds.length > 0 && <span className="overdue-mark">Reopened</span>}
-                      </td>
-                      <td>
-                        <div className="agent-dots" title={AGENTS.map(([id, name]) => `${name}: ${item.agent_activity?.[id] || "missing"}`).join(" · ")}>
-                          {AGENTS.map(([id, name]) => <span key={id} className={`agent-dot dot-${item.agent_activity?.[id] || "missing"}`} aria-label={`${name}: ${item.agent_activity?.[id] || "missing"}`} />)}
-                        </div>
-                      </td>
-                      <td className="timestamp-cell">{formatTime(item.created_at)}</td>
-                      <td className="row-arrow">›</td>
-                    </tr>
+                      <tr
+                        key={item.decision_id}
+                        className={selectedId === item.decision_id ? "selected-row" : ""}
+                        onClick={() => selectInvestigation(item.decision_id, { review: false })}
+                        tabIndex={0}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") {
+                            selectInvestigation(item.decision_id, { review: false });
+                          }
+                        }}
+                      >
+                        <td>
+                          <strong className="id-text">{item.investigation_id || "Investigation"}</strong>
+                          <span className="subline">{item.alert_id || item.decision_id}</span>
+                        </td>
+                        <td>
+                          <StatusBadge value={item.decision_status} />
+                        </td>
+                        <td>
+                          {overallStatus ? (
+                            <StatusBadge value={overallStatus} />
+                          ) : (
+                            <span className="muted">Legacy record</span>
+                          )}
+                          {phase3.counts.total > 0 && (
+                            <span className="subline">
+                              {phase3.blockingChallengeIds.length > 0
+                                ? `${phase3.blockingChallengeIds.length} blocking · ${phase3.counts.total} total`
+                                : `${phase3.counts.total} challenge${phase3.counts.total === 1 ? "" : "s"}`}
+                              {phase3.reopenedChallengeIds.length > 0
+                                ? ` · ${phase3.reopenedChallengeIds.length} reopened`
+                                : ""}
+                            </span>
+                          )}
+                        </td>
+                        <td>
+                          <StatusBadge value={item.review_status} />
+                          {phase3.reopenedChallengeIds.length > 0 &&
+                            String(item.review_status || "").toUpperCase() !== "RESOLVED" && (
+                              <span className="overdue-mark">Reopened</span>
+                            )}
+                        </td>
+                        <td>
+                          <div
+                            className="agent-dots"
+                            title={agentMetrics
+                              .map(
+                                (m) =>
+                                  `${m.label}: ${item.agent_activity?.[m.agentId] || "not generated"}`,
+                              )
+                              .join(" · ")}
+                          >
+                            {agentMetrics.map((m) => (
+                              <span
+                                key={m.agentId}
+                                className={`agent-dot dot-${item.agent_activity?.[m.agentId] || "missing"}`}
+                                aria-label={`${m.label}: ${item.agent_activity?.[m.agentId] || "not generated"}`}
+                              />
+                            ))}
+                          </div>
+                        </td>
+                        <td className="timestamp-cell">{formatTime(item.created_at)}</td>
+                        <td className="row-arrow">›</td>
+                      </tr>
                     );
                   })}
                 </tbody>
@@ -583,41 +1091,106 @@ function App() {
           )}
         </section>
 
-        <section className="agent-activity-section">
+        <section className="agent-activity-section" id="agent-activity-section">
           <div className="section-heading activity-heading">
-            <div><div className="eyebrow">WORKFLOW HEALTH</div><h2>Agent activity</h2></div>
-            <span className="muted">{total} persisted investigation{total === 1 ? "" : "s"}</span>
+            <div>
+              <div className="eyebrow">WORKFLOW HEALTH</div>
+              <h2>Agent activity &amp; reliability</h2>
+            </div>
+            <span className="muted">
+              {overviewError
+                ? "Report metrics unavailable"
+                : !initialLoaded
+                  ? "Loading persisted reports…"
+                  : `${decisions.length} loaded investigation${decisions.length === 1 ? "" : "s"}`}
+            </span>
           </div>
-          {overviewError ? <div className="subtle-error">{overviewError}</div> : (
+          {overviewError ? (
+            <div className="subtle-error">{overviewError}</div>
+          ) : !initialLoaded && refreshing ? (
+            <div className="detail-loading">
+              <span className="spinner" /> Computing agent completion counts…
+            </div>
+          ) : (
             <div className="agent-overview-grid">
-              {AGENTS.map(([id, name]) => {
-                const seen = decisions.filter((item) => item.agent_activity?.[id]).length;
-                const complete = decisions.filter((item) => item.agent_activity?.[id] === "completed").length;
-                return (
-                  <article className="agent-overview-card" key={id}>
-                    <span className={`agent-status-icon ${seen ? "is-active" : ""}`}>{seen ? "✓" : "—"}</span>
-                    <div className="agent-overview-copy"><strong>{name}</strong><span>{seen ? `${complete} completed reports of ${seen}` : "No report activity recorded"}</span></div>
-                    <span className="agent-activity-bar"><i style={{ width: seen ? `${(complete / seen) * 100}%` : "0%" }} /></span>
-                  </article>
-                );
-              })}
+              {agentMetrics.map((metric) => (
+                <article className="agent-overview-card" key={metric.agentId}>
+                  <span
+                    className={`agent-status-icon tone-${metric.indicatorTone}`}
+                    aria-label={`${metric.label}: ${metric.statusSummary}`}
+                  >
+                    {metric.indicatorGlyph}
+                  </span>
+                  <div className="agent-overview-copy">
+                    <strong>{metric.label}</strong>
+                    <span>{metric.statusSummary}</span>
+                  </div>
+                  <span className="agent-activity-bar">
+                    <i
+                      className={`tone-${metric.indicatorTone}`}
+                      style={{ width: `${metric.completionPercent}%` }}
+                    />
+                  </span>
+                </article>
+              ))}
             </div>
           )}
         </section>
 
         <section className="details-section" id="investigation-details">
           <div className="section-heading details-title">
-            <div><div className="eyebrow">DECISION WORKSPACE</div><h2>Investigation details</h2></div>
-            {selectedDecision && <span className="detail-id">{selectedDecision.investigation_id}</span>}
+            <div>
+              <div className="eyebrow">DECISION WORKSPACE</div>
+              <h2>Investigation details</h2>
+            </div>
+            {selectedDecision && (
+              <span className="detail-id">{selectedDecision.investigation_id}</span>
+            )}
           </div>
-          {decisionLoading ? <div className="detail-loading"><span className="spinner" /> Loading persisted decision…</div>
-            : decisionError ? <div className="detail-error" role="alert"><strong>Could not load decision</strong><span>{decisionError}</span><button className="button button-secondary" onClick={() => setDecisionRefresh((current) => current + 1)}>Retry</button></div>
-              : selectedDecision ? <DecisionDetails decision={selectedDecision} reliability={reliability} reliabilityError={reliabilityError} actor={analyst} analysts={analysts} openReview={openReview} onFeedbackSaved={handleReviewUpdated} />
-                : <div className="content-card empty-detail"><div className="empty-icon">◈</div><strong>Select an investigation</strong><span>Choose a persisted alert above to inspect findings, evidence, trust, and review history.</span></div>}
+          {decisionLoading ? (
+            <div className="detail-loading">
+              <span className="spinner" /> Loading persisted decision…
+            </div>
+          ) : decisionError ? (
+            <div className="detail-error" role="alert">
+              <strong>Could not load decision</strong>
+              <span>{decisionError}</span>
+              <button
+                className="button button-secondary"
+                onClick={() => setDecisionRefresh((current) => current + 1)}
+              >
+                Retry
+              </button>
+            </div>
+          ) : selectedDecision ? (
+            <DecisionDetails
+              key={selectedDecision.decision_id}
+              decision={selectedDecision}
+              reliability={reliability}
+              reliabilityError={reliabilityError}
+              actor={analyst}
+              analysts={analysts}
+              openReview={openReview}
+              onFeedbackSaved={handleReviewUpdated}
+              onInspect={setInspectPayload}
+            />
+          ) : (
+            <div className="content-card empty-detail">
+              <div className="empty-icon">◈</div>
+              <strong>Select an investigation</strong>
+              <span>
+                Choose a persisted alert above to inspect findings, evidence, trust, and review history.
+              </span>
+            </div>
+          )}
         </section>
       </main>
 
-      {showNewAlert && <NewAlertDialog onClose={() => setShowNewAlert(false)} onCreated={handleCreated} />}
+      {showNewAlert && (
+        <NewAlertDialog onClose={() => setShowNewAlert(false)} onCreated={handleCreated} />
+      )}
+
+      <ExpandedViewerModal payload={inspectPayload} onClose={() => setInspectPayload(null)} />
     </div>
   );
 }

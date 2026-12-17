@@ -6,13 +6,37 @@ import {
   CHALLENGE_RESOLUTION_STATUSES,
   buildAnalystEvidenceItem,
   buildPhase3FeedbackPayload,
+  classifyEvidenceForChallenge,
+  describeChallengeGuidance,
+  describeSufficiencyGap,
   formatApiErrorMessage,
   formatChallengeDisplayState,
   getApprovalBlockers,
   getEligibleResolutionEvidence,
+  groupEvidenceByCategory,
   normalizeDecisionPhase3,
   validateAndBuildChallengeResolutions,
 } from "../src/challenges.js";
+import { listInvestigations } from "../src/api.js";
+import {
+  computeAgentActivityMetrics,
+  computeOverviewMetrics,
+  deduplicateDecisions,
+  describeLifecycleEvent,
+  describeReviewStatus,
+  formatInspectableContent,
+  isExpandedModalCloseKey,
+  partitionReviewQueue,
+  persistActiveSection,
+  persistDetailTab,
+  persistSelectedDecisionId,
+  persistSidebarCollapsed,
+  resolveActiveSection,
+  resolveDetailTab,
+  resolveSelectedDecisionId,
+  resolveSidebarCollapsed,
+  summarizeInspectableContent,
+} from "../src/dashboardState.js";
 import {
   THEME_STORAGE_KEY,
   THEMES,
@@ -628,4 +652,260 @@ test("11. Excludes failed-specialist-only evidence and handles queue items with 
   const queuePhase3 = normalizeDecisionPhase3(queueItem);
   assert.equal(queuePhase3.counts.total, 1);
   assert.deepEqual(queuePhase3.blockingChallengeIds, ["missing_specialist_report:threat_intelligence"]);
+});
+
+test("12. Agent activity counters never emit green success when 0 completed of 2", () => {
+  const incompletePair = [
+    {
+      decision_id: "dec-1",
+      agent_activity: {
+        threat_intelligence: "partial",
+        context_analysis: "completed",
+        risk_assessment: "insufficient_information",
+        decision_intelligence: "partial",
+      },
+    },
+    {
+      decision_id: "dec-2",
+      agent_activity: {
+        threat_intelligence: "insufficient_information",
+        context_analysis: "completed",
+        risk_assessment: "failed",
+        decision_intelligence: "partial",
+      },
+    },
+    // Duplicate entry must not be double-counted:
+    {
+      decision_id: "dec-2",
+      agent_activity: {
+        threat_intelligence: "insufficient_information",
+        context_analysis: "completed",
+        risk_assessment: "failed",
+        decision_intelligence: "partial",
+      },
+    },
+  ];
+
+  const metrics = computeAgentActivityMetrics(incompletePair);
+  const ti = metrics.find((m) => m.agentId === "threat_intelligence");
+  const ca = metrics.find((m) => m.agentId === "context_analysis");
+  const ra = metrics.find((m) => m.agentId === "risk_assessment");
+
+  assert.equal(ti.denominator, 2);
+  assert.equal(ti.completed, 0);
+  assert.equal(ti.partial, 2);
+  assert.notEqual(ti.indicatorTone, "ok");
+  assert.notEqual(ti.indicatorGlyph, "✓");
+  assert.match(ti.statusSummary, /0 completed of 2/);
+
+  assert.equal(ca.completed, 2);
+  assert.equal(ca.indicatorTone, "ok");
+  assert.equal(ca.indicatorGlyph, "✓");
+
+  assert.equal(ra.failed, 1);
+  assert.equal(ra.indicatorTone, "danger");
+
+  const emptyMetrics = computeAgentActivityMetrics([]);
+  assert.equal(emptyMetrics[0].denominator, 0);
+  assert.equal(emptyMetrics[0].indicatorTone, "muted");
+  assert.equal(emptyMetrics[0].indicatorGlyph, "—");
+
+  // Enriches agent activity from loaded selectedDecision without requiring list reload:
+  const enriched = computeAgentActivityMetrics(
+    [{ decision_id: "dec-3", agent_activity: { threat_intelligence: "running" } }],
+    {
+      decision_id: "dec-3",
+      specialist_reports: { threat_intelligence: { status: "completed" } },
+    },
+  );
+  assert.equal(enriched[0].completed, 1);
+});
+
+test("13. Pagination loads multiple investigations with cache no-store", async () => {
+  const seenUrls = [];
+  const seenOptions = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    seenUrls.push(url);
+    seenOptions.push(options);
+    const offset = url.includes("offset=100") ? 100 : 0;
+    return {
+      ok: true,
+      json: async () => ({
+        decisions: offset === 0
+          ? [{ decision_id: "dec-a", investigation_id: "inv-a" }]
+          : [{ decision_id: "dec-b", investigation_id: "inv-b" }],
+        total: 101,
+        limit: 100,
+        offset,
+      }),
+    };
+  };
+  try {
+    const res = await listInvestigations();
+    assert.equal(res.total, 101);
+    assert.deepEqual(
+      deduplicateDecisions(res.decisions).map((d) => d.decision_id),
+      ["dec-a", "dec-b"],
+    );
+    assert.equal(seenUrls.length, 2);
+    assert.equal(seenOptions[0].cache, "no-store");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("14. Partitions review queue after submission, More Evidence Requested, Resolved, and Reopened", () => {
+  const reviews = [
+    { decision_id: "dec-pending", status: "PENDING", reopened_challenge_ids: [] },
+    { decision_id: "dec-more-ev", status: "MORE_EVIDENCE_REQUESTED", reopened_challenge_ids: [] },
+    { decision_id: "dec-resolved", status: "RESOLVED", reopened_challenge_ids: [] },
+    { decision_id: "dec-reopened", status: "ASSIGNED", reopened_challenge_ids: ["ch-mat-1"] },
+  ];
+
+  const partitioned = partitionReviewQueue(reviews);
+  assert.deepEqual(
+    partitioned.actionable.map((r) => r.decision_id),
+    ["dec-pending", "dec-reopened"],
+  );
+  assert.deepEqual(
+    partitioned.awaitingEvidence.map((r) => r.decision_id),
+    ["dec-more-ev"],
+  );
+  assert.deepEqual(
+    partitioned.resolved.map((r) => r.decision_id),
+    ["dec-resolved"],
+  );
+
+  const decisions = [
+    { decision_id: "dec-pending", review_required: true, review_status: "PENDING" },
+    { decision_id: "dec-more-ev", review_required: true, review_status: "MORE_EVIDENCE_REQUESTED" },
+    { decision_id: "dec-resolved", review_required: true, review_status: "RESOLVED" },
+    { decision_id: "dec-reopened", review_required: true, review_status: "ASSIGNED" },
+  ];
+  const overview = computeOverviewMetrics(decisions, reviews);
+  assert.equal(overview.needsAction, 2);
+  assert.equal(overview.awaitingEvidence, 1);
+  assert.equal(overview.reviewed, 1);
+
+  // Request More Evidence keeps material blockers intact; genuine resolution clears them:
+  const moreEvidenceDecision = samplePhase3Decision({
+    review_status: { required: true, status: "MORE_EVIDENCE_REQUESTED" },
+  });
+  assert.equal(getApprovalBlockers(moreEvidenceDecision).blocked, true);
+
+  const resolvedDecision = samplePhase3Decision({
+    review_status: { required: true, status: "RESOLVED" },
+    challenge_resolutions: [
+      {
+        challenge_id: "ch-mat-1",
+        category: "contradictory_evidence",
+        materiality: "material",
+        status: "resolved_with_evidence",
+        blocking: false,
+        reopened: false,
+      },
+    ],
+    blocking_challenge_ids: [],
+    unresolved_material_challenge_ids: [],
+    has_unresolved_material_challenges: false,
+  });
+  assert.equal(getApprovalBlockers(resolvedDecision).blocked, false);
+  assert.deepEqual(getApprovalBlockers(resolvedDecision).blockingChallengeIds, []);
+});
+
+test("15. Plain-language challenge guidance, asset-only restriction, evidence grouping, modal & UI persistence", () => {
+  assert.match(
+    describeSufficiencyGap("identity_telemetry").what,
+    /which user or account was involved/i,
+  );
+  assert.match(
+    describeSufficiencyGap("severity").what,
+    /how serious this event is/i,
+  );
+  assert.match(
+    describeSufficiencyGap("software_context").what,
+    /affected software or software version/i,
+  );
+
+  // Asset identifier alone must not match a missing severity or missing identity challenge:
+  const decisionWithAssetOnly = samplePhase3Decision({
+    evidence: {
+      context: [
+        {
+          evidence_id: "ev-asset-id",
+          kind: "observed",
+          source_id: "cmdb-1",
+          source_name: "CMDB Asset Record",
+          value: { asset_id: "srv-01" },
+          provenance: { category: "asset_and_vulnerability_context", field_path: "asset.asset_id" },
+        },
+        {
+          evidence_id: "ev-inf-bad",
+          kind: "inferred",
+          source_id: "risk-agent",
+          source_name: "Inferred Severity",
+          value: { severity: "high" },
+          provenance: { category: "security_event_context", field_path: "severity" },
+        },
+      ],
+      specialists: {},
+      decision: [],
+    },
+  });
+
+  const severityChallenge = {
+    challengeId: "ch-sev-missing",
+    category: "missing_critical_context",
+    materiality: "material",
+    targetScope: "risk_dimension",
+    targetId: "severity",
+    missingContextCategories: [],
+    supportingEvidenceIds: [],
+  };
+  const classifiedSev = classifyEvidenceForChallenge(decisionWithAssetOnly, severityChallenge);
+  assert.equal(classifiedSev.eligibleMatchingCount, 0);
+  assert.equal(classifiedSev.ineligibleItems.length, 1);
+  assert.equal(classifiedSev.eligibleGroups[0].items[0].matchesChallengeRequirements, false);
+  assert.match(
+    classifiedSev.eligibleGroups[0].items[0].mismatchReason,
+    /Asset identifier alone/i,
+  );
+
+  const guidanceZero = describeChallengeGuidance(severityChallenge, 0);
+  assert.match(guidanceZero.nextStep, /Request More Evidence/i);
+
+  // Evidence grouping builds only non-empty categories:
+  const categories = groupEvidenceByCategory(decisionWithAssetOnly);
+  assert.equal(categories.length, 2);
+  assert.deepEqual(
+    categories.map((g) => g.categoryKey),
+    ["asset_and_vulnerability_context", "security_event_context"],
+  );
+
+  // Expanded viewer formatting & Escape key + lifecycle label + sidebar/tab persistence:
+  assert.match(formatInspectableContent({ a: 1, b: "test" }), /"a": 1/);
+  assert.equal(summarizeInspectableContent("   short   text   ", 40), "short text");
+  assert.equal(isExpandedModalCloseKey({ key: "Escape" }), true);
+  assert.equal(isExpandedModalCloseKey({ key: "Enter" }), false);
+  assert.equal(
+    describeLifecycleEvent({ event: "analyst_decision_submitted", payload: { action: "request_more_evidence" } }),
+    "Submitted decision: Request more evidence",
+  );
+  assert.match(describeReviewStatus("MORE_EVIDENCE_REQUESTED"), /awaiting additional evidence/i);
+
+  const map = new Map();
+  const store = {
+    getItem: (k) => map.get(k) ?? null,
+    setItem: (k, v) => map.set(k, v),
+    removeItem: (k) => map.delete(k),
+  };
+  persistSidebarCollapsed(true, store);
+  assert.equal(resolveSidebarCollapsed(store), true);
+  persistActiveSection("review-queue", store);
+  assert.equal(resolveActiveSection(store), "review-queue");
+  persistSelectedDecisionId("dec-xyz", store);
+  assert.equal(resolveSelectedDecisionId(store), "dec-xyz");
+  persistDetailTab("evidence", store);
+  assert.equal(resolveDetailTab("reports", store), "evidence");
 });

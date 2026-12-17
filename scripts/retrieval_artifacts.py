@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 import os
 import tempfile
 import uuid
@@ -13,6 +14,8 @@ METADATA_SCHEMA_VERSION = 1
 MANIFEST_SCHEMA_VERSION = 1
 EXPECTED_INDEX_TYPE = "IndexFlatL2"
 EXPECTED_METRIC_TYPE = "METRIC_L2"
+NORMALIZE_EMBEDDINGS = True
+EMBEDDING_NORMALIZATION_MODE = "l2_unit"
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 KB_DIR = PROJECT_DIR / "data" / "knowledge_base" / "mitre_attack"
 DOCS_PATH = KB_DIR / "mitre_attack_documents.json"
@@ -45,14 +48,117 @@ def _index_metric_name(faiss_module, index):
     return EXPECTED_METRIC_TYPE
 
 
+def validate_corpus_documents(documents):
+    """Validate MITRE corpus documents before indexing or searching."""
+    if not isinstance(documents, list) or not documents:
+        raise ArtifactError("The MITRE document collection is empty or malformed.")
+    seen_technique_ids = set()
+    for position, document in enumerate(documents):
+        if not isinstance(document, dict):
+            raise ArtifactError(
+                f"MITRE document at position {position} must be a JSON object."
+            )
+        text = document.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise ArtifactError(
+                f"MITRE document at position {position} is missing non-empty text."
+            )
+        if "technique_id" in document:
+            technique_id = document.get("technique_id")
+            if not isinstance(technique_id, str) or not technique_id.strip():
+                raise ArtifactError(
+                    f"MITRE document at position {position} has an invalid technique_id."
+                )
+            normalized_tid = technique_id.strip().upper()
+            if normalized_tid in seen_technique_ids:
+                raise ArtifactError(
+                    f"Duplicate technique_id detected in corpus: {technique_id}"
+                )
+            seen_technique_ids.add(normalized_tid)
+    return documents
+
+
+def _embedding_rows_finite(embeddings):
+    if hasattr(embeddings, "tolist"):
+        try:
+            embeddings = embeddings.tolist()
+        except TypeError:
+            pass
+    if isinstance(embeddings, (list, tuple)):
+        for row in embeddings:
+            if not isinstance(row, (list, tuple)):
+                return False
+            for val in row:
+                try:
+                    if not math.isfinite(float(val)):
+                        return False
+                except (TypeError, ValueError):
+                    return False
+    return True
+
+
+def _l2_normalize_matrix(embeddings):
+    if not hasattr(embeddings, "tolist"):
+        return embeddings
+    try:
+        rows = embeddings.tolist()
+    except TypeError:
+        return embeddings
+    if not isinstance(rows, list) or not rows:
+        return embeddings
+    normalized_rows = []
+    for row in rows:
+        norm = math.sqrt(sum(float(v) * float(v) for v in row))
+        if norm > 0.0:
+            normalized_rows.append([float(v) / norm for v in row])
+        else:
+            normalized_rows.append([float(v) for v in row])
+    try:
+        import numpy as np  # local import to stay lightweight
+        return np.asarray(normalized_rows, dtype="float32")
+    except ImportError:
+        return normalized_rows
+
+
+def validate_embeddings(embeddings, *, expected_count=None, expected_dimension=None):
+    """Validate embedding matrix shape, dimensionality, and numerical finiteness."""
+    if embeddings is None:
+        raise ArtifactError("Embedding output is None.")
+    size = getattr(embeddings, "size", None)
+    if size == 0:
+        raise ArtifactError("Embedding output is empty.")
+    ndim = getattr(embeddings, "ndim", None)
+    if ndim is None and hasattr(embeddings, "shape"):
+        ndim = len(embeddings.shape)
+    if ndim != 2:
+        raise ArtifactError("Embedding output must be a 2D array.")
+    shape = getattr(embeddings, "shape", None)
+    if not isinstance(shape, (tuple, list)) or len(shape) != 2:
+        raise ArtifactError("Embedding output has an invalid shape.")
+    row_count, dim = int(shape[0]), int(shape[1])
+    if row_count <= 0 or dim <= 0:
+        raise ArtifactError("Embedding output dimensions must be positive.")
+    if expected_count is not None and row_count != expected_count:
+        raise ArtifactError("Embedding output does not match the document collection.")
+    if expected_dimension is not None and dim != expected_dimension:
+        raise ArtifactError(
+            f"Embedding dimension {dim} does not match expected dimension {expected_dimension}."
+        )
+    if not _embedding_rows_finite(embeddings):
+        raise ArtifactError("Embedding output contains non-finite values.")
+    return embeddings
+
+
 def validate_index(
     index,
     documents,
     metadata,
     faiss_module,
     model_name=MODEL_NAME,
+    normalize_embeddings=NORMALIZE_EMBEDDINGS,
 ):
     """Validate a FAISS index and its metadata against the corpus."""
+    validate_corpus_documents(documents)
     if not isinstance(metadata, dict):
         raise ArtifactError("FAISS metadata must be a JSON object.")
     if metadata.get("schema_version") != METADATA_SCHEMA_VERSION:
@@ -61,6 +167,10 @@ def validate_index(
         raise ArtifactError("FAISS metadata index type is not supported.")
     if metadata.get("metric_type") != EXPECTED_METRIC_TYPE:
         raise ArtifactError("FAISS metadata metric type is not supported.")
+    if metadata.get("normalize_embeddings") is not bool(normalize_embeddings):
+        raise ArtifactError(
+            "Embedding normalization configuration does not match the FAISS metadata."
+        )
     if index.__class__.__name__ != EXPECTED_INDEX_TYPE:
         raise ArtifactError("FAISS index type is not IndexFlatL2.")
     if _index_metric_name(faiss_module, index) != EXPECTED_METRIC_TYPE:
@@ -215,7 +325,13 @@ def load_validated_index_with_metadata(
         return index, metadata
 
 
-def _metadata(documents, dimension, model_name, generation):
+def _metadata(
+    documents,
+    dimension,
+    model_name,
+    generation,
+    normalize_embeddings=NORMALIZE_EMBEDDINGS,
+):
     return {
         "schema_version": METADATA_SCHEMA_VERSION,
         "generation": generation,
@@ -225,6 +341,10 @@ def _metadata(documents, dimension, model_name, generation):
         "document_count": len(documents),
         "index_type": EXPECTED_INDEX_TYPE,
         "metric_type": EXPECTED_METRIC_TYPE,
+        "normalize_embeddings": bool(normalize_embeddings),
+        "embedding_normalization": (
+            EMBEDDING_NORMALIZATION_MODE if normalize_embeddings else "none"
+        ),
     }
 
 
@@ -237,8 +357,10 @@ def build_or_reuse_index(
     documents,
     model,
     model_name=MODEL_NAME,
+    normalize_embeddings=NORMALIZE_EMBEDDINGS,
 ):
     """Reuse a valid generation or publish a new one through the manifest."""
+    validate_corpus_documents(documents)
     previous_generation = None
     if MANIFEST_PATH.exists():
         active_generation, designated_previous = _read_manifest()
@@ -280,21 +402,56 @@ def build_or_reuse_index(
         raise ValueError("The MITRE document collection is empty.")
 
     texts = [document.get("text", "") for document in documents]
-    embeddings = model.encode(
-        texts,
-        show_progress_bar=True,
-        convert_to_numpy=True,
-    ).astype("float32")
-    if embeddings.ndim != 2 or embeddings.shape[0] != len(documents):
-        raise ValueError("Embedding output does not match the document collection.")
+    try:
+        embeddings = model.encode(
+            texts,
+            show_progress_bar=True,
+            convert_to_numpy=True,
+            normalize_embeddings=bool(normalize_embeddings),
+        ).astype("float32")
+    except TypeError:
+        embeddings = model.encode(
+            texts,
+            show_progress_bar=True,
+            convert_to_numpy=True,
+        ).astype("float32")
+    if normalize_embeddings:
+        embeddings = _l2_normalize_matrix(embeddings)
+    model_dim = (
+        model.get_sentence_embedding_dimension()
+        if hasattr(model, "get_sentence_embedding_dimension")
+        and callable(model.get_sentence_embedding_dimension)
+        else None
+    )
+    expected_dim = (
+        model_dim
+        if isinstance(model_dim, int) and not isinstance(model_dim, bool)
+        else None
+    )
+    validate_embeddings(
+        embeddings,
+        expected_count=len(documents),
+        expected_dimension=expected_dim,
+    )
 
     index = faiss_module.IndexFlatL2(embeddings.shape[1])
     index.add(embeddings)
     generation = uuid.uuid4().hex
     metadata = _metadata(
-        documents, embeddings.shape[1], model_name, generation
+        documents,
+        embeddings.shape[1],
+        model_name,
+        generation,
+        normalize_embeddings=normalize_embeddings,
     )
-    validate_index(index, documents, metadata, faiss_module, model_name)
+    validate_index(
+        index,
+        documents,
+        metadata,
+        faiss_module,
+        model_name,
+        normalize_embeddings=normalize_embeddings,
+    )
 
     KB_DIR.mkdir(parents=True, exist_ok=True)
     final_index, final_metadata = _generation_paths(generation)

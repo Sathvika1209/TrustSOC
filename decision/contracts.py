@@ -1009,7 +1009,9 @@ def adapt_legacy_threat_intel_report(
                 "retrieval_status": candidate.get(
                     "retrieval_status", "candidate_retrieved"
                 ),
+                "retrieval_rank": candidate.get("retrieval_rank"),
                 "retrieval_distance": candidate.get("retrieval_distance"),
+                "similarity_score": candidate.get("similarity_score"),
                 "reference_type": "MITRE ATT&CK candidate",
             },
             relevance=(

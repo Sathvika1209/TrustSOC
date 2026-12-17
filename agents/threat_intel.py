@@ -43,7 +43,10 @@ class ThreatIntelAgent:
             ) from error
 
         try:
-            self.model = demo.SentenceTransformer(demo.MODEL_NAME)
+            self.model = demo.create_embedding_model(demo.MODEL_NAME)
+        except RetrievalModelError:
+            logger.exception("Failed to load MITRE embedding model.")
+            raise
         except (ImportError, OSError, RuntimeError, ValueError) as error:
             logger.exception("Failed to load MITRE embedding model.")
             raise RetrievalModelError() from error
