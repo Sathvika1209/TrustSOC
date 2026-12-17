@@ -19,12 +19,23 @@ from feedback.models import (
     ReliabilityState,
     canonical_json,
 )
+from policy.conflicts import PolicyConflictError, detect_policy_conflicts
+from policy.loader import (
+    PolicyIntegrityError,
+    extract_policy_snapshot_from_decision_report,
+    resolve_effective_policy_from_versions,
+)
 from policy.models import (
     DEFAULT_ORG_ID,
     DEFAULT_POLICY_TIMESTAMP,
+    OrganizationPolicy,
+    PolicyStatus,
+    build_default_policy,
+    canonical_policy_json,
     format_utc_timestamp,
     is_valid_identifier,
 )
+from policy.validation import require_valid_policy
 
 
 _AGENT_IDS = (
@@ -44,7 +55,7 @@ _TENANT_TABLES = (
     "notifications",
 )
 _VALID_ORGANIZATION_STATUSES = frozenset({"active", "suspended", "archived"})
-CURRENT_SCHEMA_VERSION = 3
+CURRENT_SCHEMA_VERSION = 4
 
 
 def _digest(serialized: str) -> str:
@@ -103,6 +114,24 @@ class OrganizationScopedStore:
 
     def get_organization(self) -> dict[str, Any] | None:
         return self._store.get_organization(self._organization_id)
+
+    def save_policy(self, policy: OrganizationPolicy) -> OrganizationPolicy:
+        return self._store.save_policy_for_org(self._organization_id, policy)
+
+    def get_policy_version(self, version: int) -> OrganizationPolicy | None:
+        return self._store.get_policy_version_for_org(self._organization_id, version)
+
+    def list_policies(
+        self, *, status: PolicyStatus | str | None = None
+    ) -> tuple[OrganizationPolicy, ...]:
+        return self._store.list_policies_for_org(self._organization_id, status=status)
+
+    def get_effective_policy(
+        self, effective_at: datetime | None = None
+    ) -> OrganizationPolicy:
+        return self._store.get_effective_policy_for_org(
+            self._organization_id, effective_at=effective_at
+        )
 
     def put_analyst(
         self,
@@ -352,13 +381,19 @@ class FeedbackStore:
             if not has_legacy_tables:
                 self._create_v3_schema(connection)
                 self._seed_default_organization(connection)
+                self._ensure_v4_policy_schema(connection)
+                self._seed_default_policy(connection)
             else:
-                self._ensure_legacy_v2_tables(connection)
-                self._migrate_legacy_to_v3(connection)
+                if locked_version < 3:
+                    self._ensure_legacy_v2_tables(connection)
+                    self._migrate_legacy_to_v3(connection)
+                if locked_version < 4:
+                    self._ensure_v4_policy_schema(connection)
+                    self._seed_default_policy(connection)
                 fk_violations = connection.execute("PRAGMA foreign_key_check").fetchall()
                 if fk_violations:
                     raise sqlite3.IntegrityError(
-                        "Legacy database failed foreign-key verification during multi-org migration."
+                        "Legacy database failed foreign-key verification during migration."
                     )
             connection.execute(f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION}")
             connection.commit()
@@ -380,6 +415,84 @@ class FeedbackStore:
             """,
             (DEFAULT_ORG_ID, "Default Organization", default_stamp, default_stamp),
         )
+
+    @staticmethod
+    def _seed_default_policy(connection: sqlite3.Connection) -> None:
+        default_policy = build_default_policy()
+        connection.execute(
+            """
+            INSERT INTO organization_policies (
+                organization_id, policy_id, version, status,
+                effective_from, created_at, created_by,
+                supersedes_policy_version, schema_version,
+                policy_json, content_hash
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(organization_id, version) DO NOTHING
+            """,
+            (
+                default_policy.organization_id,
+                default_policy.policy_id,
+                default_policy.version,
+                default_policy.status.value,
+                format_utc_timestamp(default_policy.effective_from),
+                format_utc_timestamp(default_policy.created_at),
+                default_policy.created_by,
+                default_policy.supersedes_policy_version,
+                default_policy.schema_version,
+                canonical_policy_json(default_policy.to_dict()),
+                default_policy.content_hash,
+            ),
+        )
+
+    @staticmethod
+    def _ensure_v4_policy_schema(connection: sqlite3.Connection) -> None:
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS organization_policies (
+                organization_id TEXT NOT NULL
+                    REFERENCES organizations(organization_id),
+                policy_id TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                status TEXT NOT NULL
+                    CHECK (status IN ('draft', 'active', 'archived')),
+                effective_from TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                created_by TEXT NOT NULL,
+                supersedes_policy_version INTEGER,
+                schema_version INTEGER NOT NULL,
+                policy_json TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                PRIMARY KEY (organization_id, version),
+                UNIQUE (organization_id, policy_id, version),
+                FOREIGN KEY (organization_id, supersedes_policy_version)
+                    REFERENCES organization_policies(organization_id, version)
+            )
+        """)
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS organization_policies_effective_idx
+            ON organization_policies(
+                organization_id, status, effective_from DESC, version DESC
+            )
+        """)
+        connection.execute("""
+            CREATE TRIGGER IF NOT EXISTS prevent_organization_policies_mutation
+            BEFORE UPDATE ON organization_policies
+            BEGIN
+                SELECT RAISE(
+                    ABORT,
+                    'Persisted organization policy versions are immutable and cannot be modified.'
+                );
+            END
+        """)
+        connection.execute("""
+            CREATE TRIGGER IF NOT EXISTS prevent_organization_policies_deletion
+            BEFORE DELETE ON organization_policies
+            BEGIN
+                SELECT RAISE(
+                    ABORT,
+                    'Persisted organization policy versions are immutable and cannot be deleted.'
+                );
+            END
+        """)
 
     def _create_v3_schema(self, connection: sqlite3.Connection) -> None:
         connection.execute("""
@@ -1232,6 +1345,179 @@ class FeedbackStore:
         return updated
 
     # ------------------------------------------------------------------
+    # Organization-scoped immutable policy storage
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _deserialize_verified_policy(
+        row: sqlite3.Row, organization_id: str
+    ) -> OrganizationPolicy:
+        try:
+            raw = json.loads(row["policy_json"])
+        except (TypeError, json.JSONDecodeError) as error:
+            raise PolicyIntegrityError(
+                f"Stored policy JSON for organization {organization_id!r} "
+                f"version {row['version']} is corrupt."
+            ) from error
+        if not isinstance(raw, dict):
+            raise PolicyIntegrityError("Stored policy payload must be a JSON object.")
+        if raw.get("content_hash") != row["content_hash"]:
+            raise PolicyIntegrityError(
+                f"Stored policy hash mismatch for organization {organization_id!r} "
+                f"version {row['version']}."
+            )
+        try:
+            policy = require_valid_policy(raw, require_content_hash=True)
+            policy.assert_belongs_to_organization(organization_id)
+            if (
+                policy.policy_id != row["policy_id"]
+                or policy.version != row["version"]
+                or policy.status.value != row["status"]
+                or policy.content_hash != row["content_hash"]
+            ):
+                raise PolicyIntegrityError(
+                    "Stored policy columns do not match serialized policy metadata."
+                )
+            conflicts = detect_policy_conflicts(policy)
+            if conflicts.has_conflicts:
+                raise PolicyConflictError(conflicts.conflicts)
+        except (
+            PermissionError,
+            PolicyConflictError,
+            TypeError,
+            ValueError,
+        ) as error:
+            raise PolicyIntegrityError(
+                f"Stored policy for organization {organization_id!r} version "
+                f"{row['version']} failed validation: {error}"
+            ) from error
+        return policy
+
+    def save_policy_for_org(
+        self, organization_id: str, policy: OrganizationPolicy
+    ) -> OrganizationPolicy:
+        org_id = _require_organization_id(organization_id)
+        if not isinstance(policy, OrganizationPolicy):
+            raise TypeError("policy must be an OrganizationPolicy instance.")
+        policy.assert_belongs_to_organization(org_id)
+        validated = require_valid_policy(policy)
+        conflicts = detect_policy_conflicts(validated)
+        if conflicts.has_conflicts:
+            raise PolicyConflictError(conflicts.conflicts)
+        if not validated.verify_content_hash():
+            raise PolicyIntegrityError(
+                "Policy content_hash failed verification before persistence."
+            )
+        serialized = canonical_policy_json(validated.to_dict())
+        with self.transaction() as connection:
+            org_row = connection.execute(
+                "SELECT 1 FROM organizations WHERE organization_id = ?",
+                (org_id,),
+            ).fetchone()
+            if org_row is None:
+                raise ValueError(f"Organization {org_id!r} does not exist.")
+            existing = connection.execute(
+                "SELECT 1 FROM organization_policies "
+                "WHERE organization_id = ? AND version = ?",
+                (org_id, validated.version),
+            ).fetchone()
+            if existing is not None:
+                raise ValueError(
+                    f"Policy version {validated.version} already exists for "
+                    f"organization {org_id!r}."
+                )
+            if validated.supersedes_policy_version is not None:
+                parent_row = connection.execute(
+                    "SELECT 1 FROM organization_policies "
+                    "WHERE organization_id = ? AND version = ?",
+                    (org_id, validated.supersedes_policy_version),
+                ).fetchone()
+                if parent_row is None:
+                    raise ValueError(
+                        f"Superseded policy version {validated.supersedes_policy_version} "
+                        f"does not exist for organization {org_id!r}."
+                    )
+            connection.execute(
+                """
+                INSERT INTO organization_policies (
+                    organization_id, policy_id, version, status,
+                    effective_from, created_at, created_by,
+                    supersedes_policy_version, schema_version,
+                    policy_json, content_hash
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    org_id,
+                    validated.policy_id,
+                    validated.version,
+                    validated.status.value,
+                    format_utc_timestamp(validated.effective_from),
+                    format_utc_timestamp(validated.created_at),
+                    validated.created_by,
+                    validated.supersedes_policy_version,
+                    validated.schema_version,
+                    serialized,
+                    validated.content_hash,
+                ),
+            )
+        return validated
+
+    def get_policy_version_for_org(
+        self, organization_id: str, version: int
+    ) -> OrganizationPolicy | None:
+        org_id = _require_organization_id(organization_id)
+        if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+            raise ValueError("version must be a positive integer.")
+        row = self._connection.execute(
+            "SELECT * FROM organization_policies "
+            "WHERE organization_id = ? AND version = ?",
+            (org_id, version),
+        ).fetchone()
+        if row is None:
+            return None
+        return self._deserialize_verified_policy(row, org_id)
+
+    def list_policies_for_org(
+        self,
+        organization_id: str,
+        *,
+        status: PolicyStatus | str | None = None,
+    ) -> tuple[OrganizationPolicy, ...]:
+        org_id = _require_organization_id(organization_id)
+        if status is not None:
+            status_enum = (
+                status if isinstance(status, PolicyStatus) else PolicyStatus(status)
+            )
+            rows = self._connection.execute(
+                "SELECT * FROM organization_policies "
+                "WHERE organization_id = ? AND status = ? "
+                "ORDER BY version ASC",
+                (org_id, status_enum.value),
+            ).fetchall()
+        else:
+            rows = self._connection.execute(
+                "SELECT * FROM organization_policies "
+                "WHERE organization_id = ? ORDER BY version ASC",
+                (org_id,),
+            ).fetchall()
+        return tuple(
+            self._deserialize_verified_policy(row, org_id) for row in rows
+        )
+
+    def get_effective_policy_for_org(
+        self,
+        organization_id: str,
+        effective_at: datetime | None = None,
+    ) -> OrganizationPolicy:
+        org_id = _require_organization_id(organization_id)
+        policies = self.list_policies_for_org(org_id)
+        if not policies and org_id == DEFAULT_ORG_ID:
+            return build_default_policy()
+        return resolve_effective_policy_from_versions(
+            org_id, policies, effective_at=effective_at
+        )
+
+    # ------------------------------------------------------------------
     # Organization-scoped analyst operations
     # ------------------------------------------------------------------
 
@@ -1517,6 +1803,13 @@ class FeedbackStore:
         self, organization_id: str, record: DecisionAuditRecord
     ) -> bool:
         org_id = _require_organization_id(organization_id)
+        if not isinstance(record, DecisionAuditRecord):
+            raise TypeError("record must be a DecisionAuditRecord.")
+        embedded_policy, has_embedded = extract_policy_snapshot_from_decision_report(
+            record.decision_report
+        )
+        if has_embedded and embedded_policy is not None:
+            embedded_policy.assert_belongs_to_organization(org_id)
         serialized = canonical_json(record.to_dict())
         content_hash = _digest(serialized)
         with self.transaction() as connection:
@@ -1947,6 +2240,24 @@ class FeedbackStore:
     # Explicit compatibility wrappers scoped strictly to compatibility_organization_id
     # (never query across all organizations; raise ValueError when disabled)
     # ------------------------------------------------------------------
+
+    def save_policy(self, policy: OrganizationPolicy) -> OrganizationPolicy:
+        return self.save_policy_for_org(self._legacy_org_id(), policy)
+
+    def get_policy_version(self, version: int) -> OrganizationPolicy | None:
+        return self.get_policy_version_for_org(self._legacy_org_id(), version)
+
+    def list_policies(
+        self, *, status: PolicyStatus | str | None = None
+    ) -> tuple[OrganizationPolicy, ...]:
+        return self.list_policies_for_org(self._legacy_org_id(), status=status)
+
+    def get_effective_policy(
+        self, effective_at: datetime | None = None
+    ) -> OrganizationPolicy:
+        return self.get_effective_policy_for_org(
+            self._legacy_org_id(), effective_at=effective_at
+        )
 
     def put_analyst(
         self,

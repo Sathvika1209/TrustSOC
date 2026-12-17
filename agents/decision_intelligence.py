@@ -33,6 +33,15 @@ from decision.contracts import (
     SufficiencyAssessment,
     evidence_support_issue,
 )
+from policy.conflicts import PolicyConflictError, detect_policy_conflicts
+from policy.models import (
+    DEFAULT_ORG_ID,
+    EvidenceRequirements,
+    OrganizationPolicy,
+    RiskConfiguration,
+    build_default_policy,
+)
+from policy.validation import require_valid_policy
 
 
 AGENT_VERSION = "1.0.0"
@@ -49,12 +58,6 @@ _RISK_DIMENSIONS = ("severity", "likelihood", "impact")
 _NEUTRAL_RELIABILITY_INDEX = 50.0
 _MIN_RELIABILITY_WEIGHT = 0.4
 _MAX_RELIABILITY_WEIGHT = 1.6
-_PRIORITY_BANDS = (
-    (19, "low"),
-    (49, "moderate"),
-    (79, "high"),
-    (125, "critical"),
-)
 
 
 class ReliabilityTier(str, Enum):
@@ -167,13 +170,6 @@ def _canonical(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
-def _priority_for(risk_index: int) -> str:
-    for upper_bound, priority in _PRIORITY_BANDS:
-        if risk_index <= upper_bound:
-            return priority
-    raise ValueError("risk_index must be between 1 and 125.")
-
-
 class DecisionIntelligenceAgent:
     """Synthesize specialist evidence with explainable trust-weighted claims."""
 
@@ -188,7 +184,21 @@ class DecisionIntelligenceAgent:
             str, AgentReliabilityProfile
         ] | None = None,
         timestamp: datetime | None = None,
+        *,
+        policy: OrganizationPolicy | None = None,
     ) -> AgentReport:
+        effective_policy = (
+            require_valid_policy(policy)
+            if policy is not None
+            else build_default_policy()
+        )
+        policy_conflicts = detect_policy_conflicts(effective_policy)
+        if policy_conflicts.has_conflicts:
+            raise PolicyConflictError(policy_conflicts.conflicts)
+        allowed_evidence_kinds = {
+            EvidenceKind(kind)
+            for kind in effective_policy.evidence.allowed_evidence_kinds
+        } & _ELIGIBLE_EVIDENCE_KINDS
         if not isinstance(context, InvestigationContext):
             raise TypeError("context must be an InvestigationContext.")
         if isinstance(reports, (str, bytes, Mapping)) or not isinstance(
@@ -292,10 +302,17 @@ class DecisionIntelligenceAgent:
                 )
 
         evidence_quality = self._evidence_quality(
-            evidence_by_id, active_evidence_ids
+            evidence_by_id,
+            active_evidence_ids,
+            allowed_evidence_kinds=allowed_evidence_kinds,
         )
         for issue in evidence_quality["issues"]:
             limitations.append(issue["message"])
+        for excluded_id in evidence_quality.get("policy_excluded_evidence_ids", ()):
+            limitations.append(
+                f"Evidence {excluded_id!r} was preserved but excluded from factual "
+                "support by organization policy allowed_evidence_kinds."
+            )
         eligible_evidence_ids = set(
             evidence_quality["factual_support_eligible_evidence_ids"]
         )
@@ -338,6 +355,7 @@ class DecisionIntelligenceAgent:
             report_evidence_maps.get("risk_assessment", {}),
             eligible_evidence_ids,
             structured_conflicts,
+            risk_config=effective_policy.risk,
         )
         limitations.extend(risk_limitations)
 
@@ -390,7 +408,14 @@ class DecisionIntelligenceAgent:
             claim_disagreements=claim_disagreements,
             risk_assessment=risk_assessment,
             missing_information=unique_missing_info,
+            evidence_policy=effective_policy.evidence,
+            escalation_priorities=set(effective_policy.risk.escalation_priorities),
         )
+        for challenge in independent_challenges:
+            for gap in challenge.missing_context_categories:
+                if gap.startswith("missing_required_context:"):
+                    missing_information.append(gap)
+        unique_missing_info = list(_unique(missing_information))
         material_challenges = [
             challenge
             for challenge in independent_challenges
@@ -415,6 +440,7 @@ class DecisionIntelligenceAgent:
             risk_assessment=risk_assessment,
             missing_information=unique_missing_info,
             challenges=independent_challenges,
+            evidence_policy=effective_policy.evidence,
         )
         confidence = self._confidence_assessment(
             threat_claims,
@@ -426,23 +452,55 @@ class DecisionIntelligenceAgent:
         )
 
         priority = risk_assessment["priority"]
+        escalation_priorities = set(effective_policy.risk.escalation_priorities)
+        mandatory_conditions = set(effective_policy.review.mandatory_review_conditions)
+        high_impact_actions = set(effective_policy.review.high_impact_actions)
+        recommendation = self._recommend_action(
+            structured_conflicts,
+            claim_disagreements,
+            unique_conflicts,
+            unique_missing_info,
+            threat_claims,
+            evidence_by_id,
+            active_evidence_ids,
+            priority,
+            escalation_priorities=escalation_priorities,
+        )
+        recommendation["evidence_ids"] = list(_unique(
+            recommendation["evidence_ids"]
+        ))
+
         review_reasons = []
         if missing_agents:
             review_reasons.append("one_or_more_specialist_reports_missing")
-        if conflicts:
+        if unique_conflicts and "unresolved_conflicts" in mandatory_conditions:
             review_reasons.append("unresolved_evidence_or_report_conflicts")
-        if missing_information:
+        if unique_missing_info and "context_gaps" in mandatory_conditions:
             review_reasons.append("material_context_gaps_reported")
-        if confidence["level"] == "insufficient_evidence":
+        if (
+            confidence["level"] == "insufficient_evidence"
+            and "insufficient_evidence" in mandatory_conditions
+        ):
             review_reasons.append("no_sufficient_supported_threat_assessment")
-        elif confidence["level"] == "low":
+        elif confidence["level"] == "low" and "low_confidence" in mandatory_conditions:
             review_reasons.append("low_confidence_requires_analyst_review")
-        if priority in {"high", "critical"}:
-            review_reasons.append("high_or_critical_investigation_priority")
+        elif (
+            confidence["level"] == "unassessed"
+            and "unassessed_confidence" in mandatory_conditions
+        ):
+            review_reasons.append("unassessed_confidence_requires_analyst_review")
+        if priority in escalation_priorities:
+            if "high_or_critical_priority" in mandatory_conditions:
+                review_reasons.append("high_or_critical_investigation_priority")
             if confidence["level"] in {"low", "insufficient_evidence"}:
                 review_reasons.append("high_risk_low_confidence_disagreement")
         if blocking_challenge_ids:
             review_reasons.append("unresolved_material_challenges")
+        if (
+            recommendation.get("action") in high_impact_actions
+            and "high_impact_action" in mandatory_conditions
+        ):
+            review_reasons.append("configured_high_impact_recommendation")
         limited_reliability_agents = [
             agent_id
             for agent_id in _SPECIALIST_AGENT_IDS
@@ -457,21 +515,10 @@ class DecisionIntelligenceAgent:
                 "supporting_agent_reliability_is_limited"
             )
         review_reasons = list(_unique(review_reasons))
-        human_review_required = bool(review_reasons)
-
-        recommendation = self._recommend_action(
-            structured_conflicts,
-            claim_disagreements,
-            conflicts,
-            missing_information,
-            threat_claims,
-            evidence_by_id,
-            active_evidence_ids,
-            priority,
-        )
-        recommendation["evidence_ids"] = list(_unique(
-            recommendation["evidence_ids"]
-        ))
+        human_review_required = bool(review_reasons) or bool(blocking_challenge_ids)
+        if not effective_policy.review.require_human_approval and not blocking_challenge_ids:
+            # Policies may omit non-blocking human approval only when no triggers fire.
+            human_review_required = bool(review_reasons)
 
         decision_status = (
             "evidence_conflicted"
@@ -529,6 +576,11 @@ class DecisionIntelligenceAgent:
                     "confidence_assessment": confidence,
                     "investigation_priority": risk_assessment,
                     "recommended_action": recommendation,
+                    "organization_id": effective_policy.organization_id,
+                    "policy": {
+                        **effective_policy.provenance_dict(),
+                        "policy_snapshot": effective_policy.to_dict(),
+                    },
                     "human_review": {
                         "required": human_review_required,
                         "reasons": review_reasons,
@@ -536,6 +588,14 @@ class DecisionIntelligenceAgent:
                             limited_reliability_agents
                         ),
                         "blocking_challenge_ids": blocking_challenge_ids,
+                        "require_human_approval": effective_policy.review.require_human_approval,
+                        "escalation_priorities": list(effective_policy.risk.escalation_priorities),
+                        "high_impact_actions": list(effective_policy.review.high_impact_actions),
+                        "sla": {
+                            "due_hours": effective_policy.review.due_hours,
+                            "expiry_hours": effective_policy.review.expiry_hours,
+                            "expiring_notice_hours": effective_policy.review.expiring_notice_hours,
+                        },
                     },
                     "evidence_sufficiency": evidence_sufficiency,
                     "independent_challenges": [
@@ -600,11 +660,19 @@ class DecisionIntelligenceAgent:
     def _evidence_quality(
         evidence_by_id: Mapping[str, EvidenceItem],
         active_evidence_ids: set[str],
+        *,
+        allowed_evidence_kinds: set[EvidenceKind] | None = None,
     ) -> dict[str, Any]:
+        permitted_kinds = (
+            (allowed_evidence_kinds & _ELIGIBLE_EVIDENCE_KINDS)
+            if allowed_evidence_kinds is not None
+            else _ELIGIBLE_EVIDENCE_KINDS
+        )
         counts = {kind.value: 0 for kind in EvidenceKind}
         active_counts = {kind.value: 0 for kind in EvidenceKind}
         provenance_by_id = {}
         eligible_evidence_ids = []
+        policy_excluded_evidence_ids = []
         issues = []
         for evidence_id, evidence in evidence_by_id.items():
             counts[evidence.kind.value] += 1
@@ -615,10 +683,12 @@ class DecisionIntelligenceAgent:
                 evidence
             )
             factual_support_eligible = (
-                evidence.kind in _ELIGIBLE_EVIDENCE_KINDS and issue is None
+                evidence.kind in permitted_kinds and issue is None
             )
             if factual_support_eligible:
                 eligible_evidence_ids.append(evidence_id)
+            elif evidence.kind in _ELIGIBLE_EVIDENCE_KINDS and issue is None:
+                policy_excluded_evidence_ids.append(evidence_id)
             elif issue is not None:
                 issues.append({
                     "evidence_id": evidence_id,
@@ -681,6 +751,7 @@ class DecisionIntelligenceAgent:
             "provenance_status": provenance_status,
             "provenance_by_evidence_id": provenance_by_id,
             "factual_support_eligible_evidence_ids": eligible_evidence_ids,
+            "policy_excluded_evidence_ids": policy_excluded_evidence_ids,
             "issues": issues,
             "inferred_and_reference_evidence_are_not_direct_support": True,
         }
@@ -1325,7 +1396,10 @@ class DecisionIntelligenceAgent:
         evidence_map: Mapping[str, str],
         eligible_evidence_ids: set[str],
         structured_conflicts: Sequence[Mapping[str, Any]],
+        *,
+        risk_config: RiskConfiguration | None = None,
     ) -> tuple[dict[str, Any], list[str]]:
+        effective_risk = risk_config or build_default_policy().risk
         unassessed = {
             "priority": "unassessed",
             "risk_index": None,
@@ -1603,7 +1677,18 @@ class DecisionIntelligenceAgent:
                 "Risk priority was left unassessed because its ordinal index "
                 "did not match the supplied dimensions."
             ]
-        expected_priority = _priority_for(risk_index)
+        expected_priority = effective_risk.priority_for(risk_index)
+        raw_bands = raw.get("priority_bands")
+        expected_bands = effective_risk.priority_band_ranges()
+        if isinstance(raw_bands, Mapping) and dict(raw_bands) != expected_bands:
+            return {
+                **unassessed,
+                "evidence_ids": list(_unique(evidence_ids)),
+                "dimensions": dimension_summaries,
+            }, [
+                "Risk priority was left unassessed because Risk Assessment "
+                "priority bands did not match the governing organization policy."
+            ]
         if raw.get("priority") != expected_priority:
             return {
                 **unassessed,
@@ -1616,6 +1701,7 @@ class DecisionIntelligenceAgent:
         return {
             "priority": expected_priority,
             "risk_index": risk_index,
+            "priority_bands": expected_bands,
             "method": "uncalibrated ordinal index; not a probability",
             "evidence_ids": list(_unique(evidence_ids)),
             "dimensions": dimension_summaries,
@@ -1637,7 +1723,14 @@ class DecisionIntelligenceAgent:
         evidence_by_id: Mapping[str, EvidenceItem],
         active_evidence_ids: set[str],
         priority: str,
+        *,
+        escalation_priorities: set[str] | None = None,
     ) -> dict[str, Any]:
+        active_escalation_priorities = (
+            set(escalation_priorities)
+            if escalation_priorities is not None
+            else {"high", "critical"}
+        )
         direct_ids = [
             evidence_id for evidence_id, evidence in evidence_by_id.items()
             if (
@@ -1670,7 +1763,7 @@ class DecisionIntelligenceAgent:
                     conflict_ids if conflict_ids else direct_ids
                 ),
             }
-        if priority in {"high", "critical"}:
+        if priority in active_escalation_priorities:
             return {
                 "action": "human_review_high_priority",
                 "description": (
@@ -1678,8 +1771,8 @@ class DecisionIntelligenceAgent:
                     "execute an automated containment action."
                 ),
                 "rationale": (
-                    "The validated Risk Assessment report assigned a high or "
-                    "critical ordinal priority."
+                    "The validated Risk Assessment report assigned an escalation "
+                    "ordinal priority under governing policy."
                 ),
                 "evidence_ids": direct_ids,
             }
@@ -2185,7 +2278,16 @@ class DecisionIntelligenceAgent:
         claim_disagreements: Sequence[Mapping[str, Any]],
         risk_assessment: Mapping[str, Any],
         missing_information: Sequence[str],
+        evidence_policy: EvidenceRequirements | None = None,
+        escalation_priorities: set[str] | None = None,
     ) -> list[ChallengeRecord]:
+        active_evidence_policy = evidence_policy or EvidenceRequirements()
+        min_sources = active_evidence_policy.min_independent_sources
+        active_escalation = (
+            set(escalation_priorities)
+            if escalation_priorities is not None
+            else {"high", "critical"}
+        )
         challenges: list[ChallengeRecord] = []
         seen_ids: set[str] = set()
 
@@ -2365,6 +2467,31 @@ class DecisionIntelligenceAgent:
                         "Material because apparent multi-agent agreement derives "
                         "from shared single-source telemetry rather than "
                         "independent corroboration."
+                    ),
+                    challenged_finding_refs=finding_refs,
+                    supporting_evidence_ids=tuple(group_evidence_ids),
+                ))
+            elif (
+                min_sources > 1
+                and group_evidence_ids
+                and len(group_sources) < min_sources
+            ):
+                add_challenge(ChallengeRecord(
+                    category=ChallengeCategory.SHARED_SOURCE_DEPENDENCE,
+                    materiality=ChallengeMateriality.MATERIAL,
+                    target_scope="investigation",
+                    target_id=context.investigation_id,
+                    affected_conclusion=(
+                        f"Claim {claim_target!r} has {len(group_sources)} independent "
+                        f"source(s), below organization policy minimum ({min_sources})."
+                    ),
+                    challenged_assumption=(
+                        "Available telemetry satisfies the organization policy's "
+                        "minimum independent source requirement."
+                    ),
+                    materiality_rationale=(
+                        f"Material because organization policy requires at least "
+                        f"{min_sources} independent confirmed evidence sources."
                     ),
                     challenged_finding_refs=finding_refs,
                     supporting_evidence_ids=tuple(group_evidence_ids),
@@ -2720,7 +2847,7 @@ class DecisionIntelligenceAgent:
 
         if missing_categories and (
             threat_claims
-            or risk_assessment.get("priority") in {"high", "critical"}
+            or risk_assessment.get("priority") in active_escalation
             or active_evidence_ids
             or reports_by_agent
         ):
@@ -2751,6 +2878,46 @@ class DecisionIntelligenceAgent:
                 ),
                 supporting_evidence_ids=supporting_for_gap,
                 missing_context_categories=tuple(missing_categories),
+            ))
+
+        provenance_by_id = evidence_quality.get("provenance_by_evidence_id", {})
+        satisfied_categories = {
+            str(evidence_by_id[eid].provenance.get("category")).strip().casefold()
+            for eid in eligible_evidence_ids
+            if provenance_by_id.get(eid, {}).get("status") == "complete"
+            and isinstance(evidence_by_id[eid].provenance.get("category"), str)
+            and evidence_by_id[eid].provenance.get("category").strip()
+        }
+        missing_policy_categories = tuple(
+            cat
+            for cat in active_evidence_policy.required_context_categories
+            if cat.strip().casefold() not in satisfied_categories
+        )
+        if missing_policy_categories:
+            add_challenge(ChallengeRecord(
+                category=ChallengeCategory.MISSING_CRITICAL_CONTEXT,
+                materiality=ChallengeMateriality.MATERIAL,
+                target_scope="investigation",
+                target_id=context.investigation_id,
+                affected_conclusion=(
+                    "Investigation lacks required context categories mandated "
+                    "by organization policy."
+                ),
+                challenged_assumption=(
+                    "Investigation satisfies all organization-mandated context "
+                    "telemetry categories."
+                ),
+                materiality_rationale=(
+                    "Material because organization policy requires verified "
+                    f"telemetry for: {', '.join(missing_policy_categories)}."
+                ),
+                challenged_finding_refs=tuple(
+                    f"{c['agent_id']}:{c['finding_id']}" for c in threat_claims
+                ),
+                supporting_evidence_ids=tuple(
+                    eid for c in threat_claims for eid in c["evidence_ids"]
+                ),
+                missing_context_categories=missing_policy_categories,
             ))
 
         # Flag partial provenance on factual evidence supporting active claims
@@ -2808,7 +2975,10 @@ class DecisionIntelligenceAgent:
         risk_assessment: Mapping[str, Any],
         missing_information: Sequence[str],
         challenges: Sequence[ChallengeRecord],
+        evidence_policy: EvidenceRequirements | None = None,
     ) -> dict[str, Any]:
+        active_evidence_policy = evidence_policy or EvidenceRequirements()
+        min_sources = active_evidence_policy.min_independent_sources
         provenance_by_id = evidence_quality.get(
             "provenance_by_evidence_id", {}
         )
@@ -2912,6 +3082,10 @@ class DecisionIntelligenceAgent:
             if partial_or_inconsistent:
                 missing_reqs.append("complete_evidence_provenance")
                 missing_reqs = list(_unique(missing_reqs))
+            below_source_minimum = len(sources) < min_sources
+            if below_source_minimum:
+                missing_reqs.append(f"minimum_independent_sources:{min_sources}")
+                missing_reqs = list(_unique(missing_reqs))
 
             if contradictory:
                 status = EvidenceSufficiencyStatus.CONFLICTING
@@ -2925,10 +3099,13 @@ class DecisionIntelligenceAgent:
                     "Claim lacks complete, provenance-consistent factual "
                     "evidence for independent verification."
                 )
-            elif claim_challenges:
+            elif claim_challenges or below_source_minimum:
                 status = EvidenceSufficiencyStatus.INSUFFICIENT
                 rationale = (
-                    "Eligible evidence does not satisfy all sufficiency "
+                    f"Claim has {len(sources)} independent source(s), below "
+                    f"policy minimum ({min_sources})."
+                    if below_source_minimum and not claim_challenges
+                    else "Eligible evidence does not satisfy all sufficiency "
                     "requirements due to unresolved material challenges."
                 )
             else:
@@ -3243,11 +3420,31 @@ class DecisionIntelligenceAgent:
             == EvidenceSufficiencyStatus.SUFFICIENT.value
             for dim in required_dimensions
         )
+        satisfied_categories = {
+            str(evidence_by_id[eid].provenance.get("category")).strip().casefold()
+            for eid in eligible_evidence_ids
+            if provenance_by_id.get(eid, {}).get("status") == "complete"
+            and isinstance(evidence_by_id[eid].provenance.get("category"), str)
+            and evidence_by_id[eid].provenance.get("category").strip()
+        }
+        missing_policy_categories = [
+            f"missing_required_context:{cat}"
+            for cat in active_evidence_policy.required_context_categories
+            if cat.strip().casefold() not in satisfied_categories
+        ]
+        below_overall_source_min = len(all_sources) < min_sources
+        source_min_reqs = (
+            [f"minimum_independent_sources:{min_sources}"]
+            if below_overall_source_min
+            else []
+        )
         missing_reqs = list(_unique(tuple(
             [f"missing_specialist_report:{a}" for a in missing_agents]
             + DecisionIntelligenceAgent._extract_missing_context_categories(
                 context, missing_information
             )
+            + missing_policy_categories
+            + source_min_reqs
             + [
                 f"unassessed_risk_dimension:{dim}"
                 for dim in required_dimensions
@@ -3305,6 +3502,8 @@ class DecisionIntelligenceAgent:
             and not missing_agents
             and not missing_information
             and not material_challenges
+            and not missing_policy_categories
+            and not below_overall_source_min
         ):
             overall_status = EvidenceSufficiencyStatus.SUFFICIENT
             overall_rationale = (

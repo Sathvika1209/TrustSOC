@@ -37,7 +37,9 @@ from feedback.models import (
     canonical_json,
     report_fingerprint,
 )
-from feedback.store import FeedbackStore
+from feedback.store import FeedbackStore, OrganizationScopedStore
+from policy.loader import extract_policy_snapshot_from_decision_report
+from policy.models import build_default_policy
 
 
 _OUTCOME_VALUE = {
@@ -187,14 +189,27 @@ class IdempotencyConflictError(ValueError):
 
 
 class FeedbackService:
-    def __init__(self, store: FeedbackStore):
-        if not isinstance(store, FeedbackStore):
-            raise TypeError("store must be a FeedbackStore.")
+    def __init__(self, store: FeedbackStore | OrganizationScopedStore):
+        if not isinstance(store, (FeedbackStore, OrganizationScopedStore)):
+            raise TypeError(
+                "store must be a FeedbackStore or OrganizationScopedStore."
+            )
         self.store = store
 
     def record_decision(self, record: DecisionAuditRecord) -> bool:
         if not isinstance(record, DecisionAuditRecord):
             raise TypeError("record must be a DecisionAuditRecord.")
+        store_org_id = (
+            self.store.organization_id
+            if isinstance(self.store, OrganizationScopedStore)
+            else None
+        )
+        if store_org_id is not None:
+            embedded_policy, has_embedded = extract_policy_snapshot_from_decision_report(
+                record.decision_report
+            )
+            if has_embedded and embedded_policy is not None:
+                embedded_policy.assert_belongs_to_organization(store_org_id)
         return self.store.record_decision(record)
 
     def record_feedback(
@@ -832,6 +847,25 @@ class FeedbackService:
             **analyst_evidence_by_id,
         }
 
+        decision_policy, has_policy = extract_policy_snapshot_from_decision_report(
+            decision.decision_report
+        )
+        if (
+            has_policy
+            and decision_policy is not None
+            and isinstance(self.store, OrganizationScopedStore)
+        ):
+            decision_policy.assert_belongs_to_organization(self.store.organization_id)
+        challenge_policy = (
+            decision_policy.challenges
+            if has_policy and decision_policy is not None
+            else build_default_policy().challenges
+        )
+        allowed_resolution_kinds = {
+            EvidenceKind(kind)
+            for kind in challenge_policy.allowed_resolution_evidence_kinds
+        } & {EvidenceKind.OBSERVED, EvidenceKind.ANALYST_SUPPLIED}
+
         for resolution in event.challenge_resolutions:
             challenge = challenges_by_id.get(resolution.challenge_id)
             if challenge is None:
@@ -877,12 +911,38 @@ class FeedbackService:
                 raise ValueError(
                     "resolved_with_evidence requires valid supporting_evidence_ids."
                 )
+            unique_evidence_ids = tuple(dict.fromkeys(resolution.supporting_evidence_ids))
+            if len(unique_evidence_ids) < challenge_policy.min_resolution_evidence_items:
+                raise ValueError(
+                    f"Challenge resolution requires at least "
+                    f"{challenge_policy.min_resolution_evidence_items} supporting "
+                    "evidence item(s) under organization policy."
+                )
             cited_items = [
                 available_evidence_by_id[eid]
                 for eid in resolution.supporting_evidence_ids
             ]
             for item in cited_items:
-                self._validate_resolution_evidence_item(item, challenge)
+                self._validate_resolution_evidence_item(
+                    item,
+                    challenge,
+                    allowed_kinds=allowed_resolution_kinds,
+                )
+
+            cited_sources = {
+                src
+                for item in cited_items
+                for src in (
+                    DecisionIntelligenceAgent._confirmed_source_identity(item),
+                )
+                if src is not None
+            }
+            if len(cited_sources) < challenge_policy.min_independent_resolution_sources:
+                raise ValueError(
+                    f"Challenge resolution requires at least "
+                    f"{challenge_policy.min_independent_resolution_sources} "
+                    "independent confirmed evidence source(s) under organization policy."
+                )
 
             if (
                 challenge.supporting_evidence_ids
@@ -927,6 +987,8 @@ class FeedbackService:
         self,
         item: EvidenceItem,
         challenge: ChallengeRecord,
+        *,
+        allowed_kinds: set[EvidenceKind] | None = None,
     ) -> None:
         if item.kind in {
             EvidenceKind.INFERRED,
@@ -936,13 +998,15 @@ class FeedbackService:
                 f"Evidence {item.evidence_id!r} has kind {item.kind.value!r} "
                 "and cannot resolve a challenge."
             )
-        if item.kind not in {
-            EvidenceKind.OBSERVED,
-            EvidenceKind.ANALYST_SUPPLIED,
-        }:
+        permitted_kinds = (
+            (allowed_kinds & {EvidenceKind.OBSERVED, EvidenceKind.ANALYST_SUPPLIED})
+            if allowed_kinds is not None
+            else {EvidenceKind.OBSERVED, EvidenceKind.ANALYST_SUPPLIED}
+        )
+        if item.kind not in permitted_kinds:
             raise ValueError(
-                f"Evidence {item.evidence_id!r} is not eligible to resolve "
-                "a challenge."
+                f"Evidence {item.evidence_id!r} kind {item.kind.value!r} is "
+                "not eligible to resolve a challenge under organization policy."
             )
         if (
             evidence_support_issue(item) is not None

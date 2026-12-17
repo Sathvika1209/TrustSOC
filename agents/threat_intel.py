@@ -24,6 +24,13 @@ from decision.contracts import (  # noqa: E402
     RetrievalModelError,
     RetrievalServiceError,
 )
+from policy.conflicts import PolicyConflictError, detect_policy_conflicts  # noqa: E402
+from policy.models import (  # noqa: E402
+    OrganizationPolicy,
+    ThreatIntelSourceId,
+    build_default_policy,
+)
+from policy.validation import require_valid_policy  # noqa: E402
 
 
 logger = logging.getLogger(__name__)
@@ -81,7 +88,9 @@ class ThreatIntelAgent:
         try:
             pilot_docs = load_cve_documents()
             self.cve_corpus_status = assess_cve_corpus_suitability(pilot_docs)
-            if not self.cve_corpus_status["suitable"]:
+            if self.cve_corpus_status["suitable"]:
+                self.cve_documents = pilot_docs
+            else:
                 logger.warning(
                     "Pilot NVD CVE corpus excluded from runtime retrieval: %s",
                     "; ".join(self.cve_corpus_status["blockers"]),
@@ -102,41 +111,83 @@ class ThreatIntelAgent:
         finally:
             demo.SAMPLE_DATA_PATH = original
 
-    def analyze_alert(self, alert, top_k=5):
+    def analyze_alert(self, alert, top_k=5, *, policy: OrganizationPolicy | None = None):
+        effective_policy = (
+            require_valid_policy(policy)
+            if policy is not None
+            else build_default_policy()
+        )
+        policy_conflicts = detect_policy_conflicts(effective_policy)
+        if policy_conflicts.has_conflicts:
+            raise PolicyConflictError(policy_conflicts.conflicts)
+        mitre_approved = effective_policy.threat_intel.is_source_approved(
+            ThreatIntelSourceId.MITRE_ATTACK.value
+        )
+        cve_approved = effective_policy.threat_intel.is_source_approved(
+            ThreatIntelSourceId.NVD_CVE.value
+        )
+
         if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1:
             raise ValueError("top_k must be at least 1.")
-        if not getattr(self, "documents", None):
-            logger.error("ThreatIntelAgent documents corpus is not initialized.")
-            raise RetrievalArtifactError(
-                "Threat intelligence knowledge-base corpus is unavailable.",
-                public_message="Threat intelligence knowledge-base corpus is unavailable.",
-            )
-        if getattr(self, "detection_evidence", None) is None:
-            logger.error("ThreatIntelAgent detection guidance is not initialized.")
-            raise RetrievalArtifactError(
-                "Threat intelligence detection reference artifacts are unavailable.",
-                public_message="Threat intelligence detection reference artifacts are unavailable.",
-            )
 
-        query = demo.build_retrieval_query(alert)
-        try:
-            evidence = demo.retrieve_mitre_evidence(
-                query, self.documents, self.model, self.index, top_k=top_k
-            )
-        except RetrievalServiceError:
-            logger.exception("Threat intelligence retrieval failed.")
-            raise
-        except demo.ArtifactError as error:
-            logger.exception("Threat intelligence retrieval artifact validation failed.")
-            raise RetrievalArtifactError() from error
-        except (OSError, RuntimeError) as error:
-            logger.exception("Threat intelligence retrieval execution failed.")
-            raise RetrievalServiceError() from error
+        if mitre_approved:
+            if not getattr(self, "documents", None):
+                logger.error("ThreatIntelAgent documents corpus is not initialized.")
+                raise RetrievalArtifactError(
+                    "Threat intelligence knowledge-base corpus is unavailable.",
+                    public_message="Threat intelligence knowledge-base corpus is unavailable.",
+                )
+            if getattr(self, "detection_evidence", None) is None:
+                logger.error("ThreatIntelAgent detection guidance is not initialized.")
+                raise RetrievalArtifactError(
+                    "Threat intelligence detection reference artifacts are unavailable.",
+                    public_message="Threat intelligence detection reference artifacts are unavailable.",
+                )
 
-        return demo.validate_mitre_evidence(
+            query = demo.build_retrieval_query(alert)
+            try:
+                evidence = demo.retrieve_mitre_evidence(
+                    query, self.documents, self.model, self.index, top_k=top_k
+                )
+            except RetrievalServiceError:
+                logger.exception("Threat intelligence retrieval failed.")
+                raise
+            except demo.ArtifactError as error:
+                logger.exception("Threat intelligence retrieval artifact validation failed.")
+                raise RetrievalArtifactError() from error
+            except (OSError, RuntimeError) as error:
+                logger.exception("Threat intelligence retrieval execution failed.")
+                raise RetrievalServiceError() from error
+        else:
+            evidence = []
+
+        if cve_approved:
+            cve_documents = getattr(self, "cve_documents", None)
+            cve_corpus_status = getattr(self, "cve_corpus_status", None)
+        else:
+            cve_documents = None
+            cve_corpus_status = {
+                "suitable": False,
+                "disabled_by_policy": True,
+                "blockers": [
+                    "NVD CVE threat-intelligence source is disabled by organization policy."
+                ],
+            }
+
+        result = demo.validate_mitre_evidence(
             alert,
             evidence,
-            self.detection_evidence,
-            cve_documents=getattr(self, "cve_documents", None),
-            cve_corpus_status=getattr(self, "cve_corpus_status", None),
+            getattr(self, "detection_evidence", None),
+            cve_documents=cve_documents,
+            cve_corpus_status=cve_corpus_status,
+            mitre_enabled=mitre_approved,
         )
+        result["threat_intel_policy"] = {
+            "organization_id": effective_policy.organization_id,
+            "policy_id": effective_policy.policy_id,
+            "policy_version": effective_policy.version,
+            "mitre_attack_enabled": mitre_approved,
+            "nvd_cve_enabled": cve_approved,
+            "treat_as_factual_evidence": False,
+        }
+        return result

@@ -17,7 +17,12 @@ from feedback.models import (
     canonical_json,
 )
 from feedback.service import FeedbackService
-from feedback.store import FeedbackStore
+from feedback.store import FeedbackStore, OrganizationScopedStore
+from policy.loader import extract_policy_snapshot_from_decision_report
+from policy.models import build_default_policy
+
+
+_DEFAULT_POLICY_HASH = build_default_policy().content_hash
 
 
 class ReviewState(str, Enum):
@@ -75,11 +80,43 @@ DEFAULT_HIGH_IMPACT_ACTIONS = frozenset({
 })
 
 
+def _resolve_effective_high_impact_actions(
+    decision_policy: Any,
+    has_policy: bool,
+    configured_actions: frozenset[str],
+) -> frozenset[str]:
+    """Honor explicit ReviewService overrides on stock default-org v1 decisions only."""
+    if not has_policy or decision_policy is None:
+        return configured_actions
+    if (
+        decision_policy.content_hash == _DEFAULT_POLICY_HASH
+        and configured_actions != DEFAULT_HIGH_IMPACT_ACTIONS
+    ):
+        return configured_actions
+    return frozenset(decision_policy.review.high_impact_actions)
+
+
 def determine_review_requirement(
     record: DecisionAuditRecord,
     high_impact_actions: frozenset[str],
 ) -> tuple[bool, tuple[str, ...]]:
-    """Use the persisted decision report and conservative configurable policy."""
+    """Use the persisted decision report, immutable policy snapshot, and conservative rules."""
+    decision_policy, has_policy = extract_policy_snapshot_from_decision_report(
+        record.decision_report
+    )
+    active_actions = _resolve_effective_high_impact_actions(
+        decision_policy, has_policy, high_impact_actions
+    )
+    escalation_priorities = (
+        set(decision_policy.risk.escalation_priorities)
+        if has_policy and decision_policy is not None
+        else {"high", "critical"}
+    )
+    mandatory_conditions = (
+        set(decision_policy.review.mandatory_review_conditions)
+        if has_policy and decision_policy is not None
+        else None
+    )
     metadata = record.decision_report.metadata.get("decision", {})
     human_review = metadata.get("human_review")
     reasons = list(human_review.get("reasons", ())) if isinstance(
@@ -98,14 +135,34 @@ def determine_review_requirement(
         confidence.get("level") if isinstance(confidence, Mapping) else None
     )
     if confidence_level in {"low", "insufficient_evidence", "unassessed"}:
-        reasons.append(f"confidence_{confidence_level}_requires_review")
-    if record.decision_report.conflicts or metadata.get("structured_conflicts"):
+        if mandatory_conditions is None or (
+            (confidence_level == "low" and "low_confidence" in mandatory_conditions)
+            or (
+                confidence_level == "insufficient_evidence"
+                and "insufficient_evidence" in mandatory_conditions
+            )
+            or (
+                confidence_level == "unassessed"
+                and "unassessed_confidence" in mandatory_conditions
+            )
+        ):
+            reasons.append(f"confidence_{confidence_level}_requires_review")
+    if (
+        (record.decision_report.conflicts or metadata.get("structured_conflicts"))
+        and (mandatory_conditions is None or "unresolved_conflicts" in mandatory_conditions)
+    ):
         reasons.append("unresolved_material_conflicts")
-    if record.decision_report.missing_information:
+    if (
+        record.decision_report.missing_information
+        and (mandatory_conditions is None or "context_gaps" in mandatory_conditions)
+    ):
         reasons.append("evidence_or_context_gaps_reported")
     priority = metadata.get("investigation_priority", {})
     priority_label = priority.get("priority") if isinstance(priority, Mapping) else None
-    if priority_label in {"high", "critical"}:
+    if priority_label in escalation_priorities and (
+        mandatory_conditions is None
+        or "high_or_critical_priority" in mandatory_conditions
+    ):
         reasons.append("high_or_critical_investigation_priority")
 
     recommendation = metadata.get("recommended_action", {})
@@ -113,7 +170,9 @@ def determine_review_requirement(
         recommendation.get("action")
         if isinstance(recommendation, Mapping) else None
     )
-    if recommended_action in high_impact_actions:
+    if recommended_action in active_actions and (
+        mandatory_conditions is None or "high_impact_action" in mandatory_conditions
+    ):
         reasons.append("configured_high_impact_recommendation")
     restrictions = metadata.get("policy_restrictions", ())
     if isinstance(recommendation, Mapping):
@@ -133,22 +192,34 @@ def determine_review_requirement(
         reasons.append("unresolved_material_challenges")
 
     unique_reasons = tuple(dict.fromkeys(str(item) for item in reasons if item))
-    required = required or bool(unique_reasons)
+    if has_policy and decision_policy is not None and not decision_policy.review.require_human_approval:
+        required = bool(unique_reasons) or any(
+            isinstance(item, Mapping) and item.get("materiality") == "material"
+            for item in (
+                independent_challenges
+                if isinstance(independent_challenges, (list, tuple))
+                else ()
+            )
+        )
+    else:
+        required = required or bool(unique_reasons)
     return required, unique_reasons
 
 
 class ReviewService:
     def __init__(
         self,
-        store: FeedbackStore,
+        store: FeedbackStore | OrganizationScopedStore,
         *,
         due_hours: int = 24,
         expiry_hours: int = 72,
         expiring_notice_hours: int = 24,
         high_impact_actions: frozenset[str] = DEFAULT_HIGH_IMPACT_ACTIONS,
     ) -> None:
-        if not isinstance(store, FeedbackStore):
-            raise TypeError("store must be a FeedbackStore.")
+        if not isinstance(store, (FeedbackStore, OrganizationScopedStore)):
+            raise TypeError(
+                "store must be a FeedbackStore or OrganizationScopedStore."
+            )
         if due_hours < 1 or expiry_hours <= due_hours or expiring_notice_hours < 1:
             raise ValueError("Review due and expiry settings are inconsistent.")
         self.store = store
@@ -157,6 +228,50 @@ class ReviewService:
         self.expiring_notice_hours = expiring_notice_hours
         self.high_impact_actions = high_impact_actions
 
+    def _sla_for_record(
+        self, record: DecisionAuditRecord | None
+    ) -> tuple[int, int, int]:
+        if record is None:
+            return (
+                self.due_hours,
+                self.expiry_hours,
+                self.expiring_notice_hours,
+            )
+        policy, has_policy = extract_policy_snapshot_from_decision_report(
+            record.decision_report
+        )
+        if has_policy and policy is not None:
+            # Honor explicit ReviewService SLA overrides when a default-org v1 record
+            # uses the stock default policy (e.g. env overrides or focused SLA tests).
+            has_service_override = (
+                self.due_hours != 24
+                or self.expiry_hours != 72
+                or self.expiring_notice_hours != 24
+            )
+            if (
+                policy.content_hash == _DEFAULT_POLICY_HASH
+                and has_service_override
+            ):
+                return (
+                    self.due_hours,
+                    self.expiry_hours,
+                    self.expiring_notice_hours,
+                )
+            return (
+                policy.review.due_hours,
+                policy.review.expiry_hours,
+                policy.review.expiring_notice_hours,
+            )
+        return (
+            self.due_hours,
+            self.expiry_hours,
+            self.expiring_notice_hours,
+        )
+
+    def _sla_for_decision(self, decision_id: str) -> tuple[int, int, int]:
+        record = self.store.get_decision(decision_id)
+        return self._sla_for_record(record)
+
     def ensure_review(
         self,
         record: DecisionAuditRecord,
@@ -164,6 +279,16 @@ class ReviewService:
         now: datetime | None = None,
     ) -> dict[str, Any]:
         now = _utc(now)
+        policy, has_policy = extract_policy_snapshot_from_decision_report(
+            record.decision_report
+        )
+        if (
+            has_policy
+            and policy is not None
+            and isinstance(self.store, OrganizationScopedStore)
+        ):
+            policy.assert_belongs_to_organization(self.store.organization_id)
+        due_hours, expiry_hours, _ = self._sla_for_record(record)
         required, reasons = determine_review_requirement(
             record, self.high_impact_actions
         )
@@ -181,8 +306,8 @@ class ReviewService:
             "review_started_at": None,
             "created_at": _stamp(now),
             "updated_at": _stamp(now),
-            "due_at": _stamp(now + timedelta(hours=self.due_hours)) if required else None,
-            "expires_at": _stamp(now + timedelta(hours=self.expiry_hours)) if required else None,
+            "due_at": _stamp(now + timedelta(hours=due_hours)) if required else None,
+            "expires_at": _stamp(now + timedelta(hours=expiry_hours)) if required else None,
             "resolved_at": None,
             "feedback_id": None,
             "version": 1,
@@ -271,8 +396,9 @@ class ReviewService:
                 ReviewState.EXPIRED,
                 ReviewState.RESOLVED,
             }:
-                review["due_at"] = _stamp(now + timedelta(hours=self.due_hours))
-                review["expires_at"] = _stamp(now + timedelta(hours=self.expiry_hours))
+                due_hours, expiry_hours, _ = self._sla_for_decision(decision_id)
+                review["due_at"] = _stamp(now + timedelta(hours=due_hours))
+                review["expires_at"] = _stamp(now + timedelta(hours=expiry_hours))
             review["assigned_analyst_id"] = analyst_id
             review["assigned_by"] = actor["analyst_id"]
             review["assigned_at"] = _stamp(now)
@@ -334,8 +460,9 @@ class ReviewService:
             if review["status"] not in {ReviewState.PENDING.value, ReviewState.EXPIRED.value}:
                 raise ReviewError("Only an unassigned pending or expired review can be claimed.")
             if review["status"] == ReviewState.EXPIRED.value:
-                review["due_at"] = _stamp(now + timedelta(hours=self.due_hours))
-                review["expires_at"] = _stamp(now + timedelta(hours=self.expiry_hours))
+                due_hours, expiry_hours, _ = self._sla_for_decision(decision_id)
+                review["due_at"] = _stamp(now + timedelta(hours=due_hours))
+                review["expires_at"] = _stamp(now + timedelta(hours=expiry_hours))
             review["assigned_analyst_id"] = actor["analyst_id"]
             review["assigned_by"] = actor["analyst_id"]
             review["assigned_at"] = _stamp(now)
@@ -579,13 +706,20 @@ class ReviewService:
                         payload={"investigation_id": review["investigation_id"],
                                  "expires_at": review["expires_at"]}, now=now,
                     )
-                elif expires_at and expires_at - now <= timedelta(hours=self.expiring_notice_hours):
-                    self._notify_review_contacts(
-                        review, event="review_expiring",
-                        dedupe_key=f"review-expiring:{review['decision_id']}:{review.get('expires_at')}",
-                        payload={"investigation_id": review["investigation_id"],
-                                 "expires_at": review["expires_at"]}, now=now,
+                else:
+                    _, _, expiring_notice_hours = self._sla_for_decision(
+                        review["decision_id"]
                     )
+                    if (
+                        expires_at
+                        and expires_at - now <= timedelta(hours=expiring_notice_hours)
+                    ):
+                        self._notify_review_contacts(
+                            review, event="review_expiring",
+                            dedupe_key=f"review-expiring:{review['decision_id']}:{review.get('expires_at')}",
+                            payload={"investigation_id": review["investigation_id"],
+                                     "expires_at": review["expires_at"]}, now=now,
+                        )
 
     def _reconcile_reopened_review(
         self,
@@ -661,8 +795,9 @@ class ReviewService:
         review["review_started_at"] = None
         review["resolved_at"] = None
         review["feedback_id"] = latest_feedback_id
-        review["due_at"] = _stamp(now + timedelta(hours=self.due_hours))
-        review["expires_at"] = _stamp(now + timedelta(hours=self.expiry_hours))
+        due_hours, expiry_hours, _ = self._sla_for_decision(decision_id)
+        review["due_at"] = _stamp(now + timedelta(hours=due_hours))
+        review["expires_at"] = _stamp(now + timedelta(hours=expiry_hours))
         reasons = list(review.get("reasons", []))
         reasons.append("reopened_material_challenges")
         review["reasons"] = list(dict.fromkeys(str(item) for item in reasons if item))

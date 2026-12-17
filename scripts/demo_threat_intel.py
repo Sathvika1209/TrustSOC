@@ -1100,6 +1100,7 @@ def validate_mitre_evidence(
     context=None,
     cve_documents=None,
     cve_corpus_status=None,
+    mitre_enabled=True,
 ):
     resolved_context = context
     cleaned = scrub_label_keys(alert)
@@ -1141,7 +1142,7 @@ def validate_mitre_evidence(
     candidates = []
     all_satisfied_evidence_ids = []
 
-    for item in evidence:
+    for item in (evidence if mitre_enabled else ()):
         technique_id = item.get("technique_id")
         detection_record = (
             detection_evidence.get(technique_id, {})
@@ -1297,12 +1298,24 @@ def validate_mitre_evidence(
     else:
         overall_assessment = "insufficient_information"
 
-    cve_result = match_cve_candidates(
-        cleaned,
-        cve_documents=cve_documents,
-        context=resolved_context,
-        cve_corpus_status=cve_corpus_status,
+    cve_disabled_by_policy = (
+        isinstance(cve_corpus_status, Mapping)
+        and bool(cve_corpus_status.get("disabled_by_policy"))
     )
+    if cve_disabled_by_policy:
+        cve_result = {
+            "status": "disabled_by_policy",
+            "corpus_suitable": False,
+            "blockers": list(cve_corpus_status.get("blockers", ())),
+            "candidates": [],
+        }
+    else:
+        cve_result = match_cve_candidates(
+            cleaned,
+            cve_documents=cve_documents,
+            context=resolved_context,
+            cve_corpus_status=cve_corpus_status,
+        )
 
     return {
         "alert_id": alert.get("alert_id"),
@@ -1317,6 +1330,10 @@ def validate_mitre_evidence(
         ),
         "missing_context": missing_context,
         "mitre_candidates": candidates,
+        "mitre_enrichment": {
+            "status": "enabled" if mitre_enabled else "disabled_by_policy",
+            "candidates_count": len(candidates),
+        },
         "cve_candidates": cve_result["candidates"],
         "cve_enrichment": {
             "status": cve_result["status"],

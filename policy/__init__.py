@@ -8,6 +8,15 @@ from policy.conflicts import (
     detect_policy_conflicts,
     evaluate_policy,
 )
+from policy.loader import (
+    PolicyAmbiguityError,
+    PolicyIntegrityError,
+    PolicyLoadError,
+    PolicyNotFoundError,
+    extract_policy_snapshot_from_decision_report,
+    load_effective_policy,
+    resolve_effective_policy_from_versions,
+)
 from policy.models import (
     DEFAULT_HIGH_IMPACT_ACTIONS,
     DEFAULT_MANDATORY_REVIEW_CONDITIONS,
@@ -75,9 +84,13 @@ __all__ = [
     "HumanReviewConfiguration",
     "KNOWN_THREAT_INTEL_SOURCES",
     "OrganizationPolicy",
+    "PolicyAmbiguityError",
     "PolicyConflict",
     "PolicyConflictError",
     "PolicyEvaluationReport",
+    "PolicyIntegrityError",
+    "PolicyLoadError",
+    "PolicyNotFoundError",
     "PolicyStatus",
     "PolicyValidationError",
     "PriorityBand",
@@ -96,10 +109,13 @@ __all__ = [
     "canonical_policy_json",
     "detect_policy_conflicts",
     "evaluate_policy",
+    "extract_policy_snapshot_from_decision_report",
     "format_utc_timestamp",
     "is_valid_identifier",
+    "load_effective_policy",
     "parse_aware_datetime",
     "require_valid_policy",
+    "resolve_effective_policy_from_versions",
     "validate_policy",
     "validate_policy_payload",
 ]

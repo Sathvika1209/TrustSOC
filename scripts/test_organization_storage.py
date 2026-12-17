@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -41,7 +42,7 @@ from feedback.store import (  # noqa: E402
     FeedbackStore,
     OrganizationScopedStore,
 )
-from policy.models import DEFAULT_ORG_ID  # noqa: E402
+from policy.models import DEFAULT_ORG_ID, build_default_policy  # noqa: E402
 
 
 NOW = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
@@ -51,7 +52,12 @@ def _digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def _make_record(decision_id: str, investigation_id: str | None = None) -> DecisionAuditRecord:
+def _make_record(
+    decision_id: str,
+    investigation_id: str | None = None,
+    *,
+    organization_id: str = DEFAULT_ORG_ID,
+) -> DecisionAuditRecord:
     inv_id = investigation_id or f"INV-{decision_id}"
     ev = EvidenceItem(
         evidence_id=f"ev-{decision_id}",
@@ -98,7 +104,18 @@ def _make_record(decision_id: str, investigation_id: str | None = None) -> Decis
     )
     context = InvestigationContext(investigation_id=inv_id, evidence=(ev,))
     reports = (threat_report, risk_report, context_report)
-    decision_report = DecisionIntelligenceAgent().decide(context, reports, timestamp=NOW)
+    policy = (
+        None
+        if organization_id == DEFAULT_ORG_ID
+        else replace(
+            build_default_policy(),
+            organization_id=organization_id,
+            policy_id=f"policy-{organization_id}",
+        ).with_computed_hash()
+    )
+    decision_report = DecisionIntelligenceAgent().decide(
+        context, reports, timestamp=NOW, policy=policy
+    )
     return DecisionAuditRecord(
         decision_id=decision_id,
         created_at=NOW,
@@ -446,7 +463,7 @@ class FreshMultiOrgDatabaseTests(unittest.TestCase):
         try:
             version = store._connection.execute("PRAGMA user_version").fetchone()[0]
             self.assertEqual(version, CURRENT_SCHEMA_VERSION)
-            self.assertEqual(CURRENT_SCHEMA_VERSION, 3)
+            self.assertEqual(CURRENT_SCHEMA_VERSION, 4)
 
             default_org = store.get_organization(DEFAULT_ORG_ID)
             self.assertIsNotNone(default_org)
@@ -886,7 +903,7 @@ class LegacyMigrationTests(unittest.TestCase):
 
         migrated = FeedbackStore(self.db_path)
         try:
-            self.assertEqual(migrated._connection.execute("PRAGMA user_version").fetchone()[0], 3)
+            self.assertEqual(migrated._connection.execute("PRAGMA user_version").fetchone()[0], CURRENT_SCHEMA_VERSION)
             self.assertEqual(migrated.get_decision_for_org(DEFAULT_ORG_ID, record.decision_id), record)
             self.assertEqual(
                 migrated._connection.execute(
@@ -981,8 +998,8 @@ class TenantIsolationAndIntegrityTests(unittest.TestCase):
         self.tmpdir.cleanup()
 
     def test_duplicate_identifiers_across_orgs_and_full_read_write_isolation(self) -> None:
-        rec_alpha = _make_record("shared-dec-1", investigation_id="shared-inv-1")
-        rec_beta = _make_record("shared-dec-1", investigation_id="shared-inv-1")
+        rec_alpha = _make_record("shared-dec-1", investigation_id="shared-inv-1", organization_id="org-alpha")
+        rec_beta = _make_record("shared-dec-1", investigation_id="shared-inv-1", organization_id="org-beta")
 
         # Duplicate decision_id, analyst_id, feedback_id, idempotency keys, review, events, notifications
         with self.store.transaction():
@@ -1102,7 +1119,7 @@ class TenantIsolationAndIntegrityTests(unittest.TestCase):
             )
 
         # Unique org-only records visible strictly to owning org
-        rec_alpha_only = _make_record("alpha-only-dec")
+        rec_alpha_only = _make_record("alpha-only-dec", organization_id="org-alpha")
         self.alpha.record_decision(rec_alpha_only)
         self.assertIsNone(self.beta.get_decision("alpha-only-dec"))
         self.assertEqual(self.beta.list_decisions()[1], 1)
@@ -1160,7 +1177,7 @@ class TenantIsolationAndIntegrityTests(unittest.TestCase):
             self.store.list_organizations(status="unknown")
 
     def test_cross_organization_updates_deletes_and_reassignment_blocked(self) -> None:
-        rec = _make_record("alpha-dec-lock")
+        rec = _make_record("alpha-dec-lock", organization_id="org-alpha")
         self.alpha.record_decision(rec)
         self.alpha.put_analyst("only-alpha", "reviewer", "s", "h", NOW.isoformat())
         self.alpha.put_analyst("temp-alpha", "reviewer", "s", "h", NOW.isoformat())
@@ -1252,7 +1269,7 @@ class TenantIsolationAndIntegrityTests(unittest.TestCase):
                     self.store._connection.execute(sql)
 
     def test_cross_organization_foreign_keys_and_invalid_org_ids_rejected(self) -> None:
-        rec = _make_record("alpha-fk-dec")
+        rec = _make_record("alpha-fk-dec", organization_id="org-alpha")
         self.alpha.record_decision(rec)
         self.alpha.put_analyst("alpha-analyst", "reviewer", "s", "h", NOW.isoformat())
 
@@ -1294,7 +1311,7 @@ class TenantIsolationAndIntegrityTests(unittest.TestCase):
         # Unregistered org fails FK constraint
         ghost = self.store.for_organization("org-unregistered")
         with self.assertRaises(sqlite3.IntegrityError):
-            ghost.record_decision(_make_record("ghost-dec"))
+            ghost.record_decision(_make_record("ghost-dec", organization_id="org-unregistered"))
 
         # Missing / invalid organization IDs fail loudly
         for bad_id in ("", "   ", " org-alpha ", "../bad", "bad org", None):

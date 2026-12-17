@@ -311,6 +311,30 @@ class RiskConfiguration:
             ),
         )
 
+    def priority_for(self, risk_index: int) -> str:
+        """Map an ordinal risk index (1-125) to the configured priority label."""
+        if isinstance(risk_index, bool) or not isinstance(risk_index, int):
+            raise TypeError("risk_index must be an integer.")
+        if risk_index < RISK_INDEX_MIN or risk_index > RISK_INDEX_MAX:
+            raise ValueError(
+                f"risk_index must be between {RISK_INDEX_MIN} and {RISK_INDEX_MAX}."
+            )
+        for band in self.priority_bands:
+            if risk_index <= band.upper_bound:
+                return band.priority
+        raise ValueError(
+            f"risk_index {risk_index} is not covered by configured priority_bands."
+        )
+
+    def priority_band_ranges(self) -> dict[str, list[int]]:
+        """Return contiguous [lower, upper] inclusive ranges for each priority tier."""
+        ranges: dict[str, list[int]] = {}
+        lower = RISK_INDEX_MIN
+        for band in self.priority_bands:
+            ranges[band.priority] = [lower, band.upper_bound]
+            lower = band.upper_bound + 1
+        return ranges
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "priority_bands": [band.to_dict() for band in self.priority_bands],
@@ -773,6 +797,18 @@ class OrganizationPolicy:
 
     def with_computed_hash(self) -> "OrganizationPolicy":
         return replace(self, content_hash=self.compute_content_hash())
+
+    def provenance_dict(self) -> dict[str, Any]:
+        """Return metadata identifying the policy snapshot without duplicating sub-sections."""
+        return {
+            "organization_id": self.organization_id,
+            "policy_id": self.policy_id,
+            "policy_version": self.version,
+            "policy_content_hash": self.content_hash,
+            "status": self.status.value,
+            "effective_from": format_utc_timestamp(self.effective_from),
+            "schema_version": self.schema_version,
+        }
 
     def to_dict(self) -> dict[str, Any]:
         payload = self.hashable_dict()

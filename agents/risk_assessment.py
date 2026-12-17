@@ -37,6 +37,9 @@ from decision.contracts import (
     ReportStatus,
     evidence_support_issue,
 )
+from policy.conflicts import PolicyConflictError, detect_policy_conflicts
+from policy.models import OrganizationPolicy, build_default_policy
+from policy.validation import require_valid_policy
 
 
 AGENT_VERSION = "1.0.0"
@@ -64,12 +67,6 @@ _DIMENSION_LABELS = {
         5: "critical",
     },
 }
-_PRIORITY_BANDS = (
-    (19, "low"),
-    (49, "moderate"),
-    (79, "high"),
-    (125, "critical"),
-)
 _ELIGIBLE_EVIDENCE_KINDS = {
     EvidenceKind.OBSERVED,
     EvidenceKind.ANALYST_SUPPLIED,
@@ -213,13 +210,6 @@ def _unique(values: Sequence[str]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(values))
 
 
-def _priority_for(risk_index: int) -> str:
-    for upper_bound, priority in _PRIORITY_BANDS:
-        if risk_index <= upper_bound:
-            return priority
-    raise ValueError("risk_index must be between 1 and 125.")
-
-
 class RiskAssessmentAgent:
     """Assess explicit, evidence-linked ordinal risk ratings."""
 
@@ -231,8 +221,21 @@ class RiskAssessmentAgent:
         context: InvestigationContext,
         reports: Sequence[AgentReport] = (),
         *,
+        policy: OrganizationPolicy | None = None,
         timestamp: datetime | None = None,
     ) -> AgentReport:
+        effective_policy = (
+            require_valid_policy(policy)
+            if policy is not None
+            else build_default_policy()
+        )
+        policy_conflicts = detect_policy_conflicts(effective_policy)
+        if policy_conflicts.has_conflicts:
+            raise PolicyConflictError(policy_conflicts.conflicts)
+        permitted_evidence_kinds = {
+            EvidenceKind(kind)
+            for kind in effective_policy.evidence.allowed_evidence_kinds
+        } & _ELIGIBLE_EVIDENCE_KINDS
         if not isinstance(context, InvestigationContext):
             raise TypeError("context must be an InvestigationContext.")
         if isinstance(reports, (str, bytes, Mapping)) or not isinstance(
@@ -274,8 +277,18 @@ class RiskAssessmentAgent:
             limitations.extend(report.limitations)
 
         ineligible_evidence_ids: set[str] = set()
+        policy_excluded_evidence_ids: list[str] = []
         for evidence_id, item in evidence_by_id.items():
             if item.kind not in _ELIGIBLE_EVIDENCE_KINDS:
+                continue
+            if item.kind not in permitted_evidence_kinds:
+                ineligible_evidence_ids.add(evidence_id)
+                policy_excluded_evidence_ids.append(evidence_id)
+                limitations.append(
+                    f"Evidence {evidence_id!r} ({item.kind.value}) was preserved "
+                    "but excluded from risk ratings by organization policy "
+                    "allowed_evidence_kinds."
+                )
                 continue
             issue = evidence_support_issue(item)
             if issue is None:
@@ -337,7 +350,7 @@ class RiskAssessmentAgent:
 
         for evidence_id, item in evidence_by_id.items():
             if (
-                item.kind not in _ELIGIBLE_EVIDENCE_KINDS
+                item.kind not in permitted_evidence_kinds
                 or evidence_id in ineligible_evidence_ids
             ):
                 continue
@@ -535,7 +548,7 @@ class RiskAssessmentAgent:
                     mapped_claim_ids = tuple(
                         evidence_map[eid]
                         for eid in finding.evidence_ids
-                        if source_evidence[eid].kind in _ELIGIBLE_EVIDENCE_KINDS
+                        if source_evidence[eid].kind in permitted_evidence_kinds
                         and evidence_map[eid] not in ineligible_evidence_ids
                     )
                     raw_subject = finding.attributes.get("claim_subject")
@@ -578,7 +591,7 @@ class RiskAssessmentAgent:
                     evidence_map[evidence_id]
                     for evidence_id in finding.evidence_ids
                     if source_evidence[evidence_id].kind
-                    in _ELIGIBLE_EVIDENCE_KINDS
+                    in permitted_evidence_kinds
                     and evidence_map[evidence_id]
                     not in ineligible_evidence_ids
                 )
@@ -929,7 +942,11 @@ class RiskAssessmentAgent:
             if all_assessed and no_rating_conflicts
             else None
         )
-        priority = _priority_for(risk_index) if risk_index is not None else "unassessed"
+        priority = (
+            effective_policy.risk.priority_for(risk_index)
+            if risk_index is not None
+            else "unassessed"
+        )
 
         if risk_index is not None:
             findings.append(AgentFinding(
@@ -1008,12 +1025,9 @@ class RiskAssessmentAgent:
                     "risk_index": risk_index,
                     "risk_index_method": "severity * likelihood * impact",
                     "priority": priority,
-                    "priority_bands": {
-                        "low": [1, 19],
-                        "moderate": [20, 49],
-                        "high": [50, 79],
-                        "critical": [80, 125],
-                    },
+                    "priority_bands": effective_policy.risk.priority_band_ranges(),
+                    "policy": effective_policy.provenance_dict(),
+                    "policy_excluded_evidence_ids": policy_excluded_evidence_ids,
                     "risk_index_interpretation": (
                         "uncalibrated_ordinal_index"
                     ),

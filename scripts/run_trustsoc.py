@@ -5,6 +5,7 @@ Example: python scripts/run_trustsoc.py --sample 1 --top-k 5
 import argparse
 from collections.abc import Mapping
 from dataclasses import dataclass
+import inspect
 import json
 import sys
 from pathlib import Path
@@ -30,6 +31,17 @@ from feedback.service import FeedbackService  # noqa: E402
 from feedback.store import FeedbackStore  # noqa: E402
 from ingestion.adapters import normalize_event  # noqa: E402
 from ingestion.models import CanonicalSOCAlert  # noqa: E402
+from policy.conflicts import PolicyConflictError, detect_policy_conflicts  # noqa: E402
+from policy.loader import (  # noqa: E402
+    extract_policy_snapshot_from_decision_report,
+    load_effective_policy,
+)
+from policy.models import (  # noqa: E402
+    DEFAULT_ORG_ID,
+    OrganizationPolicy,
+    build_default_policy,
+)
+from policy.validation import require_valid_policy  # noqa: E402
 
 
 _SPECIALIST_REPORT_IDS = (
@@ -83,6 +95,40 @@ def run_pipeline(agent, sample_number, top_k=5, data_path=None):
     return alert, report, decision
 
 
+def _accepts_policy_kwarg(callable_obj) -> bool:
+    try:
+        params = inspect.signature(callable_obj).parameters
+    except (TypeError, ValueError):
+        return False
+    return "policy" in params or any(
+        param.kind is inspect.Parameter.VAR_KEYWORD
+        for param in params.values()
+    )
+
+
+def _resolve_workflow_policy(
+    *,
+    organization_id: str | None,
+    policy: OrganizationPolicy | None,
+    feedback_database_path: str | Path | None,
+    timestamp: Any,
+) -> OrganizationPolicy:
+    resolved_org_id = DEFAULT_ORG_ID if organization_id is None else organization_id
+    if policy is not None:
+        validated = require_valid_policy(policy)
+        conflicts = detect_policy_conflicts(validated)
+        if conflicts.has_conflicts:
+            raise PolicyConflictError(conflicts.conflicts)
+        if organization_id is not None:
+            validated.assert_belongs_to_organization(organization_id)
+        return validated
+    return load_effective_policy(
+        organization_id=resolved_org_id,
+        database_path=feedback_database_path,
+        effective_at=timestamp,
+    )
+
+
 def run_full_workflow(
     sample_number=None,
     top_k=5,
@@ -90,13 +136,24 @@ def run_full_workflow(
     *,
     alert=None,
     feedback_database_path=None,
+    organization_id: str | None = None,
+    policy: OrganizationPolicy | None = None,
     threat_agent=None,
     context_agent=None,
     risk_agent=None,
     decision_agent=None,
     timestamp=None,
 ):
-    """Run all four agents over one alert and return their typed reports."""
+    """Run all four agents over one alert under one immutable policy snapshot."""
+    effective_policy = _resolve_workflow_policy(
+        organization_id=organization_id,
+        policy=policy,
+        feedback_database_path=feedback_database_path,
+        timestamp=timestamp,
+    )
+    default_snapshot = build_default_policy()
+    custom_policy_active = effective_policy.hashable_dict() != default_snapshot.hashable_dict()
+
     if threat_agent is None:
         threat_agent = ThreatIntelAgent()
     if context_agent is None:
@@ -128,7 +185,17 @@ def run_full_workflow(
         raise TypeError("alert must be a canonical event or mapping.")
     alert = dict(alert)
 
-    legacy_threat_report = threat_agent.analyze_alert(alert, top_k=top_k)
+    if _accepts_policy_kwarg(threat_agent.analyze_alert):
+        legacy_threat_report = threat_agent.analyze_alert(
+            alert, top_k=top_k, policy=effective_policy
+        )
+    elif custom_policy_active:
+        raise TypeError(
+            "threat_agent.analyze_alert must accept policy when enforcing a custom organization policy."
+        )
+    else:
+        legacy_threat_report = threat_agent.analyze_alert(alert, top_k=top_k)
+
     context = investigation_context_from_alert(
         alert, legacy_threat_report.get("missing_context", ())
     )
@@ -151,31 +218,57 @@ def run_full_workflow(
         "context_analysis",
         context.investigation_id,
     )
-    risk_report = _validate_workflow_report(
-        risk_agent.assess(
+    if _accepts_policy_kwarg(risk_agent.assess):
+        raw_risk_report = risk_agent.assess(
+            context,
+            (threat_report, context_report),
+            policy=effective_policy,
+            timestamp=timestamp,
+        )
+    elif custom_policy_active:
+        raise TypeError(
+            "risk_agent.assess must accept policy when enforcing a custom organization policy."
+        )
+    else:
+        raw_risk_report = risk_agent.assess(
             context,
             (threat_report, context_report),
             timestamp=timestamp,
-        ),
+        )
+    risk_report = _validate_workflow_report(
+        raw_risk_report,
         "risk_assessment",
         context.investigation_id,
     )
 
     specialist_reports = (threat_report, context_report, risk_report)
     if feedback_database_path is None:
-        decision_result = decision_agent.decide(
-            context,
-            specialist_reports,
-            timestamp=timestamp,
-        )
+        reliability_profiles = None
     else:
         feedback_store = FeedbackStore(feedback_database_path)
         try:
+            scoped_store = feedback_store.for_organization(
+                effective_policy.organization_id
+            )
             reliability_profiles = FeedbackService(
-                feedback_store
+                scoped_store
             ).get_reliability_profiles()
         finally:
             feedback_store.close()
+
+    if _accepts_policy_kwarg(decision_agent.decide):
+        decision_result = decision_agent.decide(
+            context,
+            specialist_reports,
+            reliability_profiles=reliability_profiles,
+            timestamp=timestamp,
+            policy=effective_policy,
+        )
+    elif custom_policy_active:
+        raise TypeError(
+            "decision_agent.decide must accept policy when enforcing a custom organization policy."
+        )
+    else:
         decision_result = decision_agent.decide(
             context,
             specialist_reports,
@@ -204,6 +297,8 @@ def persist_workflow_decision(
     workflow_result: Mapping[str, Any],
     database_path: str | Path,
     decision_id: str,
+    *,
+    organization_id: str | None = None,
 ) -> WorkflowPersistenceResult:
     """Persist a completed workflow snapshot using the feedback audit store."""
     if not isinstance(decision_id, str) or not decision_id.strip():
@@ -264,6 +359,21 @@ def persist_workflow_decision(
             "decision_report investigation_id does not match context."
         )
 
+    embedded_policy, has_embedded = extract_policy_snapshot_from_decision_report(
+        decision_report
+    )
+    if has_embedded and embedded_policy is not None:
+        target_org_id = embedded_policy.organization_id
+        if organization_id is not None and organization_id != target_org_id:
+            raise PermissionError(
+                f"Decision policy belongs to organization {target_org_id!r}, "
+                f"not {organization_id!r}."
+            )
+    else:
+        target_org_id = (
+            DEFAULT_ORG_ID if organization_id is None else organization_id
+        )
+
     record = DecisionAuditRecord(
         decision_id=decision_id,
         created_at=decision_report.timestamp,
@@ -273,7 +383,8 @@ def persist_workflow_decision(
     )
     store = FeedbackStore(database_path)
     try:
-        newly_saved = FeedbackService(store).record_decision(record)
+        scoped_store = store.for_organization(target_org_id)
+        newly_saved = FeedbackService(scoped_store).record_decision(record)
     finally:
         store.close()
     return WorkflowPersistenceResult(
