@@ -11,10 +11,25 @@ export const NAV_SECTIONS = Object.freeze([
   { id: "reliability", label: "Agent reliability", icon: "◉", targetId: "agent-activity-section" },
 ]);
 
+export const ADMIN_NAV_SECTION = Object.freeze({
+  id: "administration",
+  label: "Administration",
+  icon: "⚙",
+  targetId: "admin-workspace",
+});
+
+export function getVisibleNavSections(analyst = null) {
+  if (analyst?.role === "admin") {
+    return [...NAV_SECTIONS, ADMIN_NAV_SECTION];
+  }
+  return [...NAV_SECTIONS];
+}
+
 const SIDEBAR_STORAGE_KEY = "trustsoc-sidebar-collapsed";
 const SECTION_STORAGE_KEY = "trustsoc-active-section";
 const SELECTED_DECISION_KEY = "trustsoc-selected-decision";
 const ACTIVE_TAB_KEY = "trustsoc-active-tab";
+const ADMIN_TAB_KEY = "trustsoc-admin-tab";
 
 export function readUiPreference(key, fallback = "", storage = globalThis?.localStorage) {
   try {
@@ -45,14 +60,32 @@ export function persistSidebarCollapsed(collapsed, storage = globalThis?.localSt
   writeUiPreference(SIDEBAR_STORAGE_KEY, collapsed ? "true" : "false", storage);
 }
 
-export function resolveActiveSection(storage = globalThis?.sessionStorage) {
+export function resolveActiveSection(
+  storage = globalThis?.sessionStorage,
+  analyst = null,
+) {
   const saved = readUiPreference(SECTION_STORAGE_KEY, "investigations", storage);
-  return NAV_SECTIONS.some((item) => item.id === saved) ? saved : "investigations";
+  const visible = analyst ? getVisibleNavSections(analyst) : NAV_SECTIONS;
+  return visible.some((item) => item.id === saved) ? saved : "investigations";
 }
 
 export function persistActiveSection(sectionId, storage = globalThis?.sessionStorage) {
-  if (NAV_SECTIONS.some((item) => item.id === sectionId)) {
+  const allSections = [...NAV_SECTIONS, ADMIN_NAV_SECTION];
+  if (allSections.some((item) => item.id === sectionId)) {
     writeUiPreference(SECTION_STORAGE_KEY, sectionId, storage);
+  }
+}
+
+export function resolveAdminTab(fallback = "organizations", storage = globalThis?.sessionStorage) {
+  const allowed = new Set(["organizations", "analysts", "policies", "audit"]);
+  const saved = readUiPreference(ADMIN_TAB_KEY, fallback, storage);
+  return allowed.has(saved) ? saved : fallback;
+}
+
+export function persistAdminTab(tabId, storage = globalThis?.sessionStorage) {
+  const allowed = new Set(["organizations", "analysts", "policies", "audit"]);
+  if (allowed.has(tabId)) {
+    writeUiPreference(ADMIN_TAB_KEY, tabId, storage);
   }
 }
 

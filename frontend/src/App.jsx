@@ -1,24 +1,29 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  DEFAULT_ORGANIZATION_ID,
   authenticateAnalyst,
   checkHealth,
   clearAnalystCredentials,
   createInvestigation,
   getDecision,
   getReliability,
+  isValidIdentifier,
   listAnalysts,
   listInvestigations,
   listNotifications,
   listReviews,
   markNotificationRead,
 } from "./api.js";
+import { isAdminActor, resolveActorOrganizationId } from "./adminHelpers.js";
 import { normalizeDecisionPhase3 } from "./challenges.js";
 import {
+  ADMIN_NAV_SECTION,
   NAV_SECTIONS,
   computeAgentActivityMetrics,
   computeOverviewMetrics,
   deduplicateDecisions,
   describeReviewStatus,
+  getVisibleNavSections,
   partitionReviewQueue,
   persistActiveSection,
   persistSelectedDecisionId,
@@ -27,6 +32,7 @@ import {
   resolveSelectedDecisionId,
   resolveSidebarCollapsed,
 } from "./dashboardState.js";
+import AdminWorkspace from "./components/AdminWorkspace.jsx";
 import DecisionDetails from "./components/DecisionDetails.jsx";
 import { ExpandedViewerModal } from "./components/InspectableContent.jsx";
 import {
@@ -70,6 +76,7 @@ function ThemeToggle({ theme, onToggle }) {
 }
 
 function AnalystLogin({ onAuthenticated, theme, onToggleTheme }) {
+  const [organizationId, setOrganizationId] = useState(DEFAULT_ORGANIZATION_ID);
   const [analystId, setAnalystId] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
@@ -78,9 +85,16 @@ function AnalystLogin({ onAuthenticated, theme, onToggleTheme }) {
   async function submit(event) {
     event.preventDefault();
     setError("");
+    const targetOrg = organizationId.trim() || DEFAULT_ORGANIZATION_ID;
+    if (!isValidIdentifier(targetOrg)) {
+      setError(
+        "Organization ID must start with a letter or digit and use only letters, digits, '.', '_', or '-'.",
+      );
+      return;
+    }
     setSubmitting(true);
     try {
-      const analyst = await authenticateAnalyst(analystId, password);
+      const analyst = await authenticateAnalyst(analystId, password, targetOrg);
       setPassword("");
       onAuthenticated(analyst);
     } catch (loginError) {
@@ -99,6 +113,19 @@ function AnalystLogin({ onAuthenticated, theme, onToggleTheme }) {
         <div className="brand-mark" aria-hidden="true">◈</div>
         <div className="eyebrow">TRUSTSOC ANALYST ACCESS</div>
         <h1>Sign in to review investigations</h1>
+        <label>
+          <span>Organization ID</span>
+          <input
+            value={organizationId}
+            onChange={(event) => setOrganizationId(event.target.value)}
+            placeholder={DEFAULT_ORGANIZATION_ID}
+            autoComplete="organization"
+            required
+          />
+        </label>
+        <p className="field-help" style={{ marginTop: -8 }}>
+          Use <code>{DEFAULT_ORGANIZATION_ID}</code> for default/platform access or enter your organization identifier.
+        </p>
         <label>
           <span>Analyst ID</span>
           <input
@@ -533,23 +560,62 @@ function App() {
     await refreshDashboard(notification.decision_id);
   }
 
+  function handleAuthenticated(authenticatedAnalyst) {
+    setDecisions([]);
+    setReviewQueue([]);
+    setNotifications([]);
+    setAnalysts([]);
+    setReliability({});
+    setTotal(0);
+    setSelectedId("");
+    setSelectedDecision(null);
+    setOverviewError("");
+    setReviewError("");
+    setReliabilityError("");
+    setDecisionError("");
+    setInitialLoaded(false);
+    setActiveSection(
+      resolveActiveSection(globalThis?.sessionStorage, authenticatedAnalyst),
+    );
+    setAnalyst(authenticatedAnalyst);
+  }
+
   function signOut() {
     clearAnalystCredentials();
     setAnalyst(null);
     setDecisions([]);
     setReviewQueue([]);
     setNotifications([]);
+    setAnalysts([]);
+    setReliability({});
+    setTotal(0);
+    setSelectedId("");
     setSelectedDecision(null);
+    setOverviewError("");
+    setReviewError("");
+    setReliabilityError("");
+    setDecisionError("");
+    setInspectPayload(null);
+    setShowNewAlert(false);
     setInitialLoaded(false);
+    setActiveSection("investigations");
+    persistActiveSection("investigations");
   }
 
   function handleNavigateSection(section) {
+    if (section.id === ADMIN_NAV_SECTION.id && !isAdminActor(analyst)) {
+      return;
+    }
     setActiveSection(section.id);
     persistActiveSection(section.id);
     setMobileMenuOpen(false);
-    globalThis?.document
-      ?.getElementById(section.targetId)
-      ?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+    if (section.id !== ADMIN_NAV_SECTION.id) {
+      globalThis?.setTimeout?.(() => {
+        globalThis?.document
+          ?.getElementById(section.targetId)
+          ?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+      }, 0);
+    }
   }
 
   function handleToggleSidebar() {
@@ -575,15 +641,20 @@ function App() {
   if (!analyst) {
     return (
       <AnalystLogin
-        onAuthenticated={setAnalyst}
+        onAuthenticated={handleAuthenticated}
         theme={theme}
         onToggleTheme={handleToggleTheme}
       />
     );
   }
 
+  const isAdmin = isAdminActor(analyst);
+  const activeOrgId = resolveActorOrganizationId(analyst);
+  const visibleNavSections = getVisibleNavSections(analyst);
+  const showingAdminWorkspace = isAdmin && activeSection === ADMIN_NAV_SECTION.id;
   const activeNavMeta =
-    NAV_SECTIONS.find((item) => item.id === activeSection) || NAV_SECTIONS[0];
+    visibleNavSections.find((item) => item.id === activeSection) ||
+    visibleNavSections[0];
 
   return (
     <div className={`app-shell ${sidebarCollapsed ? "sidebar-collapsed" : ""}`}>
@@ -625,7 +696,7 @@ function App() {
 
         <nav className="sidebar-nav">
           {!sidebarCollapsed && <div className="side-label">WORKSPACE</div>}
-          {NAV_SECTIONS.map((section) => {
+          {visibleNavSections.map((section) => {
             const count =
               section.id === "investigations"
                 ? total
@@ -679,7 +750,10 @@ function App() {
           )}
         </div>
 
-        <div className="sidebar-analyst" title={`${analyst.analyst_id} (${analyst.role})`}>
+        <div
+          className="sidebar-analyst"
+          title={`${analyst.analyst_id} (${analyst.role}) · ${activeOrgId}`}
+        >
           {sidebarCollapsed ? (
             <button type="button" onClick={signOut} title="Sign out" aria-label="Sign out">
               ⎋
@@ -687,7 +761,9 @@ function App() {
           ) : (
             <>
               <strong>{analyst.analyst_id}</strong>
-              <span>{analyst.role.replaceAll("_", " ")}</span>
+              <span>
+                {analyst.role.replaceAll("_", " ")} · <code className="id-text">{activeOrgId}</code>
+              </span>
               <button type="button" onClick={signOut}>
                 Sign out
               </button>
@@ -710,7 +786,8 @@ function App() {
               ☰
             </button>
             <div className="breadcrumb">
-              Security Operations <span>/</span> {activeNavMeta.label}
+              Security Operations <span>/</span> <code className="id-text">{activeOrgId}</code>{" "}
+              <span>/</span> {activeNavMeta.label}
             </div>
           </div>
           <div className="topbar-actions">
@@ -741,6 +818,16 @@ function App() {
             </button>
           </div>
         </header>
+
+        {showingAdminWorkspace ? (
+          <AdminWorkspace
+            key={`${analyst.analyst_id}@${activeOrgId}`}
+            actor={analyst}
+            onInspect={setInspectPayload}
+            onSignOut={signOut}
+          />
+        ) : (
+          <>
 
         {(healthError || overviewError || reliabilityError) && (
           <div className="global-error" role="alert">
@@ -1184,6 +1271,8 @@ function App() {
             </div>
           )}
         </section>
+          </>
+        )}
       </main>
 
       {showNewAlert && (
