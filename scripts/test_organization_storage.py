@@ -463,7 +463,7 @@ class FreshMultiOrgDatabaseTests(unittest.TestCase):
         try:
             version = store._connection.execute("PRAGMA user_version").fetchone()[0]
             self.assertEqual(version, CURRENT_SCHEMA_VERSION)
-            self.assertEqual(CURRENT_SCHEMA_VERSION, 4)
+            self.assertEqual(CURRENT_SCHEMA_VERSION, 5)
 
             default_org = store.get_organization(DEFAULT_ORG_ID)
             self.assertIsNotNone(default_org)

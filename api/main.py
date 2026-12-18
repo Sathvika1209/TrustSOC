@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 import hashlib
 import hmac
+import inspect
 import json
 import logging
 import os
@@ -16,7 +17,7 @@ from threading import Lock
 from typing import Any
 from uuid import uuid4
 
-from fastapi import Depends, FastAPI, HTTPException, Query, status
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
@@ -25,6 +26,15 @@ from agents.context_analysis import ContextAnalysisAgent
 from agents.decision_intelligence import DecisionIntelligenceAgent
 from agents.risk_assessment import RiskAssessmentAgent
 from decision.contracts import EvidenceItem, RetrievalServiceError
+from feedback.admin import (
+    AdminAuthorizationError,
+    AdminConflictError,
+    AdminNotFoundError,
+    AdminService,
+    AdminValidationError,
+    authenticate_analyst_credentials,
+    bootstrap_default_org_analysts,
+)
 from feedback.models import (
     Action,
     AnalystFeedbackEvent,
@@ -41,9 +51,12 @@ from feedback.reviews import (
     ReviewService,
     ReviewState,
 )
-from feedback.store import FeedbackStore
+from feedback.store import FeedbackStore, OrganizationScopedStore, _UNSET
 from ingestion.adapters import AdapterError, normalize_event
 from ingestion.models import CanonicalSOCAlert
+from policy.conflicts import PolicyConflictError
+from policy.loader import PolicyLoadError
+from policy.models import DEFAULT_ORG_ID
 from scripts.run_trustsoc import (
     ThreatIntelAgent,
     persist_workflow_decision,
@@ -57,6 +70,7 @@ DEFAULT_DATABASE_PATH = (
 )
 ANALYST_ROLES = frozenset({"reviewer", "review_manager", "admin"})
 MANAGER_ROLES = frozenset({"review_manager", "admin"})
+ADMIN_ROLES = frozenset({"admin"})
 logger = logging.getLogger(__name__)
 
 WorkflowRunner = Callable[..., Mapping[str, Any]]
@@ -105,6 +119,70 @@ class ReviewLifecycleRequest(BaseModel):
     idempotency_key: str = Field(min_length=1)
 
 
+class OrganizationCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    organization_id: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+    status: str = Field(default="active", min_length=1)
+
+
+class AnalystProvisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    analyst_id: str = Field(min_length=1)
+    role: str = Field(min_length=1)
+    password: str = Field(min_length=1)
+    display_name: str | None = None
+    enabled: bool = True
+
+
+class AnalystUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    display_name: str | None = None
+    password: str | None = None
+    enabled: bool | None = None
+    role: str | None = None
+
+
+class PolicyPublishRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    effective_from: datetime | str | None = None
+
+
+def _accepts_kwarg(callable_obj: Any, name: str) -> bool:
+    try:
+        params = inspect.signature(callable_obj).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(
+        param.kind is inspect.Parameter.VAR_KEYWORD
+        for param in params.values()
+    )
+
+
+def _raise_admin_http_error(error: Exception) -> None:
+    if isinstance(error, AdminAuthorizationError):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail=str(error)
+        ) from error
+    if isinstance(error, AdminNotFoundError):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail=str(error)
+        ) from error
+    if isinstance(error, AdminConflictError):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail=str(error)
+        ) from error
+    if isinstance(error, AdminValidationError):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=error.detail
+        ) from error
+    raise error
+
+
 class LocalWorkflowRunner:
     """Reuse one set of agents across sequential local API requests."""
 
@@ -123,6 +201,7 @@ class LocalWorkflowRunner:
         alert: CanonicalSOCAlert | Mapping[str, Any],
         top_k: int,
         feedback_database_path: str | Path,
+        organization_id: str | None = None,
     ) -> Mapping[str, Any]:
         with self._lock:
             if self._agents is None:
@@ -137,6 +216,7 @@ class LocalWorkflowRunner:
                 top_k=top_k,
                 alert=alert,
                 feedback_database_path=feedback_database_path,
+                organization_id=organization_id,
                 threat_agent=threat_agent,
                 context_agent=context_agent,
                 risk_agent=risk_agent,
@@ -520,36 +600,20 @@ def create_app(
     else:
         app.state.high_impact_actions = DEFAULT_HIGH_IMPACT_ACTIONS
 
-    for analyst_id, entry in analyst_config.items():
-        if (
-            not isinstance(analyst_id, str)
-            or not analyst_id.strip()
-            or not isinstance(entry, Mapping)
-            or not isinstance(entry.get("password"), str)
-            or not entry["password"]
-            or entry.get("role") not in {"reviewer", "review_manager", "admin"}
-        ):
-            raise ValueError(
-                "Each analyst needs an ID, password, and reviewer/review_manager/admin role."
-            )
-        salt = secrets.token_bytes(16)
-        password_hash = hashlib.scrypt(
-            entry["password"].encode("utf-8"), salt=salt,
-            n=2**14, r=8, p=1,
-        ).hex()
-        store = FeedbackStore(app.state.database_path)
+    if analyst_config:
+        bootstrap_store = FeedbackStore(app.state.database_path)
         try:
-            store.put_analyst(
-                analyst_id, entry["role"], salt.hex(), password_hash,
-                datetime.now(timezone.utc).isoformat(),
-            )
+            bootstrap_default_org_analysts(bootstrap_store, analyst_config)
         finally:
-            store.close()
+            bootstrap_store.close()
 
     basic_auth = HTTPBasic(auto_error=False)
 
     def authenticated_analyst(
         credentials: HTTPBasicCredentials | None = Depends(basic_auth),
+        x_trustsoc_organization: str | None = Header(
+            default=None, alias="X-TrustSOC-Organization"
+        ),
     ) -> dict[str, Any]:
         unauthorized = HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -560,22 +624,17 @@ def create_app(
             raise unauthorized
         store = FeedbackStore(app.state.database_path)
         try:
-            analyst = store.get_analyst(credentials.username)
+            actor = authenticate_analyst_credentials(
+                store,
+                credentials.username,
+                credentials.password,
+                organization_id=x_trustsoc_organization,
+            )
         finally:
             store.close()
-        if analyst is None or not analyst["enabled"]:
+        if actor is None:
             raise unauthorized
-        try:
-            supplied = hashlib.scrypt(
-                credentials.password.encode("utf-8"),
-                salt=bytes.fromhex(analyst["password_salt"]),
-                n=2**14, r=8, p=1,
-            ).hex()
-        except (ValueError, UnicodeError):
-            raise unauthorized
-        if not hmac.compare_digest(supplied, analyst["password_hash"]):
-            raise unauthorized
-        return {"analyst_id": analyst["analyst_id"], "role": analyst["role"]}
+        return actor
 
     def require_roles(allowed_roles: frozenset[str]):
         def dependency(
@@ -591,8 +650,9 @@ def create_app(
 
     analyst_access = Depends(require_roles(ANALYST_ROLES))
     manager_access = Depends(require_roles(MANAGER_ROLES))
+    admin_access = Depends(require_roles(ADMIN_ROLES))
 
-    def review_service(store: FeedbackStore) -> ReviewService:
+    def review_service(store: FeedbackStore | OrganizationScopedStore) -> ReviewService:
         return ReviewService(
             store,
             **app.state.review_settings,
@@ -659,12 +719,45 @@ def create_app(
                 },
             ) from error
 
+        actor_org_id = actor["organization_id"]
+        pre_store = FeedbackStore(app.state.database_path)
         try:
-            workflow_result = app.state.workflow_runner(
-                alert=alert,
-                top_k=submission.top_k,
-                feedback_database_path=app.state.database_path,
+            org = pre_store.get_organization(actor_org_id)
+        finally:
+            pre_store.close()
+        if org is None or org["status"] != "active":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "organization_not_active",
+                    "organization_id": actor_org_id,
+                    "status": org["status"] if org is not None else "missing",
+                    "message": (
+                        "Suspended or inactive organizations cannot initiate "
+                        "new workflows."
+                    ),
+                },
             )
+
+        try:
+            if _accepts_kwarg(app.state.workflow_runner, "organization_id"):
+                workflow_result = app.state.workflow_runner(
+                    alert=alert,
+                    top_k=submission.top_k,
+                    feedback_database_path=app.state.database_path,
+                    organization_id=actor_org_id,
+                )
+            elif actor_org_id == DEFAULT_ORG_ID:
+                workflow_result = app.state.workflow_runner(
+                    alert=alert,
+                    top_k=submission.top_k,
+                    feedback_database_path=app.state.database_path,
+                )
+            else:
+                raise PolicyLoadError(
+                    f"Configured workflow runner does not enforce tenant "
+                    f"policies for organization {actor_org_id!r}."
+                )
         except RetrievalServiceError as error:
             logger.exception(
                 "Threat intelligence retrieval failure during alert submission by %s (%s).",
@@ -674,6 +767,11 @@ def create_app(
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail=error.to_public_dict(),
+            ) from error
+        except (PolicyLoadError, PolicyConflictError) as error:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=str(error),
             ) from error
         except (TypeError, ValueError) as error:
             raise HTTPException(
@@ -685,16 +783,18 @@ def create_app(
                 workflow_result,
                 app.state.database_path,
                 str(uuid4()),
+                organization_id=actor_org_id,
             )
-        except (TypeError, ValueError) as error:
+        except (PermissionError, TypeError, ValueError) as error:
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail="Completed workflow could not be persisted.",
             ) from error
         store = FeedbackStore(app.state.database_path)
         try:
-            review = review_service(store).ensure_review(persisted.record)
-            history = review_service(store).history(persisted.record.decision_id)
+            scoped = store.for_organization(actor_org_id)
+            review = review_service(scoped).ensure_review(persisted.record)
+            history = review_service(scoped).history(persisted.record.decision_id)
         finally:
             store.close()
         return _decision_payload(
@@ -709,8 +809,9 @@ def create_app(
     ) -> dict[str, Any]:
         store = FeedbackStore(app.state.database_path)
         try:
-            records, total = store.list_decisions(limit=limit, offset=offset)
-            lifecycle = review_service(store)
+            scoped = store.for_organization(actor["organization_id"])
+            records, total = scoped.list_decisions(limit=limit, offset=offset)
+            lifecycle = review_service(scoped)
             for record in records:
                 lifecycle.ensure_review(record)
             reviews_by_id = {
@@ -722,7 +823,7 @@ def create_app(
                 review = reviews_by_id.get(record.decision_id)
                 summaries.append(_decision_summary(
                     record,
-                    store.list_feedback_events(record.decision_id),
+                    scoped.list_feedback_events(record.decision_id),
                     review,
                 ))
         except ValueError as error:
@@ -746,9 +847,10 @@ def create_app(
     ) -> dict[str, Any]:
         store = FeedbackStore(app.state.database_path)
         try:
-            record = store.get_decision(identifier)
+            scoped = store.for_organization(actor["organization_id"])
+            record = scoped.get_decision(identifier)
             if record is None:
-                matches = store.find_decisions_by_investigation(identifier)
+                matches = scoped.find_decisions_by_investigation(identifier)
                 if not matches:
                     raise HTTPException(
                         status_code=status.HTTP_404_NOT_FOUND,
@@ -768,8 +870,8 @@ def create_app(
                         },
                     )
                 record = matches[0]
-            feedback_events = store.list_feedback_events(record.decision_id)
-            lifecycle = review_service(store)
+            feedback_events = scoped.list_feedback_events(record.decision_id)
+            lifecycle = review_service(scoped)
             review = lifecycle.ensure_review(record)
             review = lifecycle.get_review(record.decision_id)
             review_history = lifecycle.history(record.decision_id)
@@ -796,13 +898,14 @@ def create_app(
             )
         store = FeedbackStore(app.state.database_path)
         try:
-            record = store.get_decision(decision_id)
+            scoped = store.for_organization(actor["organization_id"])
+            record = scoped.get_decision(decision_id)
             if record is None:
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail="Decision must exist before feedback is submitted.",
                 )
-            lifecycle = review_service(store)
+            lifecycle = review_service(scoped)
             review = lifecycle.ensure_review(record)
             if review["required"]:
                 review, receipt = lifecycle.submit_feedback(
@@ -869,7 +972,10 @@ def create_app(
     def get_current_analyst(
         actor: dict[str, Any] = Depends(authenticated_analyst),
     ) -> dict[str, str]:
-        return actor
+        payload = {"analyst_id": actor["analyst_id"], "role": actor["role"]}
+        if actor.get("organization_id", DEFAULT_ORG_ID) != DEFAULT_ORG_ID:
+            payload["organization_id"] = actor["organization_id"]
+        return payload
 
     @app.get("/analysts")
     def list_analysts(
@@ -877,7 +983,8 @@ def create_app(
     ) -> dict[str, Any]:
         store = FeedbackStore(app.state.database_path)
         try:
-            analysts = store.list_analysts()
+            scoped = store.for_organization(actor["organization_id"])
+            analysts = scoped.list_analysts()
         finally:
             store.close()
         return {"analysts": list(analysts)}
@@ -889,11 +996,12 @@ def create_app(
     ) -> dict[str, Any]:
         store = FeedbackStore(app.state.database_path)
         try:
-            lifecycle = review_service(store)
+            scoped = store.for_organization(actor["organization_id"])
+            lifecycle = review_service(scoped)
             records = []
             offset = 0
             while True:
-                page, total = store.list_decisions(limit=500, offset=offset)
+                page, total = scoped.list_decisions(limit=500, offset=offset)
                 records.extend(page)
                 offset += len(page)
                 if offset >= total or not page:
@@ -914,7 +1022,7 @@ def create_app(
                     review["assigned_analyst_id"] not in {None, actor["analyst_id"]}
                 ):
                     continue
-                record = store.get_decision(review["decision_id"])
+                record = scoped.get_decision(review["decision_id"])
                 if record is None:
                     continue
                 metadata = record.decision_report.metadata.get("decision", {})
@@ -956,15 +1064,16 @@ def create_app(
     ) -> dict[str, Any]:
         store = FeedbackStore(app.state.database_path)
         try:
-            record = store.get_decision(decision_id)
+            scoped = store.for_organization(actor["organization_id"])
+            record = scoped.get_decision(decision_id)
             if record is None:
                 raise HTTPException(status_code=404, detail="Decision does not exist.")
-            lifecycle = review_service(store)
+            lifecycle = review_service(scoped)
             lifecycle.ensure_review(record)
             review = lifecycle.get_review(decision_id)
             if actor["role"] not in {"review_manager", "admin"} and review["assigned_analyst_id"] not in {None, actor["analyst_id"]}:
                 raise HTTPException(status_code=403, detail="This review is assigned to another analyst.")
-            feedback_events = store.list_feedback_events(decision_id)
+            feedback_events = scoped.list_feedback_events(decision_id)
             history = lifecycle.history(decision_id)
             return {
                 "review": review,
@@ -994,7 +1103,8 @@ def create_app(
     ) -> dict[str, Any]:
         store = FeedbackStore(app.state.database_path)
         try:
-            review = review_service(store).assign(
+            scoped = store.for_organization(actor["organization_id"])
+            review = review_service(scoped).assign(
                 decision_id, actor, submission.analyst_id,
                 submission.idempotency_key,
             )
@@ -1014,7 +1124,8 @@ def create_app(
     ) -> dict[str, Any]:
         store = FeedbackStore(app.state.database_path)
         try:
-            review = review_service(store).claim(
+            scoped = store.for_organization(actor["organization_id"])
+            review = review_service(scoped).claim(
                 decision_id, actor, submission.idempotency_key,
             )
             return {"review": review}
@@ -1033,7 +1144,8 @@ def create_app(
     ) -> dict[str, Any]:
         store = FeedbackStore(app.state.database_path)
         try:
-            review = review_service(store).start(
+            scoped = store.for_organization(actor["organization_id"])
+            review = review_service(scoped).start(
                 decision_id, actor, submission.idempotency_key,
             )
             return {"review": review}
@@ -1055,10 +1167,11 @@ def create_app(
             raise HTTPException(status_code=403, detail="Feedback identity must match the authenticated analyst.")
         store = FeedbackStore(app.state.database_path)
         try:
-            record = store.get_decision(decision_id)
+            scoped = store.for_organization(actor["organization_id"])
+            record = scoped.get_decision(decision_id)
             if record is None:
                 raise HTTPException(status_code=404, detail="Decision does not exist.")
-            lifecycle = review_service(store)
+            lifecycle = review_service(scoped)
             lifecycle.ensure_review(record)
             review, receipt = lifecycle.submit_feedback(
                 decision_id, actor, event
@@ -1089,7 +1202,8 @@ def create_app(
     ) -> dict[str, Any]:
         store = FeedbackStore(app.state.database_path)
         try:
-            lifecycle = review_service(store)
+            scoped = store.for_organization(actor["organization_id"])
+            lifecycle = review_service(scoped)
             lifecycle.process_time_events()
             notifications = lifecycle.notifications(actor["analyst_id"])
         finally:
@@ -1103,7 +1217,8 @@ def create_app(
     ) -> dict[str, bool]:
         store = FeedbackStore(app.state.database_path)
         try:
-            updated = review_service(store).mark_notification_read(
+            scoped = store.for_organization(actor["organization_id"])
+            updated = review_service(scoped).mark_notification_read(
                 notification_id, actor["analyst_id"]
             )
         finally:
@@ -1118,7 +1233,8 @@ def create_app(
     ) -> dict[str, Any]:
         store = FeedbackStore(app.state.database_path)
         try:
-            profiles = FeedbackService(store).get_reliability_profiles()
+            scoped = store.for_organization(actor["organization_id"])
+            profiles = FeedbackService(scoped).get_reliability_profiles()
         finally:
             store.close()
         return {
@@ -1127,6 +1243,447 @@ def create_app(
                 for agent_id, profile in profiles.items()
             }
         }
+
+    # ------------------------------------------------------------------
+    # Administrative APIs (Phase 5D)
+    # ------------------------------------------------------------------
+
+    @app.post("/admin/organizations", status_code=status.HTTP_201_CREATED)
+    def admin_create_organization(
+        submission: OrganizationCreateRequest,
+        actor: dict[str, Any] = admin_access,
+    ) -> dict[str, Any]:
+        store = FeedbackStore(app.state.database_path)
+        try:
+            org = AdminService(store).create_organization(
+                actor,
+                organization_id=submission.organization_id,
+                name=submission.name,
+                status=submission.status,
+            )
+            return {"organization": org}
+        except (
+            AdminAuthorizationError,
+            AdminNotFoundError,
+            AdminConflictError,
+            AdminValidationError,
+        ) as error:
+            _raise_admin_http_error(error)
+        finally:
+            store.close()
+
+    @app.get("/admin/organizations")
+    def admin_list_organizations(
+        status_filter: str | None = Query(default=None, alias="status"),
+        actor: dict[str, Any] = admin_access,
+    ) -> dict[str, Any]:
+        store = FeedbackStore(app.state.database_path)
+        try:
+            orgs = AdminService(store).list_organizations(
+                actor, status=status_filter
+            )
+            return {"organizations": list(orgs), "total": len(orgs)}
+        except (
+            AdminAuthorizationError,
+            AdminNotFoundError,
+            AdminConflictError,
+            AdminValidationError,
+        ) as error:
+            _raise_admin_http_error(error)
+        finally:
+            store.close()
+
+    @app.get("/admin/organizations/{organization_id}")
+    def admin_get_organization(
+        organization_id: str,
+        actor: dict[str, Any] = admin_access,
+    ) -> dict[str, Any]:
+        store = FeedbackStore(app.state.database_path)
+        try:
+            org = AdminService(store).get_organization(actor, organization_id)
+            return {"organization": org}
+        except (
+            AdminAuthorizationError,
+            AdminNotFoundError,
+            AdminConflictError,
+            AdminValidationError,
+        ) as error:
+            _raise_admin_http_error(error)
+        finally:
+            store.close()
+
+    @app.post("/admin/organizations/{organization_id}/activate")
+    def admin_activate_organization(
+        organization_id: str,
+        actor: dict[str, Any] = admin_access,
+    ) -> dict[str, Any]:
+        store = FeedbackStore(app.state.database_path)
+        try:
+            org = AdminService(store).set_organization_status(
+                actor, organization_id, "active"
+            )
+            return {"organization": org}
+        except (
+            AdminAuthorizationError,
+            AdminNotFoundError,
+            AdminConflictError,
+            AdminValidationError,
+        ) as error:
+            _raise_admin_http_error(error)
+        finally:
+            store.close()
+
+    @app.post("/admin/organizations/{organization_id}/suspend")
+    def admin_suspend_organization(
+        organization_id: str,
+        actor: dict[str, Any] = admin_access,
+    ) -> dict[str, Any]:
+        store = FeedbackStore(app.state.database_path)
+        try:
+            org = AdminService(store).set_organization_status(
+                actor, organization_id, "suspended"
+            )
+            return {"organization": org}
+        except (
+            AdminAuthorizationError,
+            AdminNotFoundError,
+            AdminConflictError,
+            AdminValidationError,
+        ) as error:
+            _raise_admin_http_error(error)
+        finally:
+            store.close()
+
+    @app.get("/admin/organizations/{organization_id}/analysts")
+    def admin_list_analysts(
+        organization_id: str,
+        include_disabled: bool = Query(default=True),
+        actor: dict[str, Any] = admin_access,
+    ) -> dict[str, Any]:
+        store = FeedbackStore(app.state.database_path)
+        try:
+            analysts = AdminService(store).list_analysts(
+                actor, organization_id, include_disabled=include_disabled
+            )
+            return {"analysts": list(analysts), "total": len(analysts)}
+        except (
+            AdminAuthorizationError,
+            AdminNotFoundError,
+            AdminConflictError,
+            AdminValidationError,
+        ) as error:
+            _raise_admin_http_error(error)
+        finally:
+            store.close()
+
+    @app.get("/admin/organizations/{organization_id}/analysts/{analyst_id}")
+    def admin_get_analyst(
+        organization_id: str,
+        analyst_id: str,
+        actor: dict[str, Any] = admin_access,
+    ) -> dict[str, Any]:
+        store = FeedbackStore(app.state.database_path)
+        try:
+            analyst = AdminService(store).get_analyst(
+                actor, organization_id, analyst_id
+            )
+            return {"analyst": analyst}
+        except (
+            AdminAuthorizationError,
+            AdminNotFoundError,
+            AdminConflictError,
+            AdminValidationError,
+        ) as error:
+            _raise_admin_http_error(error)
+        finally:
+            store.close()
+
+    @app.post(
+        "/admin/organizations/{organization_id}/analysts",
+        status_code=status.HTTP_201_CREATED,
+    )
+    def admin_provision_analyst(
+        organization_id: str,
+        submission: AnalystProvisionRequest,
+        actor: dict[str, Any] = admin_access,
+    ) -> dict[str, Any]:
+        store = FeedbackStore(app.state.database_path)
+        try:
+            analyst = AdminService(store).provision_analyst(
+                actor,
+                organization_id,
+                analyst_id=submission.analyst_id,
+                role=submission.role,
+                password=submission.password,
+                display_name=submission.display_name,
+                enabled=submission.enabled,
+            )
+            return {"analyst": analyst}
+        except (
+            AdminAuthorizationError,
+            AdminNotFoundError,
+            AdminConflictError,
+            AdminValidationError,
+        ) as error:
+            _raise_admin_http_error(error)
+        finally:
+            store.close()
+
+    @app.patch("/admin/organizations/{organization_id}/analysts/{analyst_id}")
+    def admin_update_analyst(
+        organization_id: str,
+        analyst_id: str,
+        submission: AnalystUpdateRequest,
+        actor: dict[str, Any] = admin_access,
+    ) -> dict[str, Any]:
+        store = FeedbackStore(app.state.database_path)
+        try:
+            display_arg = (
+                submission.display_name
+                if "display_name" in submission.model_fields_set
+                else _UNSET
+            )
+            analyst = AdminService(store).update_analyst(
+                actor,
+                organization_id,
+                analyst_id,
+                display_name=display_arg,
+                password=submission.password,
+                enabled=submission.enabled,
+                role=submission.role,
+            )
+            return {"analyst": analyst}
+        except (
+            AdminAuthorizationError,
+            AdminNotFoundError,
+            AdminConflictError,
+            AdminValidationError,
+        ) as error:
+            _raise_admin_http_error(error)
+        finally:
+            store.close()
+
+    @app.post(
+        "/admin/organizations/{organization_id}/analysts/{analyst_id}/activate"
+    )
+    def admin_activate_analyst(
+        organization_id: str,
+        analyst_id: str,
+        actor: dict[str, Any] = admin_access,
+    ) -> dict[str, Any]:
+        store = FeedbackStore(app.state.database_path)
+        try:
+            analyst = AdminService(store).update_analyst(
+                actor, organization_id, analyst_id, enabled=True
+            )
+            return {"analyst": analyst}
+        except (
+            AdminAuthorizationError,
+            AdminNotFoundError,
+            AdminConflictError,
+            AdminValidationError,
+        ) as error:
+            _raise_admin_http_error(error)
+        finally:
+            store.close()
+
+    @app.post(
+        "/admin/organizations/{organization_id}/analysts/{analyst_id}/deactivate"
+    )
+    def admin_deactivate_analyst(
+        organization_id: str,
+        analyst_id: str,
+        actor: dict[str, Any] = admin_access,
+    ) -> dict[str, Any]:
+        store = FeedbackStore(app.state.database_path)
+        try:
+            analyst = AdminService(store).update_analyst(
+                actor, organization_id, analyst_id, enabled=False
+            )
+            return {"analyst": analyst}
+        except (
+            AdminAuthorizationError,
+            AdminNotFoundError,
+            AdminConflictError,
+            AdminValidationError,
+        ) as error:
+            _raise_admin_http_error(error)
+        finally:
+            store.close()
+
+    @app.get("/admin/organizations/{organization_id}/policies")
+    def admin_list_policies(
+        organization_id: str,
+        status_filter: str | None = Query(default=None, alias="status"),
+        actor: dict[str, Any] = admin_access,
+    ) -> dict[str, Any]:
+        store = FeedbackStore(app.state.database_path)
+        try:
+            policies = AdminService(store).list_policies(
+                actor, organization_id, status=status_filter
+            )
+            return {"policies": list(policies), "total": len(policies)}
+        except (
+            AdminAuthorizationError,
+            AdminNotFoundError,
+            AdminConflictError,
+            AdminValidationError,
+        ) as error:
+            _raise_admin_http_error(error)
+        finally:
+            store.close()
+
+    @app.get("/admin/organizations/{organization_id}/policies/effective")
+    def admin_get_effective_policy(
+        organization_id: str,
+        effective_at: str | None = Query(default=None),
+        actor: dict[str, Any] = admin_access,
+    ) -> dict[str, Any]:
+        store = FeedbackStore(app.state.database_path)
+        try:
+            policy = AdminService(store).get_effective_policy(
+                actor, organization_id, effective_at=effective_at
+            )
+            return {"policy": policy}
+        except (
+            AdminAuthorizationError,
+            AdminNotFoundError,
+            AdminConflictError,
+            AdminValidationError,
+        ) as error:
+            _raise_admin_http_error(error)
+        except ValueError as error:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=str(error),
+            ) from error
+        finally:
+            store.close()
+
+    @app.post("/admin/organizations/{organization_id}/policies/validate")
+    def admin_validate_policy(
+        organization_id: str,
+        payload: dict[str, Any] = Body(...),
+        actor: dict[str, Any] = admin_access,
+    ) -> dict[str, Any]:
+        store = FeedbackStore(app.state.database_path)
+        try:
+            return AdminService(store).validate_policy_submission(
+                actor, organization_id, payload
+            )
+        except (
+            AdminAuthorizationError,
+            AdminNotFoundError,
+            AdminConflictError,
+            AdminValidationError,
+        ) as error:
+            _raise_admin_http_error(error)
+        finally:
+            store.close()
+
+    @app.get("/admin/organizations/{organization_id}/policies/{version}")
+    def admin_get_policy_version(
+        organization_id: str,
+        version: int,
+        actor: dict[str, Any] = admin_access,
+    ) -> dict[str, Any]:
+        store = FeedbackStore(app.state.database_path)
+        try:
+            policy = AdminService(store).get_policy_version(
+                actor, organization_id, version
+            )
+            return {"policy": policy}
+        except (
+            AdminAuthorizationError,
+            AdminNotFoundError,
+            AdminConflictError,
+            AdminValidationError,
+        ) as error:
+            _raise_admin_http_error(error)
+        finally:
+            store.close()
+
+    @app.post(
+        "/admin/organizations/{organization_id}/policies",
+        status_code=status.HTTP_201_CREATED,
+    )
+    def admin_create_policy_version(
+        organization_id: str,
+        payload: dict[str, Any] = Body(...),
+        actor: dict[str, Any] = admin_access,
+    ) -> dict[str, Any]:
+        store = FeedbackStore(app.state.database_path)
+        try:
+            policy = AdminService(store).create_policy_version(
+                actor, organization_id, payload
+            )
+            return {"policy": policy}
+        except (
+            AdminAuthorizationError,
+            AdminNotFoundError,
+            AdminConflictError,
+            AdminValidationError,
+        ) as error:
+            _raise_admin_http_error(error)
+        finally:
+            store.close()
+
+    @app.post(
+        "/admin/organizations/{organization_id}/policies/{version}/publish",
+        status_code=status.HTTP_201_CREATED,
+    )
+    def admin_publish_policy_version(
+        organization_id: str,
+        version: int,
+        submission: PolicyPublishRequest | None = Body(default=None),
+        actor: dict[str, Any] = admin_access,
+    ) -> dict[str, Any]:
+        store = FeedbackStore(app.state.database_path)
+        try:
+            effective_from = (
+                submission.effective_from if submission is not None else None
+            )
+            policy = AdminService(store).publish_policy_version(
+                actor, organization_id, version, effective_from=effective_from
+            )
+            return {"policy": policy}
+        except (
+            AdminAuthorizationError,
+            AdminNotFoundError,
+            AdminConflictError,
+            AdminValidationError,
+        ) as error:
+            _raise_admin_http_error(error)
+        finally:
+            store.close()
+
+    @app.get("/admin/organizations/{organization_id}/audit-events")
+    def admin_list_audit_events(
+        organization_id: str,
+        limit: int = Query(default=100, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+        actor: dict[str, Any] = admin_access,
+    ) -> dict[str, Any]:
+        store = FeedbackStore(app.state.database_path)
+        try:
+            events, total = AdminService(store).list_admin_audit_events(
+                actor, organization_id, limit=limit, offset=offset
+            )
+            return {
+                "events": list(events),
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+            }
+        except (
+            AdminAuthorizationError,
+            AdminNotFoundError,
+            AdminConflictError,
+            AdminValidationError,
+        ) as error:
+            _raise_admin_http_error(error)
+        finally:
+            store.close()
 
     return app
 

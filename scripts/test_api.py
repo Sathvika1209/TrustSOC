@@ -1544,5 +1544,714 @@ class TrustSOCAPITests(unittest.TestCase):
         )
 
 
+def _basic_auth_headers(
+    analyst_id: str,
+    password: str,
+    *,
+    organization_id: str | None = None,
+) -> dict[str, str]:
+    token = base64.b64encode(f"{analyst_id}:{password}".encode("utf-8")).decode("ascii")
+    headers = {"Authorization": f"Basic {token}"}
+    if organization_id is not None:
+        headers["X-TrustSOC-Organization"] = organization_id
+    return headers
+
+
+def _import_admin_api_workflow():
+    import types as _types
+
+    stubs = {}
+    for name in ("numpy", "pandas", "faiss", "sentence_transformers"):
+        if name in sys.modules:
+            continue
+        try:
+            __import__(name)
+        except ImportError:
+            if name == "numpy":
+                mod = _types.SimpleNamespace(bool_=bool, asarray=lambda v, dtype=None: v)
+            elif name == "pandas":
+                mod = _types.SimpleNamespace(isna=lambda _v: False)
+            elif name == "sentence_transformers":
+                mod = _types.SimpleNamespace(SentenceTransformer=object)
+            else:
+                mod = _types.ModuleType(name)
+            stubs[name] = mod
+            sys.modules[name] = mod
+    try:
+        from scripts.run_trustsoc import run_full_workflow  # noqa: E402
+        return run_full_workflow
+    finally:
+        for name in stubs:
+            sys.modules.pop(name, None)
+
+
+class _AdminAPITestThreatAgent:
+    def analyze_alert(self, alert, top_k=5, *, policy=None):
+        mitre_enabled = True if policy is None else policy.threat_intel.is_source_approved("mitre_attack")
+        return {
+            "alert_id": alert.get("alert_id"),
+            "agent": "Threat Intelligence Agent",
+            "overall_assessment": "completed",
+            "observed_telemetry": {"endpoint_telemetry": True, "security_event_context": True},
+            "evidence_provenance": alert.get("evidence_provenance", {}),
+            "missing_context": [],
+            "mitre_candidates": (
+                [
+                    {
+                        "technique_id": "T1059",
+                        "technique_name": "Command and Scripting",
+                        "source": "MITRE ATT&CK",
+                        "retrieval_status": "candidate_retrieved",
+                    }
+                ]
+                if mitre_enabled
+                else []
+            ),
+            "mitre_enrichment": {"status": "enabled" if mitre_enabled else "disabled_by_policy"},
+            "cve_candidates": [],
+            "cve_enrichment": {"status": "disabled_by_policy", "corpus_suitable": False, "blockers": []},
+            "threat_claims": [
+                {
+                    "finding_id": "ti-claim-admin-1",
+                    "claim_id": "threat_activity:detection",
+                    "status": "supported",
+                    "statement": "Observed detection and command execution telemetry.",
+                    "evidence_ids": [],
+                }
+            ],
+        }
+
+
+def _admin_api_sample_policy_payload(
+    *,
+    policy_id: str = "alpha-policy",
+    status: str = "draft",
+    version: int | None = None,
+    due_hours: int = 10,
+    expiry_hours: int = 36,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "policy_id": policy_id,
+        "status": status,
+        "evidence": {
+            "min_independent_sources": 2,
+            "required_context_categories": ["network_flow", "endpoint_telemetry"],
+            "require_sufficiency_evaluation": True,
+            "allowed_evidence_kinds": ["observed", "analyst_supplied"],
+            "promote_candidate_findings": False,
+        },
+        "risk": {
+            "priority_bands": [
+                {"upper_bound": 19, "priority": "low"},
+                {"upper_bound": 49, "priority": "moderate"},
+                {"upper_bound": 79, "priority": "high"},
+                {"upper_bound": 125, "priority": "critical"},
+            ],
+            "escalation_priorities": ["high", "critical"],
+        },
+        "review": {
+            "high_impact_actions": ["isolate_host", "disable_account"],
+            "mandatory_review_conditions": [
+                "low_confidence",
+                "high_or_critical_priority",
+                "high_impact_action",
+                "unresolved_material_challenges",
+            ],
+            "require_human_approval": True,
+            "due_hours": due_hours,
+            "expiry_hours": expiry_hours,
+            "expiring_notice_hours": 4,
+        },
+        "challenges": {
+            "enable_material_challenges": True,
+            "allow_approval_with_unresolved_material_challenges": False,
+            "min_resolution_evidence_items": 1,
+            "min_independent_resolution_sources": 1,
+            "allowed_resolution_evidence_kinds": ["observed", "analyst_supplied"],
+        },
+        "threat_intel": {
+            "sources": [
+                {
+                    "source_id": "mitre_attack",
+                    "enabled": True,
+                    "treat_as_factual_evidence": False,
+                },
+                {
+                    "source_id": "nvd_cve",
+                    "enabled": False,
+                    "treat_as_factual_evidence": False,
+                },
+            ]
+        },
+    }
+    if version is not None:
+        payload["version"] = version
+    return payload
+
+
+class AdminAPITests(unittest.TestCase):
+    def setUp(self) -> None:
+        from fastapi.testclient import TestClient  # noqa: E402
+        from api.main import create_app  # noqa: E402
+        from feedback.admin import hash_password  # noqa: E402
+        from policy.models import DEFAULT_ORG_ID  # noqa: E402
+
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.tmpdir.name) / "admin_api.sqlite3"
+        store = FeedbackStore(self.db_path)
+        try:
+            now_iso = datetime.now(timezone.utc).isoformat()
+            for analyst_id, role, pw in (
+                ("platform-admin", "admin", "platform-secret-1"),
+                ("default-manager", "review_manager", "manager-secret-1"),
+                ("default-reviewer", "reviewer", "reviewer-secret-1"),
+                ("default-viewer", "viewer", "viewer-secret-1"),
+            ):
+                salt_hex, hash_hex = hash_password(pw)
+                store.put_analyst(analyst_id, role, salt_hex, hash_hex, now_iso)
+        finally:
+            store.close()
+
+        run_wf = _import_admin_api_workflow()
+        threat_agent = _AdminAPITestThreatAgent()
+
+        def _workflow_runner(*, alert, top_k, feedback_database_path, organization_id=None):
+            return run_wf(
+                alert=alert,
+                top_k=top_k,
+                feedback_database_path=feedback_database_path,
+                organization_id=organization_id,
+                threat_agent=threat_agent,
+            )
+
+        app = create_app(
+            database_path=self.db_path,
+            workflow_runner=_workflow_runner,
+        )
+        self.client = TestClient(app)
+        self.default_org_id = DEFAULT_ORG_ID
+        self.platform_headers = _basic_auth_headers("platform-admin", "platform-secret-1")
+        self.manager_headers = _basic_auth_headers("default-manager", "manager-secret-1")
+        self.reviewer_headers = _basic_auth_headers("default-reviewer", "reviewer-secret-1")
+        self.viewer_headers = _basic_auth_headers("default-viewer", "viewer-secret-1")
+
+    def tearDown(self) -> None:
+        self.client.close()
+        self.tmpdir.cleanup()
+
+    def _alert_payload(self, alert_id: str) -> dict[str, Any]:
+        return {
+            "source_type": "generic_siem_json",
+            "alert": {
+                "alert_id": alert_id,
+                "event_id": f"evt-{alert_id}",
+                "source_system": "splunk",
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "severity": "high",
+                "host": {"hostname": f"host-{alert_id}"},
+                "process": {"name": "powershell.exe", "command_line": "powershell.exe -enc AAAA"},
+                "network": {"source_ip": "10.1.1.10", "destination_ip": "198.51.100.5", "destination_port": 443},
+                "source_id": "siem-sensor-1",
+            },
+            "top_k": 3,
+        }
+
+    def test_admin_auth_boundaries_org_analyst_policy_and_tenant_isolation(self) -> None:
+        # 1. Unauthenticated and non-admin callers blocked
+        self.assertEqual(self.client.get("/admin/organizations").status_code, 401)
+        for non_admin_headers in (self.manager_headers, self.reviewer_headers, self.viewer_headers):
+            self.assertEqual(
+                self.client.get("/admin/organizations", headers=non_admin_headers).status_code,
+                403,
+            )
+            self.assertEqual(
+                self.client.get(
+                    f"/admin/organizations/{self.default_org_id}/analysts",
+                    headers=non_admin_headers,
+                ).status_code,
+                403,
+            )
+            self.assertEqual(
+                self.client.get(
+                    f"/admin/organizations/{self.default_org_id}/policies",
+                    headers=non_admin_headers,
+                ).status_code,
+                403,
+            )
+            self.assertEqual(
+                self.client.get(
+                    f"/admin/organizations/{self.default_org_id}/audit-events",
+                    headers=non_admin_headers,
+                ).status_code,
+                403,
+            )
+
+        # Compatibility shape for default-org /auth/me
+        me_default = self.client.get("/auth/me", headers=self.viewer_headers)
+        self.assertEqual(me_default.status_code, 200)
+        self.assertEqual(me_default.json(), {"analyst_id": "default-viewer", "role": "viewer"})
+
+        # 2. Organization lifecycle (platform admin only)
+        create_alpha = self.client.post(
+            "/admin/organizations",
+            headers=self.platform_headers,
+            json={"organization_id": "org-alpha", "name": "Alpha Corp"},
+        )
+        self.assertEqual(create_alpha.status_code, 201)
+        self.assertEqual(create_alpha.json()["organization"]["status"], "active")
+
+        create_beta = self.client.post(
+            "/admin/organizations",
+            headers=self.platform_headers,
+            json={"organization_id": "org-beta", "name": "Beta Corp"},
+        )
+        self.assertEqual(create_beta.status_code, 201)
+
+        self.assertEqual(
+            self.client.post(
+                "/admin/organizations",
+                headers=self.platform_headers,
+                json={"organization_id": "org-alpha", "name": "Dup"},
+            ).status_code,
+            409,
+        )
+        self.assertEqual(
+            self.client.post(
+                f"/admin/organizations/{self.default_org_id}/suspend",
+                headers=self.platform_headers,
+            ).status_code,
+            409,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/admin/organizations",
+                headers=self.platform_headers,
+                json={"organization_id": "../evil", "name": "Evil"},
+            ).status_code,
+            422,
+        )
+
+        # 3. Provision org-alpha & org-beta analysts; verify secret redaction
+        prov_alpha_admin = self.client.post(
+            "/admin/organizations/org-alpha/analysts",
+            headers=self.platform_headers,
+            json={
+                "analyst_id": "alpha-admin",
+                "role": "admin",
+                "password": "alpha-admin-secret",
+                "display_name": "Alpha Admin",
+            },
+        )
+        self.assertEqual(prov_alpha_admin.status_code, 201)
+        self.assertNotIn("password_hash", prov_alpha_admin.json()["analyst"])
+        self.assertNotIn("password_salt", prov_alpha_admin.json()["analyst"])
+
+        alpha_admin_headers = _basic_auth_headers(
+            "alpha-admin", "alpha-admin-secret", organization_id="org-alpha"
+        )
+        me_alpha = self.client.get("/auth/me", headers=alpha_admin_headers)
+        self.assertEqual(me_alpha.status_code, 200)
+        self.assertEqual(
+            me_alpha.json(),
+            {"analyst_id": "alpha-admin", "role": "admin", "organization_id": "org-alpha"},
+        )
+
+        # Header spoofing / wrong tenant fails auth
+        self.assertEqual(
+            self.client.get(
+                "/auth/me",
+                headers=_basic_auth_headers(
+                    "alpha-admin", "alpha-admin-secret", organization_id="org-beta"
+                ),
+            ).status_code,
+            401,
+        )
+
+        # Tenant admin cannot perform platform-admin or cross-org actions
+        self.assertEqual(
+            self.client.post(
+                "/admin/organizations",
+                headers=alpha_admin_headers,
+                json={"organization_id": "org-gamma", "name": "Gamma"},
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.get("/admin/organizations", headers=alpha_admin_headers).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.get("/admin/organizations/org-beta", headers=alpha_admin_headers).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.get(
+                "/admin/organizations/org-beta/policies", headers=alpha_admin_headers
+            ).status_code,
+            403,
+        )
+
+        # Alpha admin manages org-alpha analysts, role escalation blocked, deactivation blocks login
+        for aid, role, pw in (
+            ("alpha-manager", "review_manager", "alpha-mgr-secret"),
+            ("alpha-rev", "reviewer", "alpha-rev-secret"),
+        ):
+            res = self.client.post(
+                "/admin/organizations/org-alpha/analysts",
+                headers=alpha_admin_headers,
+                json={"analyst_id": aid, "role": role, "password": pw},
+            )
+            self.assertEqual(res.status_code, 201)
+
+        self.assertEqual(
+            self.client.patch(
+                "/admin/organizations/org-alpha/analysts/alpha-rev",
+                headers=alpha_admin_headers,
+                json={"role": "admin"},
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/admin/organizations/org-alpha/analysts/alpha-admin/deactivate",
+                headers=alpha_admin_headers,
+            ).status_code,
+            409,
+        )
+        rot = self.client.patch(
+            "/admin/organizations/org-alpha/analysts/alpha-rev",
+            headers=alpha_admin_headers,
+            json={"password": "alpha-rev-rotated", "display_name": "Alpha Senior Reviewer"},
+        )
+        self.assertEqual(rot.status_code, 200)
+        self.assertEqual(rot.json()["analyst"]["display_name"], "Alpha Senior Reviewer")
+        self.assertEqual(
+            self.client.get(
+                "/auth/me",
+                headers=_basic_auth_headers(
+                    "alpha-rev", "alpha-rev-secret", organization_id="org-alpha"
+                ),
+            ).status_code,
+            401,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/admin/organizations/org-alpha/analysts/alpha-rev/deactivate",
+                headers=alpha_admin_headers,
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.get(
+                "/auth/me",
+                headers=_basic_auth_headers(
+                    "alpha-rev", "alpha-rev-rotated", organization_id="org-alpha"
+                ),
+            ).status_code,
+            401,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/admin/organizations/org-alpha/analysts/alpha-rev/activate",
+                headers=alpha_admin_headers,
+            ).status_code,
+            200,
+        )
+
+        # Provision org-beta manager
+        self.assertEqual(
+            self.client.post(
+                "/admin/organizations/org-beta/analysts",
+                headers=self.platform_headers,
+                json={
+                    "analyst_id": "beta-manager",
+                    "role": "review_manager",
+                    "password": "beta-mgr-secret",
+                },
+            ).status_code,
+            201,
+        )
+
+        # 4. Policy validate, draft create, publish immutable v2, conflict/invariant rejection
+        bad_policy = _admin_api_sample_policy_payload()
+        bad_policy["evidence"]["allowed_evidence_kinds"] = ["observed", "inferred"]  # type: ignore[index]
+        val_bad = self.client.post(
+            "/admin/organizations/org-alpha/policies/validate",
+            headers=alpha_admin_headers,
+            json=bad_policy,
+        )
+        self.assertEqual(val_bad.status_code, 200)
+        self.assertFalse(val_bad.json()["valid"])
+        self.assertEqual(
+            self.client.post(
+                "/admin/organizations/org-alpha/policies",
+                headers=alpha_admin_headers,
+                json=bad_policy,
+            ).status_code,
+            422,
+        )
+
+        draft_res = self.client.post(
+            "/admin/organizations/org-alpha/policies",
+            headers=alpha_admin_headers,
+            json=_admin_api_sample_policy_payload(status="draft", due_hours=10),
+        )
+        self.assertEqual(draft_res.status_code, 201)
+        self.assertEqual(draft_res.json()["policy"]["version"], 1)
+        self.assertEqual(
+            self.client.get(
+                "/admin/organizations/org-alpha/policies/effective",
+                headers=alpha_admin_headers,
+            ).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/admin/organizations/org-alpha/policies",
+                headers=alpha_admin_headers,
+                json=_admin_api_sample_policy_payload(status="active", version=1),
+            ).status_code,
+            409,
+        )
+
+        pub_res = self.client.post(
+            "/admin/organizations/org-alpha/policies/1/publish",
+            headers=alpha_admin_headers,
+            json={"effective_from": (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()},
+        )
+        self.assertEqual(pub_res.status_code, 201)
+        self.assertEqual(pub_res.json()["policy"]["version"], 2)
+        self.assertEqual(pub_res.json()["policy"]["status"], "active")
+        self.assertEqual(pub_res.json()["policy"]["supersedes_policy_version"], 1)
+        eff_res = self.client.get(
+            "/admin/organizations/org-alpha/policies/effective",
+            headers=alpha_admin_headers,
+        )
+        self.assertEqual(eff_res.status_code, 200)
+        self.assertEqual(eff_res.json()["policy"]["version"], 2)
+
+        # 5. End-to-end operational isolation across org-alpha & org-beta + suspended org blocking
+        alpha_mgr_headers = _basic_auth_headers(
+            "alpha-manager", "alpha-mgr-secret", organization_id="org-alpha"
+        )
+        beta_mgr_headers = _basic_auth_headers(
+            "beta-manager", "beta-mgr-secret", organization_id="org-beta"
+        )
+
+        # Invalid organization header fails authentication cleanly
+        self.assertEqual(
+            self.client.get(
+                "/auth/me",
+                headers=_basic_auth_headers(
+                    "beta-manager", "beta-mgr-secret", organization_id=""
+                ),
+            ).status_code,
+            401,
+        )
+
+        alpha_alert = self.client.post(
+            "/alerts", headers=alpha_mgr_headers, json=self._alert_payload("ALPHA-ALERT-1")
+        )
+        self.assertEqual(alpha_alert.status_code, 201)
+        alpha_decision_id = alpha_alert.json()["decision_id"]
+
+        # org-beta has no active policy yet -> POST /alerts must fail closed with 409
+        beta_unconfigured = self.client.post(
+            "/alerts", headers=beta_mgr_headers, json=self._alert_payload("BETA-ALERT-1")
+        )
+        self.assertEqual(beta_unconfigured.status_code, 409)
+
+        # Provision & publish an active policy for org-beta, then resubmit BETA-ALERT-1
+        beta_draft = self.client.post(
+            "/admin/organizations/org-beta/policies",
+            headers=self.platform_headers,
+            json=_admin_api_sample_policy_payload(policy_id="beta-policy", status="draft"),
+        )
+        self.assertEqual(beta_draft.status_code, 201)
+        beta_pub = self.client.post(
+            "/admin/organizations/org-beta/policies/1/publish",
+            headers=self.platform_headers,
+            json={"effective_from": (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()},
+        )
+        self.assertEqual(beta_pub.status_code, 201)
+
+        beta_alert = self.client.post(
+            "/alerts", headers=beta_mgr_headers, json=self._alert_payload("BETA-ALERT-1")
+        )
+        self.assertEqual(beta_alert.status_code, 201)
+        beta_decision_id = beta_alert.json()["decision_id"]
+
+        alpha_list = self.client.get("/decisions", headers=alpha_mgr_headers).json()["decisions"]
+        self.assertEqual([d["decision_id"] for d in alpha_list], [alpha_decision_id])
+        self.assertEqual(
+            self.client.get(f"/decisions/{beta_decision_id}", headers=alpha_mgr_headers).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.get(f"/reviews/{alpha_decision_id}", headers=beta_mgr_headers).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.post(
+                f"/reviews/{alpha_decision_id}/assign",
+                headers=alpha_mgr_headers,
+                json={"analyst_id": "beta-manager", "idempotency_key": "cross-org-assign-1"},
+            ).status_code,
+            409,
+        )
+        self.assertEqual(
+            self.client.post(
+                f"/decisions/{beta_decision_id}/feedback",
+                headers=alpha_mgr_headers,
+                json={
+                    "feedback_id": "cross-org-fb-1",
+                    "idempotency_key": "cross-org-fb-key-1",
+                    "analyst_id": "alpha-manager",
+                    "action": "approve",
+                    "rationale": "Attempted cross-tenant feedback.",
+                },
+            ).status_code,
+            404,
+        )
+
+        alpha_analysts_dir = self.client.get("/analysts", headers=alpha_mgr_headers).json()["analysts"]
+        alpha_ids = {item["analyst_id"] for item in alpha_analysts_dir}
+        self.assertEqual(alpha_ids, {"alpha-admin", "alpha-manager", "alpha-rev"})
+        self.assertNotIn("beta-manager", alpha_ids)
+
+        # Suspend org-alpha -> new workflow blocked with 409; historical reads & admin policy intact
+        self.assertEqual(
+            self.client.post(
+                "/admin/organizations/org-alpha/suspend", headers=self.platform_headers
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/alerts", headers=alpha_mgr_headers, json=self._alert_payload("ALPHA-ALERT-SUSPENDED")
+            ).status_code,
+            409,
+        )
+        self.assertEqual(
+            self.client.get(f"/decisions/{alpha_decision_id}", headers=alpha_mgr_headers).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.get(
+                "/admin/organizations/org-alpha/policies/2", headers=alpha_admin_headers
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/admin/organizations/org-alpha/activate", headers=self.platform_headers
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/alerts", headers=alpha_mgr_headers, json=self._alert_payload("ALPHA-ALERT-RESUMED")
+            ).status_code,
+            201,
+        )
+
+        # 6. Admin audit events endpoint lists actions cleanly with no leaked secrets
+        audit_res = self.client.get(
+            "/admin/organizations/org-alpha/audit-events?limit=50&offset=0",
+            headers=alpha_admin_headers,
+        )
+        self.assertEqual(audit_res.status_code, 200)
+        audit_body = audit_res.json()
+        self.assertGreaterEqual(audit_body["total"], 5)
+        self.assertNotIn("alpha-admin-secret", json.dumps(audit_body))
+        self.assertNotIn("alpha-rev-rotated", json.dumps(audit_body))
+
+        # Archived status cannot be validated as a new policy submission
+        archived_draft = _admin_api_sample_policy_payload(status="archived")
+        val_archived = self.client.post(
+            "/admin/organizations/org-alpha/policies/validate",
+            headers=alpha_admin_headers,
+            json=archived_draft,
+        )
+        self.assertEqual(val_archived.status_code, 200)
+        self.assertFalse(val_archived.json()["valid"])
+
+    def test_bootstrap_restart_preserves_admin_deactivation_and_password_rotation(self) -> None:
+        from api.main import create_app  # noqa: E402
+        from fastapi.testclient import TestClient  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "bootstrap.sqlite3"
+            boot_cfg = {
+                "platform-admin": {"password": "admin-secret-initial", "role": "admin"},
+                "seed-reviewer": {"password": "rev-secret-initial", "role": "reviewer"},
+            }
+            app1 = create_app(database_path=db_path, analyst_config=boot_cfg)
+            client1 = TestClient(app1)
+            try:
+                admin_h = _basic_auth_headers("platform-admin", "admin-secret-initial")
+                self.assertEqual(
+                    client1.patch(
+                        "/admin/organizations/default-org/analysts/seed-reviewer",
+                        headers=admin_h,
+                        json={"password": "rev-secret-rotated"},
+                    ).status_code,
+                    200,
+                )
+                self.assertEqual(
+                    client1.post(
+                        "/admin/organizations/default-org/analysts/seed-reviewer/deactivate",
+                        headers=admin_h,
+                    ).status_code,
+                    200,
+                )
+            finally:
+                client1.close()
+
+            # Restart with original analyst_config: existing account must remain disabled and rotated
+            app2 = create_app(database_path=db_path, analyst_config=boot_cfg)
+            client2 = TestClient(app2)
+            try:
+                self.assertEqual(
+                    client2.get(
+                        "/auth/me",
+                        headers=_basic_auth_headers("seed-reviewer", "rev-secret-initial"),
+                    ).status_code,
+                    401,
+                )
+                self.assertEqual(
+                    client2.get(
+                        "/auth/me",
+                        headers=_basic_auth_headers("seed-reviewer", "rev-secret-rotated"),
+                    ).status_code,
+                    401,
+                )
+                admin_h = _basic_auth_headers("platform-admin", "admin-secret-initial")
+                self.assertEqual(
+                    client2.post(
+                        "/admin/organizations/default-org/analysts/seed-reviewer/activate",
+                        headers=admin_h,
+                    ).status_code,
+                    200,
+                )
+                # After reactivation, the rotated password works and bootstrap password does not
+                self.assertEqual(
+                    client2.get(
+                        "/auth/me",
+                        headers=_basic_auth_headers("seed-reviewer", "rev-secret-initial"),
+                    ).status_code,
+                    401,
+                )
+                self.assertEqual(
+                    client2.get(
+                        "/auth/me",
+                        headers=_basic_auth_headers("seed-reviewer", "rev-secret-rotated"),
+                    ).status_code,
+                    200,
+                )
+            finally:
+                client2.close()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -55,7 +55,9 @@ _TENANT_TABLES = (
     "notifications",
 )
 _VALID_ORGANIZATION_STATUSES = frozenset({"active", "suspended", "archived"})
-CURRENT_SCHEMA_VERSION = 4
+_ADMIN_AUDIT_REDACT_KEYS = frozenset({"password", "password_hash", "password_salt", "secret", "token"})
+_UNSET = object()
+CURRENT_SCHEMA_VERSION = 5
 
 
 def _digest(serialized: str) -> str:
@@ -150,17 +152,98 @@ class OrganizationScopedStore:
             created_at,
         )
 
+    def create_analyst(
+        self,
+        analyst_id: str,
+        role: str,
+        password_salt: str,
+        password_hash: str,
+        created_at: str,
+        *,
+        display_name: str | None = None,
+        enabled: bool = True,
+    ) -> dict[str, Any]:
+        return self._store.create_analyst_for_org(
+            self._organization_id,
+            analyst_id,
+            role,
+            password_salt,
+            password_hash,
+            created_at,
+            display_name=display_name,
+            enabled=enabled,
+        )
+
+    def update_analyst(
+        self,
+        analyst_id: str,
+        *,
+        display_name: Any = _UNSET,
+        password_salt: str | None = None,
+        password_hash: str | None = None,
+        enabled: bool | None = None,
+        updated_at: str | None = None,
+    ) -> dict[str, Any] | None:
+        return self._store.update_analyst_for_org(
+            self._organization_id,
+            analyst_id,
+            display_name=display_name,
+            password_salt=password_salt,
+            password_hash=password_hash,
+            enabled=enabled,
+            updated_at=updated_at,
+        )
+
     def get_analyst(self, analyst_id: str) -> dict[str, Any] | None:
         return self._store.get_analyst_for_org(self._organization_id, analyst_id)
 
-    def list_analysts(self) -> tuple[dict[str, Any], ...]:
-        return self._store.list_analysts_for_org(self._organization_id)
+    def list_analysts(
+        self, *, include_disabled: bool = False
+    ) -> tuple[dict[str, Any], ...]:
+        return self._store.list_analysts_for_org(
+            self._organization_id, include_disabled=include_disabled
+        )
 
     def disable_analyst(self, analyst_id: str) -> bool:
         return self._store.disable_analyst_for_org(self._organization_id, analyst_id)
 
     def delete_analyst(self, analyst_id: str) -> bool:
         return self._store.delete_analyst_for_org(self._organization_id, analyst_id)
+
+    def append_admin_audit_event(
+        self,
+        *,
+        event_id: str,
+        actor_organization_id: str,
+        actor_id: str,
+        actor_role: str,
+        action: str,
+        resource_type: str,
+        resource_id: str,
+        resource_version: int | None = None,
+        details: dict[str, Any] | None = None,
+        created_at: str | None = None,
+    ) -> dict[str, Any]:
+        return self._store.append_admin_audit_event(
+            organization_id=self._organization_id,
+            event_id=event_id,
+            actor_organization_id=actor_organization_id,
+            actor_id=actor_id,
+            actor_role=actor_role,
+            action=action,
+            resource_type=resource_type,
+            resource_id=resource_id,
+            resource_version=resource_version,
+            details=details,
+            created_at=created_at,
+        )
+
+    def list_admin_audit_events(
+        self, *, limit: int = 100, offset: int = 0
+    ) -> tuple[tuple[dict[str, Any], ...], int]:
+        return self._store.list_admin_audit_events_for_org(
+            self._organization_id, limit=limit, offset=offset
+        )
 
     def create_review(self, decision_id: str, review: dict[str, Any]) -> bool:
         return self._store.create_review_for_org(
@@ -383,6 +466,7 @@ class FeedbackStore:
                 self._seed_default_organization(connection)
                 self._ensure_v4_policy_schema(connection)
                 self._seed_default_policy(connection)
+                self._ensure_v5_admin_schema(connection)
             else:
                 if locked_version < 3:
                     self._ensure_legacy_v2_tables(connection)
@@ -390,6 +474,8 @@ class FeedbackStore:
                 if locked_version < 4:
                     self._ensure_v4_policy_schema(connection)
                     self._seed_default_policy(connection)
+                if locked_version < 5:
+                    self._ensure_v5_admin_schema(connection)
                 fk_violations = connection.execute("PRAGMA foreign_key_check").fetchall()
                 if fk_violations:
                     raise sqlite3.IntegrityError(
@@ -490,6 +576,56 @@ class FeedbackStore:
                 SELECT RAISE(
                     ABORT,
                     'Persisted organization policy versions are immutable and cannot be deleted.'
+                );
+            END
+        """)
+
+    def _ensure_v5_admin_schema(self, connection: sqlite3.Connection) -> None:
+        self._ensure_column("analysts", "display_name", "TEXT")
+        self._ensure_column("analysts", "updated_at", "TEXT")
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS admin_audit_events (
+                sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_id TEXT NOT NULL UNIQUE,
+                organization_id TEXT NOT NULL
+                    REFERENCES organizations(organization_id),
+                actor_organization_id TEXT NOT NULL,
+                actor_id TEXT NOT NULL,
+                actor_role TEXT NOT NULL,
+                action TEXT NOT NULL,
+                resource_type TEXT NOT NULL,
+                resource_id TEXT NOT NULL,
+                resource_version INTEGER,
+                details_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                content_hash TEXT NOT NULL
+            )
+        """)
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS admin_audit_org_seq_idx
+            ON admin_audit_events(organization_id, sequence DESC)
+        """)
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS admin_audit_actor_idx
+            ON admin_audit_events(actor_organization_id, actor_id, sequence DESC)
+        """)
+        connection.execute("""
+            CREATE TRIGGER IF NOT EXISTS prevent_admin_audit_events_mutation
+            BEFORE UPDATE ON admin_audit_events
+            BEGIN
+                SELECT RAISE(
+                    ABORT,
+                    'Administrative audit events are append-only and cannot be modified.'
+                );
+            END
+        """)
+        connection.execute("""
+            CREATE TRIGGER IF NOT EXISTS prevent_admin_audit_events_deletion
+            BEFORE DELETE ON admin_audit_events
+            BEGIN
+                SELECT RAISE(
+                    ABORT,
+                    'Administrative audit events are append-only and cannot be deleted.'
                 );
             END
         """)
@@ -1535,15 +1671,140 @@ class FeedbackStore:
             connection.execute(
                 """INSERT INTO analysts (
                     organization_id, analyst_id, role, password_salt,
-                    password_hash, enabled, created_at
-                ) VALUES (?, ?, ?, ?, ?, 1, ?)
+                    password_hash, enabled, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 1, ?, ?)
                 ON CONFLICT(organization_id, analyst_id) DO UPDATE SET
                     role = excluded.role,
                     password_salt = excluded.password_salt,
                     password_hash = excluded.password_hash,
-                    enabled = 1""",
-                (org_id, analyst_id, role, password_salt, password_hash, created_at),
+                    enabled = 1,
+                    updated_at = excluded.updated_at""",
+                (
+                    org_id,
+                    analyst_id,
+                    role,
+                    password_salt,
+                    password_hash,
+                    created_at,
+                    created_at,
+                ),
             )
+
+    def create_analyst_for_org(
+        self,
+        organization_id: str,
+        analyst_id: str,
+        role: str,
+        password_salt: str,
+        password_hash: str,
+        created_at: str,
+        *,
+        display_name: str | None = None,
+        enabled: bool = True,
+    ) -> dict[str, Any]:
+        org_id = _require_organization_id(organization_id)
+        cleaned_display = (
+            display_name.strip()
+            if isinstance(display_name, str) and display_name.strip()
+            else None
+        )
+        with self.transaction() as connection:
+            org_row = connection.execute(
+                "SELECT 1 FROM organizations WHERE organization_id = ?",
+                (org_id,),
+            ).fetchone()
+            if org_row is None:
+                raise LookupError(f"Organization {org_id!r} does not exist.")
+            existing = connection.execute(
+                "SELECT 1 FROM analysts WHERE organization_id = ? AND analyst_id = ?",
+                (org_id, analyst_id),
+            ).fetchone()
+            if existing is not None:
+                raise ValueError(
+                    f"Analyst {analyst_id!r} already exists in organization {org_id!r}."
+                )
+            connection.execute(
+                """INSERT INTO analysts (
+                    organization_id, analyst_id, role, password_salt,
+                    password_hash, enabled, display_name, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    org_id,
+                    analyst_id,
+                    role,
+                    password_salt,
+                    password_hash,
+                    1 if enabled else 0,
+                    cleaned_display,
+                    created_at,
+                    created_at,
+                ),
+            )
+        created = self.get_analyst_for_org(org_id, analyst_id)
+        assert created is not None
+        return created
+
+    def update_analyst_for_org(
+        self,
+        organization_id: str,
+        analyst_id: str,
+        *,
+        display_name: Any = _UNSET,
+        password_salt: str | None = None,
+        password_hash: str | None = None,
+        enabled: bool | None = None,
+        updated_at: str | None = None,
+    ) -> dict[str, Any] | None:
+        org_id = _require_organization_id(organization_id)
+        if (password_salt is None) != (password_hash is None):
+            raise ValueError("password_salt and password_hash must be updated together.")
+        with self.transaction() as connection:
+            existing = connection.execute(
+                "SELECT organization_id, analyst_id, role, password_salt, password_hash, "
+                "enabled, display_name, created_at, updated_at FROM analysts "
+                "WHERE organization_id = ? AND analyst_id = ?",
+                (org_id, analyst_id),
+            ).fetchone()
+            if existing is None:
+                return None
+            next_display = (
+                existing["display_name"]
+                if display_name is _UNSET
+                else (
+                    display_name.strip()
+                    if isinstance(display_name, str) and display_name.strip()
+                    else None
+                )
+            )
+            next_salt = existing["password_salt"] if password_salt is None else password_salt
+            next_hash = existing["password_hash"] if password_hash is None else password_hash
+            next_enabled = (
+                existing["enabled"]
+                if enabled is None
+                else (1 if enabled else 0)
+            )
+            next_updated = updated_at or _utc_now_iso()
+            connection.execute(
+                """
+                UPDATE analysts
+                SET display_name = ?,
+                    password_salt = ?,
+                    password_hash = ?,
+                    enabled = ?,
+                    updated_at = ?
+                WHERE organization_id = ? AND analyst_id = ?
+                """,
+                (
+                    next_display,
+                    next_salt,
+                    next_hash,
+                    next_enabled,
+                    next_updated,
+                    org_id,
+                    analyst_id,
+                ),
+            )
+        return self.get_analyst_for_org(org_id, analyst_id)
 
     def get_analyst_for_org(
         self, organization_id: str, analyst_id: str
@@ -1551,20 +1812,28 @@ class FeedbackStore:
         org_id = _require_organization_id(organization_id)
         row = self._connection.execute(
             "SELECT organization_id, analyst_id, role, password_salt, password_hash, "
-            "enabled, created_at FROM analysts "
+            "enabled, display_name, created_at, updated_at FROM analysts "
             "WHERE organization_id = ? AND analyst_id = ?",
             (org_id, analyst_id),
         ).fetchone()
         return None if row is None else dict(row)
 
     def list_analysts_for_org(
-        self, organization_id: str
+        self,
+        organization_id: str,
+        *,
+        include_disabled: bool = False,
     ) -> tuple[dict[str, Any], ...]:
         org_id = _require_organization_id(organization_id)
+        where_clause = (
+            "WHERE organization_id = ?"
+            if include_disabled
+            else "WHERE organization_id = ? AND enabled = 1"
+        )
         rows = self._connection.execute(
-            "SELECT organization_id, analyst_id, role, enabled, created_at "
-            "FROM analysts WHERE organization_id = ? AND enabled = 1 "
-            "ORDER BY analyst_id",
+            "SELECT organization_id, analyst_id, role, enabled, "
+            "display_name, created_at, updated_at "
+            f"FROM analysts {where_clause} ORDER BY analyst_id",
             (org_id,),
         ).fetchall()
         return tuple(dict(row) for row in rows)
@@ -1574,9 +1843,9 @@ class FeedbackStore:
     ) -> bool:
         org_id = _require_organization_id(organization_id)
         cursor = self._connection.execute(
-            "UPDATE analysts SET enabled = 0 "
+            "UPDATE analysts SET enabled = 0, updated_at = ? "
             "WHERE organization_id = ? AND analyst_id = ? AND enabled = 1",
-            (org_id, analyst_id),
+            (_utc_now_iso(), org_id, analyst_id),
         )
         return cursor.rowcount == 1
 
@@ -1589,6 +1858,153 @@ class FeedbackStore:
             (org_id, analyst_id),
         )
         return cursor.rowcount == 1
+
+    @staticmethod
+    def _sanitize_audit_details(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {
+                str(key): FeedbackStore._sanitize_audit_details(item)
+                for key, item in value.items()
+                if str(key).casefold() not in _ADMIN_AUDIT_REDACT_KEYS
+            }
+        if isinstance(value, (list, tuple)):
+            return [FeedbackStore._sanitize_audit_details(item) for item in value]
+        return value
+
+    def append_admin_audit_event(
+        self,
+        *,
+        organization_id: str,
+        event_id: str,
+        actor_organization_id: str,
+        actor_id: str,
+        actor_role: str,
+        action: str,
+        resource_type: str,
+        resource_id: str,
+        resource_version: int | None = None,
+        details: dict[str, Any] | None = None,
+        created_at: str | None = None,
+    ) -> dict[str, Any]:
+        org_id = _require_organization_id(organization_id)
+        actor_org_id = _require_organization_id(actor_organization_id)
+        created_stamp = created_at or _utc_now_iso()
+        sanitized_details = (
+            self._sanitize_audit_details(dict(details))
+            if details is not None
+            else {}
+        )
+        details_json = canonical_json(sanitized_details)
+        hash_payload = canonical_json({
+            "event_id": event_id,
+            "organization_id": org_id,
+            "actor_organization_id": actor_org_id,
+            "actor_id": actor_id,
+            "actor_role": actor_role,
+            "action": action,
+            "resource_type": resource_type,
+            "resource_id": resource_id,
+            "resource_version": resource_version,
+            "details": sanitized_details,
+            "created_at": created_stamp,
+        })
+        content_hash = _digest(hash_payload)
+        with self.transaction() as connection:
+            connection.execute(
+                """
+                INSERT INTO admin_audit_events (
+                    event_id, organization_id, actor_organization_id,
+                    actor_id, actor_role, action, resource_type,
+                    resource_id, resource_version, details_json,
+                    created_at, content_hash
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    event_id,
+                    org_id,
+                    actor_org_id,
+                    actor_id,
+                    actor_role,
+                    action,
+                    resource_type,
+                    resource_id,
+                    resource_version,
+                    details_json,
+                    created_stamp,
+                    content_hash,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM admin_audit_events WHERE event_id = ?",
+                (event_id,),
+            ).fetchone()
+        assert row is not None
+        return self._deserialize_verified_admin_audit_event(row)
+
+    @staticmethod
+    def _deserialize_verified_admin_audit_event(row: sqlite3.Row) -> dict[str, Any]:
+        details = json.loads(row["details_json"])
+        expected_hash = _digest(
+            canonical_json({
+                "event_id": row["event_id"],
+                "organization_id": row["organization_id"],
+                "actor_organization_id": row["actor_organization_id"],
+                "actor_id": row["actor_id"],
+                "actor_role": row["actor_role"],
+                "action": row["action"],
+                "resource_type": row["resource_type"],
+                "resource_id": row["resource_id"],
+                "resource_version": row["resource_version"],
+                "details": details,
+                "created_at": row["created_at"],
+            })
+        )
+        if row["content_hash"] != expected_hash:
+            raise ValueError(
+                f"Admin audit event integrity check failed for {row['event_id']}."
+            )
+        return {
+            "sequence": row["sequence"],
+            "event_id": row["event_id"],
+            "organization_id": row["organization_id"],
+            "actor_organization_id": row["actor_organization_id"],
+            "actor_id": row["actor_id"],
+            "actor_role": row["actor_role"],
+            "action": row["action"],
+            "resource_type": row["resource_type"],
+            "resource_id": row["resource_id"],
+            "resource_version": row["resource_version"],
+            "details": details,
+            "created_at": row["created_at"],
+            "content_hash": row["content_hash"],
+        }
+
+    def list_admin_audit_events_for_org(
+        self,
+        organization_id: str,
+        *,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> tuple[tuple[dict[str, Any], ...], int]:
+        org_id = _require_organization_id(organization_id)
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError("limit must be a positive integer.")
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise ValueError("offset must be a non-negative integer.")
+        total = self._connection.execute(
+            "SELECT COUNT(*) FROM admin_audit_events WHERE organization_id = ?",
+            (org_id,),
+        ).fetchone()[0]
+        rows = self._connection.execute(
+            "SELECT * FROM admin_audit_events WHERE organization_id = ? "
+            "ORDER BY sequence DESC LIMIT ? OFFSET ?",
+            (org_id, limit, offset),
+        ).fetchall()
+        events = tuple(
+            self._deserialize_verified_admin_audit_event(row)
+            for row in rows
+        )
+        return events, total
 
     # ------------------------------------------------------------------
     # Organization-scoped review & notification operations

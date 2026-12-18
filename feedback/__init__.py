@@ -1,5 +1,12 @@
 """Auditable analyst feedback and bounded agent-reliability services."""
 
+from feedback.admin import (
+    AdminAuthorizationError,
+    AdminConflictError,
+    AdminNotFoundError,
+    AdminService,
+    AdminValidationError,
+)
 from feedback.models import (
     Action,
     AnalystFeedbackEvent,
@@ -15,6 +22,11 @@ from feedback.store import FeedbackStore, OrganizationScopedStore
 
 __all__ = [
     "Action",
+    "AdminAuthorizationError",
+    "AdminConflictError",
+    "AdminNotFoundError",
+    "AdminService",
+    "AdminValidationError",
     "AnalystFeedbackEvent",
     "DecisionAuditRecord",
     "EvaluationBasis",
