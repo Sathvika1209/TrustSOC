@@ -2108,6 +2108,7 @@ class AdminAPITests(unittest.TestCase):
                     "idempotency_key": "cross-org-fb-key-1",
                     "analyst_id": "alpha-manager",
                     "action": "approve",
+                    "selected_action": "retain_for_monitoring",
                     "rationale": "Attempted cross-tenant feedback.",
                 },
             ).status_code,
