@@ -24,6 +24,7 @@ import {
   deduplicateDecisions,
   describeReviewStatus,
   getVisibleNavSections,
+  mergeReviewQueuePage,
   partitionReviewQueue,
   persistActiveSection,
   persistSelectedDecisionId,
@@ -43,6 +44,7 @@ import {
 } from "./theme.js";
 
 const POLL_INTERVAL_MS = 30000;
+const REVIEW_PAGE_SIZE = 100;
 
 function formatTime(value) {
   if (!value) return "—";
@@ -296,6 +298,8 @@ function App() {
   const [healthError, setHealthError] = useState("");
   const [decisions, setDecisions] = useState([]);
   const [reviewQueue, setReviewQueue] = useState([]);
+  const [reviewQueueTotal, setReviewQueueTotal] = useState(0);
+  const [loadingMoreReviews, setLoadingMoreReviews] = useState(false);
   const [queueFilter, setQueueFilter] = useState("actionable");
   const [notifications, setNotifications] = useState([]);
   const [unreadNotificationCount, setUnreadNotificationCount] = useState(0);
@@ -324,6 +328,8 @@ function App() {
   selectedIdRef.current = selectedId;
   const decisionsRef = useRef(decisions);
   decisionsRef.current = decisions;
+  const reviewQueueRef = useRef(reviewQueue);
+  reviewQueueRef.current = reviewQueue;
 
   const refreshDashboard = useCallback(
     async (preferredId = "", { silent = false } = {}) => {
@@ -344,7 +350,7 @@ function App() {
         checkHealth(),
         listInvestigationsPage({ offset: 0 }),
         getReliability(),
-        listReviews(false),
+        listReviews(false, { limit: REVIEW_PAGE_SIZE, offset: 0 }),
         listNotifications(),
         analyst.role === "review_manager" || analyst.role === "admin"
           ? listAnalysts()
@@ -400,7 +406,16 @@ function App() {
       }
 
       if (reviewResult.status === "fulfilled") {
-        setReviewQueue(reviewResult.value.reviews || []);
+        const result = reviewResult.value;
+        const freshReviews = Array.isArray(result.reviews) ? result.reviews : [];
+        const pageLimit = result.limit ?? REVIEW_PAGE_SIZE;
+        const mergedReviews = mergeReviewQueuePage(
+          reviewQueueRef.current,
+          freshReviews,
+          { pageLimit },
+        );
+        setReviewQueue(mergedReviews);
+        setReviewQueueTotal(result.total ?? mergedReviews.length);
         setReviewError("");
       } else {
         setReviewError(reviewResult.reason?.message || "Could not load review queue.");
@@ -589,10 +604,34 @@ function App() {
     }
   }
 
+  async function handleLoadMoreReviews() {
+    if (loadingMoreReviews || reviewQueue.length >= reviewQueueTotal) return;
+    setLoadingMoreReviews(true);
+    try {
+      const page = await listReviews(false, {
+        limit: REVIEW_PAGE_SIZE,
+        offset: reviewQueue.length,
+      });
+      const items = Array.isArray(page.reviews) ? page.reviews : [];
+      setReviewQueue((prev) => deduplicateDecisions([...prev, ...items]));
+      setReviewQueueTotal(page.total ?? reviewQueueTotal);
+      setReviewError("");
+    } catch (error) {
+      setReviewError(
+        error instanceof Error ? error.message : "Could not load more reviews.",
+      );
+    } finally {
+      setLoadingMoreReviews(false);
+    }
+  }
+
   function handleAuthenticated(authenticatedAnalyst) {
     decisionsRef.current = [];
+    reviewQueueRef.current = [];
     setDecisions([]);
     setReviewQueue([]);
+    setReviewQueueTotal(0);
+    setLoadingMoreReviews(false);
     setNotifications([]);
     setUnreadNotificationCount(0);
     setLoadingMoreDecisions(false);
@@ -615,9 +654,12 @@ function App() {
   function signOut() {
     clearAnalystCredentials();
     decisionsRef.current = [];
+    reviewQueueRef.current = [];
     setAnalyst(null);
     setDecisions([]);
     setReviewQueue([]);
+    setReviewQueueTotal(0);
+    setLoadingMoreReviews(false);
     setNotifications([]);
     setUnreadNotificationCount(0);
     setLoadingMoreDecisions(false);
@@ -894,13 +936,21 @@ function App() {
           <OverviewCard
             label="Needs analyst action"
             value={overviewError ? "—" : !initialLoaded ? "…" : overview.needsAction}
-            detail="Pending, assigned, in review, or reopened"
+            detail={
+              reviewQueue.length < reviewQueueTotal
+                ? `Loaded ${reviewQueue.length} of ${reviewQueueTotal} open reviews`
+                : "Pending, assigned, in review, or reopened"
+            }
             accent="accent-amber"
           />
           <OverviewCard
             label="Awaiting evidence"
             value={overviewError ? "—" : !initialLoaded ? "…" : overview.awaitingEvidence}
-            detail="Submitted with Request More Evidence"
+            detail={
+              reviewQueue.length < reviewQueueTotal
+                ? `From ${reviewQueue.length} of ${reviewQueueTotal} loaded open reviews`
+                : "Submitted with Request More Evidence"
+            }
             accent="accent-violet"
           />
           <OverviewCard
@@ -917,7 +967,12 @@ function App() {
               <div className="eyebrow">HUMAN REVIEW</div>
               <h2>
                 SOC review queue{" "}
-                <span className="subtle-count">{partitionedQueue.actionable.length} actionable</span>
+                <span className="subtle-count">
+                  {partitionedQueue.actionable.length} actionable
+                  {reviewQueue.length < reviewQueueTotal
+                    ? ` · ${reviewQueue.length} of ${reviewQueueTotal} loaded`
+                    : ""}
+                </span>
               </h2>
             </div>
             <div className="table-actions">
@@ -1024,6 +1079,21 @@ function App() {
               {queueFilter === "awaiting"
                 ? "No reviews are currently awaiting additional evidence."
                 : "No immediate analyst actions are pending. Submitted and resolved investigations remain visible in Recent investigations below."}
+            </div>
+          )}
+          {!reviewError && reviewQueue.length > 0 && reviewQueue.length < reviewQueueTotal && (
+            <div className="admin-pagination-bar">
+              <span className="muted">
+                Showing {reviewQueue.length} of {reviewQueueTotal} open reviews
+              </span>
+              <button
+                type="button"
+                className="button button-secondary compact"
+                onClick={handleLoadMoreReviews}
+                disabled={loadingMoreReviews}
+              >
+                {loadingMoreReviews ? "Loading…" : "Load more"}
+              </button>
             </div>
           )}
         </section>

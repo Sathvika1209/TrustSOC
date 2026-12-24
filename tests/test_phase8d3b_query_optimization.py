@@ -315,7 +315,8 @@ class TestReviewAndFeedbackOptimizations(unittest.TestCase):
                     with _SqlTracer(store) as tracer:
                         svc.process_time_events(now=NOW)
                 self.assertEqual(len(tracer.write_transactions), 1)
-                self.assertEqual(mock_analysts.call_count, 1)
+                # Once in pre-check + once authoritatively inside BEGIN IMMEDIATE (F-13, F-8D4-01).
+                self.assertEqual(mock_analysts.call_count, 2)
                 self.assertEqual(
                     store.get_review(records[0].decision_id)["status"],
                     ReviewState.EXPIRED.value,

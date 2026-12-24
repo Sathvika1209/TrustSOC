@@ -722,6 +722,7 @@ def create_app(
         app.state.review_settings["due_hours"] < 1
         or app.state.review_settings["expiry_hours"] <= app.state.review_settings["due_hours"]
         or app.state.review_settings["expiring_notice_hours"] < 1
+        or app.state.review_settings["expiring_notice_hours"] >= app.state.review_settings["expiry_hours"]
     ):
         raise ValueError("Review due, expiry, and notice settings are inconsistent.")
     configured_actions = os.environ.get("TRUSTSOC_HIGH_IMPACT_ACTIONS")
@@ -1142,6 +1143,11 @@ def create_app(
                     record.decision_id,
                     decision=record,
                     feedback_rows=fb_rows,
+                )
+            if actor["role"] not in {"review_manager", "admin"} and review["assigned_analyst_id"] not in {None, actor["analyst_id"]}:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="This review is assigned to another analyst.",
                 )
             review_history = scoped.list_review_events(record.decision_id)
         except ValueError as error:

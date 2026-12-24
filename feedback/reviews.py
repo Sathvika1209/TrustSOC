@@ -379,6 +379,14 @@ class ReviewService:
         correction_decision_ids: set[str] | None = None,
         max_notice_hours: int | None = None,
     ) -> tuple[dict[str, Any], ...]:
+        prior_state_by_id = (
+            {
+                item["decision_id"]: (item.get("status"), item.get("feedback_id"))
+                for item in reviews
+            }
+            if reviews is not None
+            else {}
+        )
         updated_reviews = self.process_time_events(
             now=now,
             reviews=reviews,
@@ -422,11 +430,24 @@ class ReviewService:
             _, resolved_rows = self.store.feedback_bundle_by_decisions(
                 [review["decision_id"] for review in updated_reviews]
             )
+
+        def _rows_for(review: dict[str, Any]) -> tuple[Any, ...] | None:
+            did = review["decision_id"]
+            if (
+                prior_state_by_id
+                and did in prior_state_by_id
+                and prior_state_by_id[did]
+                != (review.get("status"), review.get("feedback_id"))
+            ):
+                # Review transitioned during write sweep; re-read authoritative feedback.
+                return None
+            return resolved_rows.get(did, ())
+
         return tuple(
             self._with_challenge_projection(
                 review,
                 decision=resolved_records.get(review["decision_id"]),
-                feedback_rows=resolved_rows.get(review["decision_id"], ()),
+                feedback_rows=_rows_for(review),
             )
             for review in updated_reviews
         )
@@ -919,8 +940,8 @@ class ReviewService:
 
         with self.store.transaction():
             fresh_reviews = list(self.store.list_reviews())
-            # Load manager/admin IDs at most once inside the write sweep (F-13).
-            sweep_manager_ids: set[str] | None = manager_ids_cache
+            # Reload manager/admin IDs once inside the write lock (F-13, F-8D4-01).
+            sweep_manager_ids: set[str] | None = None
             def _sweep_managers() -> set[str]:
                 nonlocal sweep_manager_ids
                 if sweep_manager_ids is None:
@@ -936,17 +957,13 @@ class ReviewService:
                 pre_decision = (
                     records_by_id.get(did) if records_by_id is not None else None
                 )
-                pre_rows = (
-                    feedback_rows_by_decision.get(did)
-                    if feedback_rows_by_decision is not None
-                    else None
-                )
                 if review["required"] and review["status"] == ReviewState.RESOLVED.value:
+                    # Never reuse pre-lock feedback rows inside BEGIN IMMEDIATE (F-8D4-01).
                     self._reconcile_reopened_review(
                         review,
                         now=now,
                         decision=pre_decision,
-                        feedback_rows=pre_rows,
+                        feedback_rows=None,
                         manager_ids=_sweep_managers(),
                     )
                 if not review["required"] or review["status"] in {

@@ -135,6 +135,26 @@ export function deduplicateDecisions(decisions = []) {
   return result;
 }
 
+export function mergeReviewQueuePage(
+  existingReviews = [],
+  freshPage = [],
+  { pageLimit = 100, replaceFirstPageOnly = false } = {},
+) {
+  const cleanFresh = deduplicateDecisions(freshPage);
+  if (replaceFirstPageOnly) {
+    return cleanFresh;
+  }
+  const cleanExisting = deduplicateDecisions(existingReviews);
+  if (cleanExisting.length <= pageLimit) {
+    return cleanFresh;
+  }
+  const freshIds = new Set(cleanFresh.map((item) => item.decision_id));
+  const retainedTail = cleanExisting
+    .slice(pageLimit)
+    .filter((item) => !freshIds.has(item.decision_id));
+  return deduplicateDecisions([...cleanFresh, ...retainedTail]);
+}
+
 export function computeAgentActivityMetrics(decisions = [], selectedDecision = null) {
   const merged = deduplicateDecisions(decisions).map((item) => {
     if (
