@@ -4,20 +4,17 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
-import hashlib
-import hmac
 import inspect
 import json
 import logging
 import os
 from pathlib import Path
-import secrets
 import sqlite3
 from threading import Lock
 from typing import Any
 from uuid import uuid4
 
-from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, status
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
@@ -25,6 +22,18 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from agents.context_analysis import ContextAnalysisAgent
 from agents.decision_intelligence import DecisionIntelligenceAgent
 from agents.risk_assessment import RiskAssessmentAgent
+from api.security import (
+    AuthConcurrencyLimiter,
+    AuthFailureRateLimiter,
+    RequestGuardrailMiddleware,
+    SecurityEventLogger,
+    build_error_response_parts,
+    parse_bool_env,
+    parse_max_request_body_bytes,
+    parse_trusted_proxies,
+    resolve_client_ip,
+    sanitize_request_id,
+)
 from decision.contracts import EvidenceItem, RetrievalServiceError
 from feedback.admin import (
     AdminAuthorizationError,
@@ -98,10 +107,10 @@ class FeedbackSubmission(BaseModel):
     action: Action
     rationale: str = Field(min_length=1)
     selected_action: str | None = None
-    requested_evidence: list[str] = Field(default_factory=list)
-    finding_assessments: list[dict[str, Any]] = Field(default_factory=list)
-    analyst_evidence: list[dict[str, Any]] = Field(default_factory=list)
-    challenge_resolutions: list[dict[str, Any]] = Field(default_factory=list)
+    requested_evidence: list[str] = Field(default_factory=list, max_length=200)
+    finding_assessments: list[dict[str, Any]] = Field(default_factory=list, max_length=200)
+    analyst_evidence: list[dict[str, Any]] = Field(default_factory=list, max_length=200)
+    challenge_resolutions: list[dict[str, Any]] = Field(default_factory=list, max_length=200)
     supersedes_feedback_id: str | None = None
     revision: int = Field(default=0, ge=0)
 
@@ -548,24 +557,83 @@ def create_app(
     *,
     workflow_runner: WorkflowRunner | None = None,
     analyst_config: Mapping[str, Mapping[str, str]] | None = None,
+    auth_rate_limiter: AuthFailureRateLimiter | None = None,
+    auth_concurrency_limiter: AuthConcurrencyLimiter | None = None,
+    security_event_logger: SecurityEventLogger | None = None,
 ) -> FastAPI:
     configured_database = database_path or os.environ.get(
         "TRUSTSOC_FEEDBACK_DB",
         str(DEFAULT_DATABASE_PATH),
     )
+    enable_docs = parse_bool_env(
+        os.environ.get("TRUSTSOC_ENABLE_DOCS"), default=False
+    )
+    max_body_bytes = parse_max_request_body_bytes(
+        os.environ.get("TRUSTSOC_MAX_REQUEST_BODY_BYTES")
+    )
+    trusted_proxies = parse_trusted_proxies(
+        os.environ.get("TRUSTSOC_TRUSTED_PROXIES")
+    )
     app = FastAPI(
         title="TrustSOC API",
         description="Local analyst workflow for TrustSOC alert investigations.",
         version="1.0.0",
+        docs_url="/docs" if enable_docs else None,
+        redoc_url="/redoc" if enable_docs else None,
+        openapi_url="/openapi.json" if enable_docs else None,
+    )
+    app.add_middleware(
+        RequestGuardrailMiddleware,
+        max_body_bytes=max_body_bytes,
+        trusted_proxies=trusted_proxies,
     )
     app.state.database_path = str(configured_database)
+    app.state.docs_enabled = enable_docs
+    app.state.max_body_bytes = max_body_bytes
+    app.state.trusted_proxies = trusted_proxies
+    app.state.auth_rate_limiter = (
+        auth_rate_limiter
+        if auth_rate_limiter is not None
+        else AuthFailureRateLimiter()
+    )
+    app.state.auth_concurrency_limiter = (
+        auth_concurrency_limiter
+        if auth_concurrency_limiter is not None
+        else AuthConcurrencyLimiter()
+    )
+    app.state.security_logger = (
+        security_event_logger
+        if security_event_logger is not None
+        else SecurityEventLogger()
+    )
+
+    @app.exception_handler(Exception)
+    async def _unhandled_exception_handler(
+        request: Request, exc: Exception
+    ) -> JSONResponse:
+        # Ensures unhandled 500 responses from Starlette's outer
+        # ServerErrorMiddleware still include baseline security headers and a
+        # sanitized X-Request-ID without leaking stack traces or internals.
+        request_id = getattr(request.state, "request_id", None) or sanitize_request_id(
+            request.headers.get("x-request-id")
+        )
+        status_code, body, headers = build_error_response_parts(
+            exc,
+            request_id=request_id,
+            max_body_bytes=app.state.max_body_bytes,
+        )
+        if status_code >= 500:
+            logger.exception("Unhandled server error (request_id=%s).", request_id)
+        return JSONResponse(status_code=status_code, content=body, headers=headers)
     app.state.workflow_runner = (
         workflow_runner
         if workflow_runner is not None
         else LocalWorkflowRunner()
     )
     if analyst_config is None:
-        raw_analysts = os.environ.get("TRUSTSOC_ANALYSTS", "{}")
+        raw_analysts = os.environ.get("TRUSTSOC_ANALYSTS")
+        if raw_analysts is None or raw_analysts == "":
+            raw_analysts = "{}"
         try:
             analyst_config = json.loads(raw_analysts)
         except json.JSONDecodeError as error:
@@ -610,6 +678,7 @@ def create_app(
     basic_auth = HTTPBasic(auto_error=False)
 
     def authenticated_analyst(
+        request: Request,
         credentials: HTTPBasicCredentials | None = Depends(basic_auth),
         x_trustsoc_organization: str | None = Header(
             default=None, alias="X-TrustSOC-Organization"
@@ -620,20 +689,90 @@ def create_app(
             detail="Valid analyst credentials are required.",
             headers={"WWW-Authenticate": "Basic"},
         )
-        if credentials is None:
-            raise unauthorized
-        store = FeedbackStore(app.state.database_path)
-        try:
-            actor = authenticate_analyst_credentials(
-                store,
-                credentials.username,
-                credentials.password,
-                organization_id=x_trustsoc_organization,
+        request_id = getattr(request.state, "request_id", None) or sanitize_request_id(
+            request.headers.get("x-request-id")
+        )
+        client_ip = getattr(request.state, "client_ip", None)
+        if not client_ip:
+            direct_ip = request.client.host if request.client is not None else None
+            client_ip = resolve_client_ip(
+                direct_ip, request.headers, app.state.trusted_proxies
             )
-        finally:
-            store.close()
-        if actor is None:
+        username = credentials.username if credentials is not None else None
+        limiter: AuthFailureRateLimiter = app.state.auth_rate_limiter
+        sec_log: SecurityEventLogger = app.state.security_logger
+
+        blocked = limiter.check(client_ip, username)
+        if blocked is not None:
+            retry_after, scope = blocked
+            sec_log.log_event(
+                "auth_rate_limited",
+                client_ip=client_ip,
+                request_id=request_id,
+                scope=scope,
+                retry_after_seconds=retry_after,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many authentication attempts. Please retry later.",
+                headers={"Retry-After": str(retry_after)},
+            )
+        if credentials is None:
+            sec_log.log_event(
+                "auth_failure",
+                client_ip=client_ip,
+                request_id=request_id,
+            )
             raise unauthorized
+        auth_guard: AuthConcurrencyLimiter = app.state.auth_concurrency_limiter
+        if not auth_guard.acquire():
+            sec_log.log_event(
+                "auth_capacity_limited",
+                client_ip=client_ip,
+                request_id=request_id,
+                retry_after_seconds=1,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many authentication attempts. Please retry later.",
+                headers={"Retry-After": "1"},
+            )
+        try:
+            store = FeedbackStore(app.state.database_path)
+            try:
+                actor = authenticate_analyst_credentials(
+                    store,
+                    credentials.username,
+                    credentials.password,
+                    organization_id=x_trustsoc_organization,
+                )
+            finally:
+                store.close()
+        finally:
+            auth_guard.release()
+        if actor is None:
+            newly_blocked = limiter.record_failure(client_ip, credentials.username)
+            if newly_blocked is not None:
+                retry_after, scope = newly_blocked
+                sec_log.log_event(
+                    "auth_rate_limited",
+                    client_ip=client_ip,
+                    request_id=request_id,
+                    scope=scope,
+                    retry_after_seconds=retry_after,
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Too many authentication attempts. Please retry later.",
+                    headers={"Retry-After": str(retry_after)},
+                )
+            sec_log.log_event(
+                "auth_failure",
+                client_ip=client_ip,
+                request_id=request_id,
+            )
+            raise unauthorized
+        limiter.record_success(client_ip, credentials.username)
         return actor
 
     def require_roles(allowed_roles: frozenset[str]):
