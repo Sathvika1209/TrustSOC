@@ -159,7 +159,7 @@ def bootstrap_default_org_analysts(
     """Provision missing environment-configured default-org analysts without overwriting existing accounts."""
     if not isinstance(analyst_config, Mapping):
         raise ValueError("Analyst configuration must be a mapping.")
-    entries: list[tuple[str, str, str, str]] = []
+    validated: list[tuple[str, Mapping[str, Any]]] = []
     for analyst_id, entry in analyst_config.items():
         if (
             not isinstance(analyst_id, str)
@@ -173,6 +173,25 @@ def bootstrap_default_org_analysts(
                 f"Each analyst needs an ID, password (>= {_MIN_PASSWORD_LENGTH} characters), "
                 "and reviewer/review_manager/admin role."
             )
+        validated.append((analyst_id, entry))
+
+    if not validated:
+        return
+
+    # Skip memory-hard scrypt hashing for analysts that already exist in SQLite
+    # so restarts do not perform wasted password derivation or overwrite accounts.
+    missing = [
+        (analyst_id, entry)
+        for analyst_id, entry in validated
+        if store.get_analyst_for_org(DEFAULT_ORG_ID, analyst_id) is None
+    ]
+    if not missing:
+        return
+
+    # Compute scrypt hashes outside the write transaction to avoid holding a
+    # SQLite write lock during CPU/memory-intensive derivation.
+    entries: list[tuple[str, str, str, str]] = []
+    for analyst_id, entry in missing:
         salt = secrets.token_bytes(16)
         password_hash = hashlib.scrypt(
             entry["password"].encode("utf-8"),
@@ -182,9 +201,6 @@ def bootstrap_default_org_analysts(
             p=_SCRYPT_P,
         ).hex()
         entries.append((analyst_id, str(entry["role"]), salt.hex(), password_hash))
-
-    if not entries:
-        return
 
     now_stamp = _utc_now_iso()
     with store.transaction():

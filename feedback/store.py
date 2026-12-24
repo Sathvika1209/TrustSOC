@@ -381,6 +381,21 @@ class OrganizationScopedStore:
         )
 
 
+def database_file_identity(path: str | Path) -> tuple[str, int, int] | None:
+    """Return `(resolved_path, st_dev, st_ino)` for a non-empty SQLite file."""
+    raw_path = str(path)
+    if raw_path == ":memory:":
+        return None
+    try:
+        resolved = str(Path(raw_path).resolve())
+        details = os.stat(resolved)
+    except OSError:
+        return None
+    if details.st_size == 0:
+        return None
+    return (resolved, details.st_dev, details.st_ino)
+
+
 class FeedbackStore:
     """Atomic, organization-isolated SQLite store; callers should close it when finished."""
 
@@ -389,6 +404,8 @@ class FeedbackStore:
         path: str | Path,
         *,
         compatibility_organization_id: str | None = DEFAULT_ORG_ID,
+        initialize: bool = True,
+        check_same_thread: bool = True,
     ):
         self.path = str(path)
         self._compatibility_organization_id = (
@@ -397,19 +414,29 @@ class FeedbackStore:
             else _require_organization_id(compatibility_organization_id)
         )
         self._savepoint_counter = count(1)
-        if self.path != ":memory:":
+        self._closed = False
+        should_init = initialize or self.path == ":memory:"
+        if self.path != ":memory:" and should_init:
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
             self._secure_sqlite_files(create=True)
         self._connection = sqlite3.connect(
-            self.path, timeout=30, isolation_level=None
+            self.path,
+            timeout=30,
+            isolation_level=None,
+            check_same_thread=check_same_thread,
         )
         self._connection.row_factory = sqlite3.Row
         self._connection.execute("PRAGMA foreign_keys = ON")
         try:
-            self._initialize()
-            self._connection.execute("PRAGMA journal_mode = WAL")
-            self._secure_sqlite_files(create=True)
+            if should_init:
+                self._initialize()
+                # Avoid a redundant WAL mode write-check when already in WAL mode.
+                current_mode = self._connection.execute("PRAGMA journal_mode").fetchone()
+                if current_mode is None or str(current_mode[0]).lower() != "wal":
+                    self._connection.execute("PRAGMA journal_mode = WAL")
+                self._secure_sqlite_files(create=True)
         except Exception:
+            self._closed = True
             self._connection.close()
             raise
 
@@ -2734,8 +2761,20 @@ class FeedbackStore:
             self._legacy_org_id(), notification_id, recipient_id, read_at
         )
 
+    def __enter__(self) -> "FeedbackStore":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def ping(self) -> None:
+        """Run a lightweight read-only check verifying SQLite connectivity."""
+        self._connection.execute("SELECT 1").fetchone()
+
     def close(self) -> None:
-        self._connection.close()
+        if not self._closed:
+            self._closed = True
+            self._connection.close()
 
     def record_decision(self, record: DecisionAuditRecord) -> bool:
         return self.record_decision_for_org(self._legacy_org_id(), record)

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime, timezone
 import inspect
 import json
@@ -60,7 +60,12 @@ from feedback.reviews import (
     ReviewService,
     ReviewState,
 )
-from feedback.store import FeedbackStore, OrganizationScopedStore, _UNSET
+from feedback.store import (
+    FeedbackStore,
+    OrganizationScopedStore,
+    _UNSET,
+    database_file_identity,
+)
 from ingestion.adapters import AdapterError, normalize_event
 from ingestion.models import CanonicalSOCAlert
 from policy.conflicts import PolicyConflictError
@@ -552,6 +557,25 @@ def _make_feedback_event(
         ) from error
 
 
+class _RequestStoreProvider:
+    """Lazily opens at most one FeedbackStore per HTTP request and closes it on teardown."""
+
+    def __init__(self, opener: Callable[[], FeedbackStore]) -> None:
+        self._opener = opener
+        self._store: FeedbackStore | None = None
+
+    def get(self) -> FeedbackStore:
+        if self._store is None:
+            self._store = self._opener()
+        return self._store
+
+    def close(self) -> None:
+        store = self._store
+        self._store = None
+        if store is not None:
+            store.close()
+
+
 def create_app(
     database_path: str | Path | None = None,
     *,
@@ -588,6 +612,51 @@ def create_app(
         trusted_proxies=trusted_proxies,
     )
     app.state.database_path = str(configured_database)
+    app.state._db_init_lock = Lock()
+    app.state._initialized_db_identity = None
+
+    def _open_store(*, check_same_thread: bool = True) -> FeedbackStore:
+        current_identity = database_file_identity(app.state.database_path)
+        if (
+            app.state._initialized_db_identity is not None
+            and current_identity == app.state._initialized_db_identity
+        ):
+            return FeedbackStore(
+                app.state.database_path,
+                initialize=False,
+                check_same_thread=check_same_thread,
+            )
+        with app.state._db_init_lock:
+            current_identity = database_file_identity(app.state.database_path)
+            if (
+                app.state._initialized_db_identity is not None
+                and current_identity == app.state._initialized_db_identity
+            ):
+                return FeedbackStore(
+                    app.state.database_path,
+                    initialize=False,
+                    check_same_thread=check_same_thread,
+                )
+            store = FeedbackStore(
+                app.state.database_path,
+                initialize=True,
+                check_same_thread=check_same_thread,
+            )
+            app.state._initialized_db_identity = database_file_identity(
+                app.state.database_path
+            )
+            return store
+
+    def get_store_provider() -> Iterator[_RequestStoreProvider]:
+        provider = _RequestStoreProvider(
+            lambda: _open_store(check_same_thread=False)
+        )
+        try:
+            yield provider
+        finally:
+            provider.close()
+
+    store_access = Depends(get_store_provider)
     app.state.docs_enabled = enable_docs
     app.state.max_body_bytes = max_body_bytes
     app.state.trusted_proxies = trusted_proxies
@@ -669,7 +738,7 @@ def create_app(
         app.state.high_impact_actions = DEFAULT_HIGH_IMPACT_ACTIONS
 
     if analyst_config:
-        bootstrap_store = FeedbackStore(app.state.database_path)
+        bootstrap_store = _open_store()
         try:
             bootstrap_default_org_analysts(bootstrap_store, analyst_config)
         finally:
@@ -683,6 +752,7 @@ def create_app(
         x_trustsoc_organization: str | None = Header(
             default=None, alias="X-TrustSOC-Organization"
         ),
+        store_provider: _RequestStoreProvider = store_access,
     ) -> dict[str, Any]:
         unauthorized = HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -738,16 +808,13 @@ def create_app(
                 headers={"Retry-After": "1"},
             )
         try:
-            store = FeedbackStore(app.state.database_path)
-            try:
-                actor = authenticate_analyst_credentials(
-                    store,
-                    credentials.username,
-                    credentials.password,
-                    organization_id=x_trustsoc_organization,
-                )
-            finally:
-                store.close()
+            store = store_provider.get()
+            actor = authenticate_analyst_credentials(
+                store,
+                credentials.username,
+                credentials.password,
+                organization_id=x_trustsoc_organization,
+            )
         finally:
             auth_guard.release()
         if actor is None:
@@ -801,8 +868,8 @@ def create_app(
     @app.get("/health")
     def health() -> dict[str, str]:
         try:
-            store = FeedbackStore(app.state.database_path)
-            store.close()
+            with _open_store() as store:
+                store.ping()
         except (OSError, sqlite3.Error, ValueError) as error:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -814,6 +881,7 @@ def create_app(
     def submit_alert(
         submission: AlertSubmission,
         actor: dict[str, Any] = analyst_access,
+        store_provider: _RequestStoreProvider = store_access,
     ) -> dict[str, Any]:
         if submission.alert is None and submission.payload is None:
             raise HTTPException(
@@ -859,11 +927,8 @@ def create_app(
             ) from error
 
         actor_org_id = actor["organization_id"]
-        pre_store = FeedbackStore(app.state.database_path)
-        try:
-            org = pre_store.get_organization(actor_org_id)
-        finally:
-            pre_store.close()
+        pre_store = store_provider.get()
+        org = pre_store.get_organization(actor_org_id)
         if org is None or org["status"] != "active":
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -929,13 +994,10 @@ def create_app(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail="Completed workflow could not be persisted.",
             ) from error
-        store = FeedbackStore(app.state.database_path)
-        try:
-            scoped = store.for_organization(actor_org_id)
-            review = review_service(scoped).ensure_review(persisted.record)
-            history = review_service(scoped).history(persisted.record.decision_id)
-        finally:
-            store.close()
+        store = store_provider.get()
+        scoped = store.for_organization(actor_org_id)
+        review = review_service(scoped).ensure_review(persisted.record)
+        history = review_service(scoped).history(persisted.record.decision_id)
         return _decision_payload(
             persisted.record, review_record=review, review_history=history,
         )
@@ -945,8 +1007,9 @@ def create_app(
         limit: int = Query(default=100, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
         actor: dict[str, Any] = analyst_access,
+        store_provider: _RequestStoreProvider = store_access,
     ) -> dict[str, Any]:
-        store = FeedbackStore(app.state.database_path)
+        store = store_provider.get()
         try:
             scoped = store.for_organization(actor["organization_id"])
             records, total = scoped.list_decisions(limit=limit, offset=offset)
@@ -970,8 +1033,6 @@ def create_app(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail="Decision audit integrity verification failed.",
             ) from error
-        finally:
-            store.close()
         return {
             "decisions": summaries,
             "total": total,
@@ -983,8 +1044,9 @@ def create_app(
     def get_decision(
         identifier: str,
         actor: dict[str, Any] = analyst_access,
+        store_provider: _RequestStoreProvider = store_access,
     ) -> dict[str, Any]:
-        store = FeedbackStore(app.state.database_path)
+        store = store_provider.get()
         try:
             scoped = store.for_organization(actor["organization_id"])
             record = scoped.get_decision(identifier)
@@ -1019,8 +1081,6 @@ def create_app(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail="Decision audit integrity verification failed.",
             ) from error
-        finally:
-            store.close()
         return _decision_payload(record, feedback_events, review, review_history)
 
     @app.post("/decisions/{decision_id}/feedback")
@@ -1028,6 +1088,7 @@ def create_app(
         decision_id: str,
         submission: FeedbackSubmission,
         actor: dict[str, Any] = analyst_access,
+        store_provider: _RequestStoreProvider = store_access,
     ) -> JSONResponse:
         event = _make_feedback_event(decision_id, submission)
         if event.analyst_id != actor["analyst_id"]:
@@ -1035,7 +1096,7 @@ def create_app(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Feedback identity must match the authenticated analyst.",
             )
-        store = FeedbackStore(app.state.database_path)
+        store = store_provider.get()
         try:
             scoped = store.for_organization(actor["organization_id"])
             record = scoped.get_decision(decision_id)
@@ -1072,8 +1133,6 @@ def create_app(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail=str(error),
             ) from error
-        finally:
-            store.close()
         return JSONResponse(
             status_code=(
                 status.HTTP_200_OK
@@ -1119,21 +1178,20 @@ def create_app(
     @app.get("/analysts")
     def list_analysts(
         actor: dict[str, Any] = manager_access,
+        store_provider: _RequestStoreProvider = store_access,
     ) -> dict[str, Any]:
-        store = FeedbackStore(app.state.database_path)
-        try:
-            scoped = store.for_organization(actor["organization_id"])
-            analysts = scoped.list_analysts()
-        finally:
-            store.close()
+        store = store_provider.get()
+        scoped = store.for_organization(actor["organization_id"])
+        analysts = scoped.list_analysts()
         return {"analysts": list(analysts)}
 
     @app.get("/reviews")
     def list_reviews(
         include_resolved: bool = Query(default=False),
         actor: dict[str, Any] = analyst_access,
+        store_provider: _RequestStoreProvider = store_access,
     ) -> dict[str, Any]:
-        store = FeedbackStore(app.state.database_path)
+        store = store_provider.get()
         try:
             scoped = store.for_organization(actor["organization_id"])
             lifecycle = review_service(scoped)
@@ -1192,16 +1250,15 @@ def create_app(
                 })
         except ValueError as error:
             raise HTTPException(status_code=500, detail="Review records could not be verified.") from error
-        finally:
-            store.close()
         return {"reviews": reviews, "total": len(reviews)}
 
     @app.get("/reviews/{decision_id}")
     def get_review_detail(
         decision_id: str,
         actor: dict[str, Any] = analyst_access,
+        store_provider: _RequestStoreProvider = store_access,
     ) -> dict[str, Any]:
-        store = FeedbackStore(app.state.database_path)
+        store = store_provider.get()
         try:
             scoped = store.for_organization(actor["organization_id"])
             record = scoped.get_decision(decision_id)
@@ -1223,15 +1280,14 @@ def create_app(
             }
         except ValueError as error:
             raise HTTPException(status_code=500, detail="Review details failed integrity verification.") from error
-        finally:
-            store.close()
 
     @app.get("/reviews/{decision_id}/history")
     def get_review_history(
         decision_id: str,
         actor: dict[str, Any] = analyst_access,
+        store_provider: _RequestStoreProvider = store_access,
     ) -> dict[str, Any]:
-        result = get_review_detail(decision_id, actor)
+        result = get_review_detail(decision_id, actor, store_provider=store_provider)
         return {"decision_id": decision_id, "history": result["history"]}
 
     @app.post("/reviews/{decision_id}/assign")
@@ -1239,8 +1295,9 @@ def create_app(
         decision_id: str,
         submission: ReviewAssignment,
         actor: dict[str, Any] = manager_access,
+        store_provider: _RequestStoreProvider = store_access,
     ) -> dict[str, Any]:
-        store = FeedbackStore(app.state.database_path)
+        store = store_provider.get()
         try:
             scoped = store.for_organization(actor["organization_id"])
             review = review_service(scoped).assign(
@@ -1252,16 +1309,15 @@ def create_app(
             raise HTTPException(status_code=403, detail=str(error)) from error
         except ReviewError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
-        finally:
-            store.close()
 
     @app.post("/reviews/{decision_id}/claim")
     def claim_review(
         decision_id: str,
         submission: ReviewLifecycleRequest,
         actor: dict[str, Any] = analyst_access,
+        store_provider: _RequestStoreProvider = store_access,
     ) -> dict[str, Any]:
-        store = FeedbackStore(app.state.database_path)
+        store = store_provider.get()
         try:
             scoped = store.for_organization(actor["organization_id"])
             review = review_service(scoped).claim(
@@ -1272,16 +1328,15 @@ def create_app(
             raise HTTPException(status_code=403, detail=str(error)) from error
         except ReviewError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
-        finally:
-            store.close()
 
     @app.post("/reviews/{decision_id}/start")
     def start_review(
         decision_id: str,
         submission: ReviewLifecycleRequest,
         actor: dict[str, Any] = analyst_access,
+        store_provider: _RequestStoreProvider = store_access,
     ) -> dict[str, Any]:
-        store = FeedbackStore(app.state.database_path)
+        store = store_provider.get()
         try:
             scoped = store.for_organization(actor["organization_id"])
             review = review_service(scoped).start(
@@ -1292,19 +1347,18 @@ def create_app(
             raise HTTPException(status_code=403, detail=str(error)) from error
         except ReviewError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
-        finally:
-            store.close()
 
     @app.post("/reviews/{decision_id}/decision")
     def submit_review_decision(
         decision_id: str,
         submission: FeedbackSubmission,
         actor: dict[str, Any] = analyst_access,
+        store_provider: _RequestStoreProvider = store_access,
     ) -> JSONResponse:
         event = _make_feedback_event(decision_id, submission)
         if event.analyst_id != actor["analyst_id"]:
             raise HTTPException(status_code=403, detail="Feedback identity must match the authenticated analyst.")
-        store = FeedbackStore(app.state.database_path)
+        store = store_provider.get()
         try:
             scoped = store.for_organization(actor["organization_id"])
             record = scoped.get_decision(decision_id)
@@ -1323,8 +1377,6 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(error)) from error
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
-        finally:
-            store.close()
         return JSONResponse(
             status_code=200 if receipt is None or receipt.duplicate else 201,
             content={
@@ -1338,30 +1390,26 @@ def create_app(
     @app.get("/notifications")
     def get_notifications(
         actor: dict[str, Any] = analyst_access,
+        store_provider: _RequestStoreProvider = store_access,
     ) -> dict[str, Any]:
-        store = FeedbackStore(app.state.database_path)
-        try:
-            scoped = store.for_organization(actor["organization_id"])
-            lifecycle = review_service(scoped)
-            lifecycle.process_time_events()
-            notifications = lifecycle.notifications(actor["analyst_id"])
-        finally:
-            store.close()
+        store = store_provider.get()
+        scoped = store.for_organization(actor["organization_id"])
+        lifecycle = review_service(scoped)
+        lifecycle.process_time_events()
+        notifications = lifecycle.notifications(actor["analyst_id"])
         return {"notifications": list(notifications)}
 
     @app.post("/notifications/{notification_id}/read")
     def mark_notification_read(
         notification_id: str,
         actor: dict[str, Any] = analyst_access,
+        store_provider: _RequestStoreProvider = store_access,
     ) -> dict[str, bool]:
-        store = FeedbackStore(app.state.database_path)
-        try:
-            scoped = store.for_organization(actor["organization_id"])
-            updated = review_service(scoped).mark_notification_read(
-                notification_id, actor["analyst_id"]
-            )
-        finally:
-            store.close()
+        store = store_provider.get()
+        scoped = store.for_organization(actor["organization_id"])
+        updated = review_service(scoped).mark_notification_read(
+            notification_id, actor["analyst_id"]
+        )
         if not updated:
             raise HTTPException(status_code=404, detail="Notification does not exist for this analyst.")
         return {"read": True}
@@ -1369,13 +1417,11 @@ def create_app(
     @app.get("/reliability")
     def get_reliability_profiles(
         actor: dict[str, Any] = analyst_access,
+        store_provider: _RequestStoreProvider = store_access,
     ) -> dict[str, Any]:
-        store = FeedbackStore(app.state.database_path)
-        try:
-            scoped = store.for_organization(actor["organization_id"])
-            profiles = FeedbackService(scoped).get_reliability_profiles()
-        finally:
-            store.close()
+        store = store_provider.get()
+        scoped = store.for_organization(actor["organization_id"])
+        profiles = FeedbackService(scoped).get_reliability_profiles()
         return {
             "agents": {
                 agent_id: profile.to_dict()
@@ -1391,8 +1437,9 @@ def create_app(
     def admin_create_organization(
         submission: OrganizationCreateRequest,
         actor: dict[str, Any] = admin_access,
+        store_provider: _RequestStoreProvider = store_access,
     ) -> dict[str, Any]:
-        store = FeedbackStore(app.state.database_path)
+        store = store_provider.get()
         try:
             org = AdminService(store).create_organization(
                 actor,
@@ -1408,15 +1455,14 @@ def create_app(
             AdminValidationError,
         ) as error:
             _raise_admin_http_error(error)
-        finally:
-            store.close()
 
     @app.get("/admin/organizations")
     def admin_list_organizations(
         status_filter: str | None = Query(default=None, alias="status"),
         actor: dict[str, Any] = admin_access,
+        store_provider: _RequestStoreProvider = store_access,
     ) -> dict[str, Any]:
-        store = FeedbackStore(app.state.database_path)
+        store = store_provider.get()
         try:
             orgs = AdminService(store).list_organizations(
                 actor, status=status_filter
@@ -1429,15 +1475,14 @@ def create_app(
             AdminValidationError,
         ) as error:
             _raise_admin_http_error(error)
-        finally:
-            store.close()
 
     @app.get("/admin/organizations/{organization_id}")
     def admin_get_organization(
         organization_id: str,
         actor: dict[str, Any] = admin_access,
+        store_provider: _RequestStoreProvider = store_access,
     ) -> dict[str, Any]:
-        store = FeedbackStore(app.state.database_path)
+        store = store_provider.get()
         try:
             org = AdminService(store).get_organization(actor, organization_id)
             return {"organization": org}
@@ -1448,15 +1493,14 @@ def create_app(
             AdminValidationError,
         ) as error:
             _raise_admin_http_error(error)
-        finally:
-            store.close()
 
     @app.post("/admin/organizations/{organization_id}/activate")
     def admin_activate_organization(
         organization_id: str,
         actor: dict[str, Any] = admin_access,
+        store_provider: _RequestStoreProvider = store_access,
     ) -> dict[str, Any]:
-        store = FeedbackStore(app.state.database_path)
+        store = store_provider.get()
         try:
             org = AdminService(store).set_organization_status(
                 actor, organization_id, "active"
@@ -1469,15 +1513,14 @@ def create_app(
             AdminValidationError,
         ) as error:
             _raise_admin_http_error(error)
-        finally:
-            store.close()
 
     @app.post("/admin/organizations/{organization_id}/suspend")
     def admin_suspend_organization(
         organization_id: str,
         actor: dict[str, Any] = admin_access,
+        store_provider: _RequestStoreProvider = store_access,
     ) -> dict[str, Any]:
-        store = FeedbackStore(app.state.database_path)
+        store = store_provider.get()
         try:
             org = AdminService(store).set_organization_status(
                 actor, organization_id, "suspended"
@@ -1490,16 +1533,15 @@ def create_app(
             AdminValidationError,
         ) as error:
             _raise_admin_http_error(error)
-        finally:
-            store.close()
 
     @app.get("/admin/organizations/{organization_id}/analysts")
     def admin_list_analysts(
         organization_id: str,
         include_disabled: bool = Query(default=True),
         actor: dict[str, Any] = admin_access,
+        store_provider: _RequestStoreProvider = store_access,
     ) -> dict[str, Any]:
-        store = FeedbackStore(app.state.database_path)
+        store = store_provider.get()
         try:
             analysts = AdminService(store).list_analysts(
                 actor, organization_id, include_disabled=include_disabled
@@ -1512,16 +1554,15 @@ def create_app(
             AdminValidationError,
         ) as error:
             _raise_admin_http_error(error)
-        finally:
-            store.close()
 
     @app.get("/admin/organizations/{organization_id}/analysts/{analyst_id}")
     def admin_get_analyst(
         organization_id: str,
         analyst_id: str,
         actor: dict[str, Any] = admin_access,
+        store_provider: _RequestStoreProvider = store_access,
     ) -> dict[str, Any]:
-        store = FeedbackStore(app.state.database_path)
+        store = store_provider.get()
         try:
             analyst = AdminService(store).get_analyst(
                 actor, organization_id, analyst_id
@@ -1534,8 +1575,6 @@ def create_app(
             AdminValidationError,
         ) as error:
             _raise_admin_http_error(error)
-        finally:
-            store.close()
 
     @app.post(
         "/admin/organizations/{organization_id}/analysts",
@@ -1545,8 +1584,9 @@ def create_app(
         organization_id: str,
         submission: AnalystProvisionRequest,
         actor: dict[str, Any] = admin_access,
+        store_provider: _RequestStoreProvider = store_access,
     ) -> dict[str, Any]:
-        store = FeedbackStore(app.state.database_path)
+        store = store_provider.get()
         try:
             analyst = AdminService(store).provision_analyst(
                 actor,
@@ -1565,8 +1605,6 @@ def create_app(
             AdminValidationError,
         ) as error:
             _raise_admin_http_error(error)
-        finally:
-            store.close()
 
     @app.patch("/admin/organizations/{organization_id}/analysts/{analyst_id}")
     def admin_update_analyst(
@@ -1574,8 +1612,9 @@ def create_app(
         analyst_id: str,
         submission: AnalystUpdateRequest,
         actor: dict[str, Any] = admin_access,
+        store_provider: _RequestStoreProvider = store_access,
     ) -> dict[str, Any]:
-        store = FeedbackStore(app.state.database_path)
+        store = store_provider.get()
         try:
             display_arg = (
                 submission.display_name
@@ -1599,8 +1638,6 @@ def create_app(
             AdminValidationError,
         ) as error:
             _raise_admin_http_error(error)
-        finally:
-            store.close()
 
     @app.post(
         "/admin/organizations/{organization_id}/analysts/{analyst_id}/activate"
@@ -1609,8 +1646,9 @@ def create_app(
         organization_id: str,
         analyst_id: str,
         actor: dict[str, Any] = admin_access,
+        store_provider: _RequestStoreProvider = store_access,
     ) -> dict[str, Any]:
-        store = FeedbackStore(app.state.database_path)
+        store = store_provider.get()
         try:
             analyst = AdminService(store).update_analyst(
                 actor, organization_id, analyst_id, enabled=True
@@ -1623,8 +1661,6 @@ def create_app(
             AdminValidationError,
         ) as error:
             _raise_admin_http_error(error)
-        finally:
-            store.close()
 
     @app.post(
         "/admin/organizations/{organization_id}/analysts/{analyst_id}/deactivate"
@@ -1633,8 +1669,9 @@ def create_app(
         organization_id: str,
         analyst_id: str,
         actor: dict[str, Any] = admin_access,
+        store_provider: _RequestStoreProvider = store_access,
     ) -> dict[str, Any]:
-        store = FeedbackStore(app.state.database_path)
+        store = store_provider.get()
         try:
             analyst = AdminService(store).update_analyst(
                 actor, organization_id, analyst_id, enabled=False
@@ -1647,16 +1684,15 @@ def create_app(
             AdminValidationError,
         ) as error:
             _raise_admin_http_error(error)
-        finally:
-            store.close()
 
     @app.get("/admin/organizations/{organization_id}/policies")
     def admin_list_policies(
         organization_id: str,
         status_filter: str | None = Query(default=None, alias="status"),
         actor: dict[str, Any] = admin_access,
+        store_provider: _RequestStoreProvider = store_access,
     ) -> dict[str, Any]:
-        store = FeedbackStore(app.state.database_path)
+        store = store_provider.get()
         try:
             policies = AdminService(store).list_policies(
                 actor, organization_id, status=status_filter
@@ -1669,16 +1705,15 @@ def create_app(
             AdminValidationError,
         ) as error:
             _raise_admin_http_error(error)
-        finally:
-            store.close()
 
     @app.get("/admin/organizations/{organization_id}/policies/effective")
     def admin_get_effective_policy(
         organization_id: str,
         effective_at: str | None = Query(default=None),
         actor: dict[str, Any] = admin_access,
+        store_provider: _RequestStoreProvider = store_access,
     ) -> dict[str, Any]:
-        store = FeedbackStore(app.state.database_path)
+        store = store_provider.get()
         try:
             policy = AdminService(store).get_effective_policy(
                 actor, organization_id, effective_at=effective_at
@@ -1696,16 +1731,15 @@ def create_app(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail=str(error),
             ) from error
-        finally:
-            store.close()
 
     @app.post("/admin/organizations/{organization_id}/policies/validate")
     def admin_validate_policy(
         organization_id: str,
         payload: dict[str, Any] = Body(...),
         actor: dict[str, Any] = admin_access,
+        store_provider: _RequestStoreProvider = store_access,
     ) -> dict[str, Any]:
-        store = FeedbackStore(app.state.database_path)
+        store = store_provider.get()
         try:
             return AdminService(store).validate_policy_submission(
                 actor, organization_id, payload
@@ -1717,16 +1751,15 @@ def create_app(
             AdminValidationError,
         ) as error:
             _raise_admin_http_error(error)
-        finally:
-            store.close()
 
     @app.get("/admin/organizations/{organization_id}/policies/{version}")
     def admin_get_policy_version(
         organization_id: str,
         version: int,
         actor: dict[str, Any] = admin_access,
+        store_provider: _RequestStoreProvider = store_access,
     ) -> dict[str, Any]:
-        store = FeedbackStore(app.state.database_path)
+        store = store_provider.get()
         try:
             policy = AdminService(store).get_policy_version(
                 actor, organization_id, version
@@ -1739,8 +1772,6 @@ def create_app(
             AdminValidationError,
         ) as error:
             _raise_admin_http_error(error)
-        finally:
-            store.close()
 
     @app.post(
         "/admin/organizations/{organization_id}/policies",
@@ -1750,8 +1781,9 @@ def create_app(
         organization_id: str,
         payload: dict[str, Any] = Body(...),
         actor: dict[str, Any] = admin_access,
+        store_provider: _RequestStoreProvider = store_access,
     ) -> dict[str, Any]:
-        store = FeedbackStore(app.state.database_path)
+        store = store_provider.get()
         try:
             policy = AdminService(store).create_policy_version(
                 actor, organization_id, payload
@@ -1764,8 +1796,6 @@ def create_app(
             AdminValidationError,
         ) as error:
             _raise_admin_http_error(error)
-        finally:
-            store.close()
 
     @app.post(
         "/admin/organizations/{organization_id}/policies/{version}/publish",
@@ -1776,8 +1806,9 @@ def create_app(
         version: int,
         submission: PolicyPublishRequest | None = Body(default=None),
         actor: dict[str, Any] = admin_access,
+        store_provider: _RequestStoreProvider = store_access,
     ) -> dict[str, Any]:
-        store = FeedbackStore(app.state.database_path)
+        store = store_provider.get()
         try:
             effective_from = (
                 submission.effective_from if submission is not None else None
@@ -1793,8 +1824,6 @@ def create_app(
             AdminValidationError,
         ) as error:
             _raise_admin_http_error(error)
-        finally:
-            store.close()
 
     @app.get("/admin/organizations/{organization_id}/audit-events")
     def admin_list_audit_events(
@@ -1802,8 +1831,9 @@ def create_app(
         limit: int = Query(default=100, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
         actor: dict[str, Any] = admin_access,
+        store_provider: _RequestStoreProvider = store_access,
     ) -> dict[str, Any]:
-        store = FeedbackStore(app.state.database_path)
+        store = store_provider.get()
         try:
             events, total = AdminService(store).list_admin_audit_events(
                 actor, organization_id, limit=limit, offset=offset
@@ -1821,8 +1851,6 @@ def create_app(
             AdminValidationError,
         ) as error:
             _raise_admin_http_error(error)
-        finally:
-            store.close()
 
     return app
 
