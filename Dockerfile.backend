@@ -1,0 +1,60 @@
+# TrustSOC Backend API — CPython 3.12 runtime with CPU PyTorch + FAISS + FastAPI.
+# Matches requirements.txt and constraints-py312.txt without upgrading pins.
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    TRUSTSOC_FEEDBACK_DB=/data/trustsoc_feedback.sqlite3 \
+    TRUSTSOC_EMBEDDING_CACHE_DIR=/models/hf \
+    HF_HOME=/models/hf \
+    TRUSTSOC_EMBEDDING_DEVICE=cpu
+
+WORKDIR /app
+
+# Create non-root runtime user and persistent mount directories.
+RUN groupadd --gid 10001 trustsoc \
+    && useradd --uid 10001 --gid trustsoc --create-home --shell /usr/sbin/nologin trustsoc \
+    && mkdir -p /data /models/hf /app/data/knowledge_base/mitre_attack /opt/trustsoc-seed/mitre_attack \
+    && chown -R trustsoc:trustsoc /data /models /app /opt/trustsoc-seed
+
+# Install CPU-only PyTorch wheel first (matches README verified CPython 3.12 pins),
+# then install direct runtime dependencies constrained to tested transitive versions.
+COPY requirements.txt constraints-py312.txt ./
+RUN python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.14.1 \
+    && python -m pip install -r requirements.txt -c constraints-py312.txt
+
+# Copy only application runtime packages and required scripts (see .dockerignore).
+COPY agents/ ./agents/
+COPY api/ ./api/
+COPY decision/ ./decision/
+COPY feedback/ ./feedback/
+COPY ingestion/ ./ingestion/
+COPY policy/ ./policy/
+COPY scripts/demo_threat_intel.py ./scripts/demo_threat_intel.py
+COPY scripts/retrieval_artifacts.py ./scripts/retrieval_artifacts.py
+COPY scripts/run_trustsoc.py ./scripts/run_trustsoc.py
+COPY scripts/cicids2017.py ./scripts/cicids2017.py
+
+# Seed tracked MITRE ATT&CK corpus files outside the mounted volume so mounting a
+# persistent volume on /app/data/knowledge_base/mitre_attack preserves both the
+# source corpus and generated FAISS index artifacts across container rebuilds.
+COPY data/knowledge_base/mitre_attack/mitre_attack_documents.json /opt/trustsoc-seed/mitre_attack/
+COPY data/knowledge_base/mitre_attack/detection_evidence.json /opt/trustsoc-seed/mitre_attack/
+COPY docker/backend-entrypoint.sh /usr/local/bin/trustsoc-backend-entrypoint.sh
+
+RUN chmod 0755 /usr/local/bin/trustsoc-backend-entrypoint.sh \
+    && chown -R trustsoc:trustsoc /app /opt/trustsoc-seed /data /models
+
+USER trustsoc
+
+EXPOSE 8000
+
+# Lightweight readiness check: verifies HTTP API + SQLite DB availability without
+# loading the ML embedding model or mutating investigation/review state.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD ["python", "-c", "import sys, urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4); sys.exit(0 if r.status == 200 else 1)"]
+
+ENTRYPOINT ["/usr/local/bin/trustsoc-backend-entrypoint.sh"]
+CMD ["uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8000"]

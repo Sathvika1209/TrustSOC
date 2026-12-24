@@ -166,11 +166,12 @@ def bootstrap_default_org_analysts(
             or not analyst_id.strip()
             or not isinstance(entry, Mapping)
             or not isinstance(entry.get("password"), str)
-            or not entry["password"]
+            or len(entry["password"]) < _MIN_PASSWORD_LENGTH
             or entry.get("role") not in _ALLOWED_BOOTSTRAP_ROLES
         ):
             raise ValueError(
-                "Each analyst needs an ID, password, and reviewer/review_manager/admin role."
+                f"Each analyst needs an ID, password (>= {_MIN_PASSWORD_LENGTH} characters), "
+                "and reviewer/review_manager/admin role."
             )
         salt = secrets.token_bytes(16)
         password_hash = hashlib.scrypt(
