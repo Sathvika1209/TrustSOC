@@ -112,6 +112,7 @@ def _resolve_workflow_policy(
     policy: OrganizationPolicy | None,
     feedback_database_path: str | Path | None,
     timestamp: Any,
+    store: Any = None,
 ) -> OrganizationPolicy:
     resolved_org_id = DEFAULT_ORG_ID if organization_id is None else organization_id
     if policy is not None:
@@ -124,9 +125,22 @@ def _resolve_workflow_policy(
         return validated
     return load_effective_policy(
         organization_id=resolved_org_id,
-        database_path=feedback_database_path,
+        database_path=None if store is not None else feedback_database_path,
+        store=store,
         effective_at=timestamp,
     )
+
+
+def _scoped_store_for_org(store: Any, organization_id: str):
+    if hasattr(store, "for_organization"):
+        return store.for_organization(organization_id)
+    scoped_org_id = getattr(store, "organization_id", None)
+    if scoped_org_id != organization_id:
+        raise PermissionError(
+            f"Scoped store belongs to organization {scoped_org_id!r}, "
+            f"not {organization_id!r}."
+        )
+    return store
 
 
 def run_full_workflow(
@@ -138,6 +152,7 @@ def run_full_workflow(
     feedback_database_path=None,
     organization_id: str | None = None,
     policy: OrganizationPolicy | None = None,
+    store: Any = None,
     threat_agent=None,
     context_agent=None,
     risk_agent=None,
@@ -150,6 +165,7 @@ def run_full_workflow(
         policy=policy,
         feedback_database_path=feedback_database_path,
         timestamp=timestamp,
+        store=store,
     )
     default_snapshot = build_default_policy()
     custom_policy_active = effective_policy.hashable_dict() != default_snapshot.hashable_dict()
@@ -242,7 +258,14 @@ def run_full_workflow(
     )
 
     specialist_reports = (threat_report, context_report, risk_report)
-    if feedback_database_path is None:
+    if store is not None:
+        scoped_store = _scoped_store_for_org(
+            store, effective_policy.organization_id
+        )
+        reliability_profiles = FeedbackService(
+            scoped_store
+        ).get_reliability_profiles()
+    elif feedback_database_path is None:
         reliability_profiles = None
     else:
         feedback_store = FeedbackStore(feedback_database_path)
@@ -295,10 +318,11 @@ def run_full_workflow(
 
 def persist_workflow_decision(
     workflow_result: Mapping[str, Any],
-    database_path: str | Path,
+    database_path: str | Path | None,
     decision_id: str,
     *,
     organization_id: str | None = None,
+    store: Any = None,
 ) -> WorkflowPersistenceResult:
     """Persist a completed workflow snapshot using the feedback audit store."""
     if not isinstance(decision_id, str) or not decision_id.strip():
@@ -381,12 +405,18 @@ def persist_workflow_decision(
         source_reports=tuple(source_reports),
         decision_report=decision_report,
     )
-    store = FeedbackStore(database_path)
-    try:
-        scoped_store = store.for_organization(target_org_id)
+    if store is not None:
+        scoped_store = _scoped_store_for_org(store, target_org_id)
         newly_saved = FeedbackService(scoped_store).record_decision(record)
-    finally:
-        store.close()
+    else:
+        if database_path is None:
+            raise ValueError("Provide either database_path or store.")
+        owned_store = FeedbackStore(database_path)
+        try:
+            scoped_store = owned_store.for_organization(target_org_id)
+            newly_saved = FeedbackService(scoped_store).record_decision(record)
+        finally:
+            owned_store.close()
     return WorkflowPersistenceResult(
         decision_id=decision_id,
         newly_saved=newly_saved,

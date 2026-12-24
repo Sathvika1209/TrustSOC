@@ -216,6 +216,7 @@ class LocalWorkflowRunner:
         top_k: int,
         feedback_database_path: str | Path,
         organization_id: str | None = None,
+        store: FeedbackStore | OrganizationScopedStore | None = None,
     ) -> Mapping[str, Any]:
         with self._lock:
             if self._agents is None:
@@ -231,6 +232,7 @@ class LocalWorkflowRunner:
                 alert=alert,
                 feedback_database_path=feedback_database_path,
                 organization_id=organization_id,
+                store=store,
                 threat_agent=threat_agent,
                 context_agent=context_agent,
                 risk_agent=risk_agent,
@@ -944,19 +946,18 @@ def create_app(
             )
 
         try:
+            runner_kwargs: dict[str, Any] = {
+                "alert": alert,
+                "top_k": submission.top_k,
+                "feedback_database_path": app.state.database_path,
+            }
+            if _accepts_kwarg(app.state.workflow_runner, "store"):
+                runner_kwargs["store"] = pre_store
             if _accepts_kwarg(app.state.workflow_runner, "organization_id"):
-                workflow_result = app.state.workflow_runner(
-                    alert=alert,
-                    top_k=submission.top_k,
-                    feedback_database_path=app.state.database_path,
-                    organization_id=actor_org_id,
-                )
+                runner_kwargs["organization_id"] = actor_org_id
+                workflow_result = app.state.workflow_runner(**runner_kwargs)
             elif actor_org_id == DEFAULT_ORG_ID:
-                workflow_result = app.state.workflow_runner(
-                    alert=alert,
-                    top_k=submission.top_k,
-                    feedback_database_path=app.state.database_path,
-                )
+                workflow_result = app.state.workflow_runner(**runner_kwargs)
             else:
                 raise PolicyLoadError(
                     f"Configured workflow runner does not enforce tenant "
@@ -988,16 +989,16 @@ def create_app(
                 app.state.database_path,
                 str(uuid4()),
                 organization_id=actor_org_id,
+                store=pre_store,
             )
         except (PermissionError, TypeError, ValueError) as error:
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail="Completed workflow could not be persisted.",
             ) from error
-        store = store_provider.get()
-        scoped = store.for_organization(actor_org_id)
+        scoped = pre_store.for_organization(actor_org_id)
         review = review_service(scoped).ensure_review(persisted.record)
-        history = review_service(scoped).history(persisted.record.decision_id)
+        history = scoped.list_review_events(persisted.record.decision_id)
         return _decision_payload(
             persisted.record, review_record=review, review_history=history,
         )
@@ -1012,22 +1013,76 @@ def create_app(
         store = store_provider.get()
         try:
             scoped = store.for_organization(actor["organization_id"])
-            records, total = scoped.list_decisions(limit=limit, offset=offset)
+            total, max_notice_hours = scoped.count_decisions_and_max_notice_hours()
+            records = scoped.list_decisions_page(limit=limit, offset=offset)
+            records_by_id = {record.decision_id: record for record in records}
+            page_ids = tuple(records_by_id)
             lifecycle = review_service(scoped)
+
+            raw_reviews = list(scoped.list_reviews())
+            raw_reviews_by_id = {
+                item["decision_id"]: item for item in raw_reviews
+            }
+            if page_ids:
+                events_by_decision, rows_by_decision = (
+                    scoped.feedback_bundle_by_decisions(page_ids)
+                )
+            else:
+                events_by_decision, rows_by_decision = {}, {}
+
+            created_missing = False
             for record in records:
-                lifecycle.ensure_review(record)
+                if record.decision_id not in raw_reviews_by_id:
+                    created = lifecycle.ensure_review(
+                        record,
+                        feedback_rows=rows_by_decision.get(record.decision_id, ()),
+                    )
+                    raw_reviews_by_id[record.decision_id] = created
+                    created_missing = True
+            if created_missing:
+                raw_reviews = list(raw_reviews_by_id.values())
+
+            has_offpage_resolved = any(
+                item["required"]
+                and item["status"] == ReviewState.RESOLVED.value
+                and item["decision_id"] not in records_by_id
+                for item in raw_reviews
+            )
+            correction_ids = (
+                scoped.list_correction_decision_ids()
+                if has_offpage_resolved
+                else None
+            )
+            updated_reviews = lifecycle.process_time_events(
+                reviews=raw_reviews,
+                records_by_id=records_by_id,
+                feedback_rows_by_decision=rows_by_decision,
+                correction_decision_ids=correction_ids,
+                max_notice_hours=max_notice_hours,
+            )
             reviews_by_id = {
-                item["decision_id"]: item
-                for item in lifecycle.list_reviews()
+                item["decision_id"]: item for item in updated_reviews
             }
             summaries = []
             for record in records:
-                review = reviews_by_id.get(record.decision_id)
-                summaries.append(_decision_summary(
-                    record,
-                    scoped.list_feedback_events(record.decision_id),
-                    review,
-                ))
+                did = record.decision_id
+                raw_review = reviews_by_id.get(did)
+                enriched_review = (
+                    lifecycle._with_challenge_projection(
+                        raw_review,
+                        decision=record,
+                        feedback_rows=rows_by_decision.get(did, ()),
+                    )
+                    if raw_review is not None
+                    else None
+                )
+                summaries.append(
+                    _decision_summary(
+                        record,
+                        events_by_decision.get(did, ()),
+                        enriched_review,
+                    )
+                )
         except ValueError as error:
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -1071,11 +1126,24 @@ def create_app(
                         },
                     )
                 record = matches[0]
-            feedback_events = scoped.list_feedback_events(record.decision_id)
+            events_by_dec, rows_by_dec = scoped.feedback_bundle_by_decisions(
+                (record.decision_id,)
+            )
+            feedback_events = events_by_dec.get(record.decision_id, ())
+            fb_rows = rows_by_dec.get(record.decision_id, ())
             lifecycle = review_service(scoped)
-            review = lifecycle.ensure_review(record)
-            review = lifecycle.get_review(record.decision_id)
-            review_history = lifecycle.history(record.decision_id)
+            existing_review = scoped.get_review(record.decision_id)
+            if existing_review is None:
+                review = lifecycle.ensure_review(
+                    record, feedback_rows=fb_rows
+                )
+            else:
+                review = lifecycle.get_review(
+                    record.decision_id,
+                    decision=record,
+                    feedback_rows=fb_rows,
+                )
+            review_history = scoped.list_review_events(record.decision_id)
         except ValueError as error:
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -1188,6 +1256,8 @@ def create_app(
     @app.get("/reviews")
     def list_reviews(
         include_resolved: bool = Query(default=False),
+        limit: int = Query(default=100, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
         actor: dict[str, Any] = analyst_access,
         store_provider: _RequestStoreProvider = store_access,
     ) -> dict[str, Any]:
@@ -1195,18 +1265,44 @@ def create_app(
         try:
             scoped = store.for_organization(actor["organization_id"])
             lifecycle = review_service(scoped)
-            records = []
-            offset = 0
-            while True:
-                page, total = scoped.list_decisions(limit=500, offset=offset)
-                records.extend(page)
-                offset += len(page)
-                if offset >= total or not page:
-                    break
+            records = scoped.list_all_decisions()
+            records_by_id = {record.decision_id: record for record in records}
+            raw_reviews = list(scoped.list_reviews())
+            raw_reviews_by_id = {
+                item["decision_id"]: item for item in raw_reviews
+            }
+            rows_by_decision: dict[str, list[sqlite3.Row]] = {}
+            correction_ids: set[str] = set()
+            if records:
+                for row in scoped.feedback_rows():
+                    dec_id = row["decision_id"]
+                    rows_by_decision.setdefault(dec_id, []).append(row)
+                    if row["supersedes_feedback_id"] is not None:
+                        correction_ids.add(dec_id)
+            fb_rows_map: dict[str, tuple[sqlite3.Row, ...]] = {
+                record.decision_id: tuple(rows_by_decision.get(record.decision_id, ()))
+                for record in records
+            }
+
+            created_missing = False
             for record in records:
-                lifecycle.ensure_review(record)
-            reviews = []
-            for review in lifecycle.list_reviews():
+                if record.decision_id not in raw_reviews_by_id:
+                    created = lifecycle.ensure_review(
+                        record,
+                        feedback_rows=fb_rows_map.get(record.decision_id, ()),
+                    )
+                    raw_reviews_by_id[record.decision_id] = created
+                    created_missing = True
+            if created_missing:
+                raw_reviews = list(raw_reviews_by_id.values())
+
+            visible_reviews = []
+            for review in lifecycle.list_reviews(
+                reviews=raw_reviews,
+                records_by_id=records_by_id,
+                feedback_rows_by_decision=fb_rows_map,
+                correction_decision_ids=correction_ids,
+            ):
                 if not review["required"]:
                     continue
                 if (
@@ -1219,9 +1315,16 @@ def create_app(
                     review["assigned_analyst_id"] not in {None, actor["analyst_id"]}
                 ):
                     continue
-                record = scoped.get_decision(review["decision_id"])
+                record = records_by_id.get(review["decision_id"])
                 if record is None:
                     continue
+                visible_reviews.append((review, record))
+
+            total_visible = len(visible_reviews)
+            page_slice = visible_reviews[offset : offset + limit]
+            now_utc = datetime.now(timezone.utc)
+            reviews = []
+            for review, record in page_slice:
                 metadata = record.decision_report.metadata.get("decision", {})
                 priority = metadata.get("investigation_priority", {})
                 confidence = metadata.get("confidence_assessment", {})
@@ -1245,12 +1348,17 @@ def create_app(
                     "overdue": bool(
                         review.get("due_at")
                         and review["status"] not in {ReviewState.RESOLVED.value, ReviewState.NOT_REQUIRED.value}
-                        and datetime.fromisoformat(review["due_at"].replace("Z", "+00:00")) < datetime.now(timezone.utc)
+                        and datetime.fromisoformat(review["due_at"].replace("Z", "+00:00")) < now_utc
                     ),
                 })
         except ValueError as error:
             raise HTTPException(status_code=500, detail="Review records could not be verified.") from error
-        return {"reviews": reviews, "total": len(reviews)}
+        return {
+            "reviews": reviews,
+            "total": total_visible,
+            "limit": limit,
+            "offset": offset,
+        }
 
     @app.get("/reviews/{decision_id}")
     def get_review_detail(
@@ -1264,13 +1372,26 @@ def create_app(
             record = scoped.get_decision(decision_id)
             if record is None:
                 raise HTTPException(status_code=404, detail="Decision does not exist.")
+            events_by_dec, rows_by_dec = scoped.feedback_bundle_by_decisions(
+                (decision_id,)
+            )
+            feedback_events = events_by_dec.get(decision_id, ())
+            fb_rows = rows_by_dec.get(decision_id, ())
             lifecycle = review_service(scoped)
-            lifecycle.ensure_review(record)
-            review = lifecycle.get_review(decision_id)
+            existing_review = scoped.get_review(decision_id)
+            if existing_review is None:
+                review = lifecycle.ensure_review(
+                    record, feedback_rows=fb_rows
+                )
+            else:
+                review = lifecycle.get_review(
+                    decision_id,
+                    decision=record,
+                    feedback_rows=fb_rows,
+                )
             if actor["role"] not in {"review_manager", "admin"} and review["assigned_analyst_id"] not in {None, actor["analyst_id"]}:
                 raise HTTPException(status_code=403, detail="This review is assigned to another analyst.")
-            feedback_events = scoped.list_feedback_events(decision_id)
-            history = lifecycle.history(decision_id)
+            history = scoped.list_review_events(decision_id)
             return {
                 "review": review,
                 "decision": _decision_payload(
@@ -1287,8 +1408,32 @@ def create_app(
         actor: dict[str, Any] = analyst_access,
         store_provider: _RequestStoreProvider = store_access,
     ) -> dict[str, Any]:
-        result = get_review_detail(decision_id, actor, store_provider=store_provider)
-        return {"decision_id": decision_id, "history": result["history"]}
+        store = store_provider.get()
+        try:
+            scoped = store.for_organization(actor["organization_id"])
+            lifecycle = review_service(scoped)
+            review = scoped.get_review(decision_id)
+            if review is None:
+                record = scoped.get_decision(decision_id)
+                if record is None:
+                    raise HTTPException(status_code=404, detail="Decision does not exist.")
+                review = lifecycle.ensure_review(record)
+            else:
+                updated_reviews = lifecycle.process_time_events()
+                review = next(
+                    (
+                        item
+                        for item in updated_reviews
+                        if item["decision_id"] == decision_id
+                    ),
+                    review,
+                )
+            if actor["role"] not in {"review_manager", "admin"} and review["assigned_analyst_id"] not in {None, actor["analyst_id"]}:
+                raise HTTPException(status_code=403, detail="This review is assigned to another analyst.")
+            history = scoped.list_review_events(decision_id)
+            return {"decision_id": decision_id, "history": list(history)}
+        except ValueError as error:
+            raise HTTPException(status_code=500, detail="Review details failed integrity verification.") from error
 
     @app.post("/reviews/{decision_id}/assign")
     def assign_review(
@@ -1389,6 +1534,8 @@ def create_app(
 
     @app.get("/notifications")
     def get_notifications(
+        limit: int = Query(default=100, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
         actor: dict[str, Any] = analyst_access,
         store_provider: _RequestStoreProvider = store_access,
     ) -> dict[str, Any]:
@@ -1396,8 +1543,16 @@ def create_app(
         scoped = store.for_organization(actor["organization_id"])
         lifecycle = review_service(scoped)
         lifecycle.process_time_events()
-        notifications = lifecycle.notifications(actor["analyst_id"])
-        return {"notifications": list(notifications)}
+        notifications, total, unread_count = lifecycle.notifications_page(
+            actor["analyst_id"], limit=limit, offset=offset
+        )
+        return {
+            "notifications": list(notifications),
+            "total": total,
+            "unread_count": unread_count,
+            "limit": limit,
+            "offset": offset,
+        }
 
     @app.post("/notifications/{notification_id}/read")
     def mark_notification_read(

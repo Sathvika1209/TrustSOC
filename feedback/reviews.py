@@ -277,6 +277,8 @@ class ReviewService:
         record: DecisionAuditRecord,
         *,
         now: datetime | None = None,
+        existing_review: dict[str, Any] | None = None,
+        feedback_rows: tuple[Any, ...] | None = None,
     ) -> dict[str, Any]:
         now = _utc(now)
         policy, has_policy = extract_policy_snapshot_from_decision_report(
@@ -288,6 +290,12 @@ class ReviewService:
             and isinstance(self.store, OrganizationScopedStore)
         ):
             policy.assert_belongs_to_organization(self.store.organization_id)
+        if existing_review is not None:
+            return self._with_challenge_projection(
+                existing_review,
+                decision=record,
+                feedback_rows=feedback_rows,
+            )
         due_hours, expiry_hours, _ = self._sla_for_record(record)
         required, reasons = determine_review_requirement(
             record, self.high_impact_actions
@@ -328,20 +336,99 @@ class ReviewService:
                     payload={"required": saved["required"], "reasons": saved["reasons"]},
                     now=now,
                 )
-            return self._with_challenge_projection(saved)
+            return self._with_challenge_projection(
+                saved,
+                decision=record,
+                feedback_rows=feedback_rows,
+            )
 
-    def get_review(self, decision_id: str, *, now: datetime | None = None):
-        self.process_time_events(now=now)
-        review = self.store.get_review(decision_id)
+    def get_review(
+        self,
+        decision_id: str,
+        *,
+        now: datetime | None = None,
+        decision: DecisionAuditRecord | None = None,
+        feedback_rows: tuple[Any, ...] | None = None,
+    ):
+        updated_reviews = self.process_time_events(
+            now=now,
+            records_by_id={decision_id: decision} if decision is not None else None,
+            feedback_rows_by_decision=(
+                {decision_id: feedback_rows} if feedback_rows is not None else None
+            ),
+        )
+        review = next(
+            (item for item in updated_reviews if item["decision_id"] == decision_id),
+            None,
+        )
         if review is None:
             raise ReviewError("Review does not exist.")
-        return self._with_challenge_projection(review)
+        return self._with_challenge_projection(
+            review,
+            decision=decision,
+            feedback_rows=feedback_rows,
+        )
 
-    def list_reviews(self, *, now: datetime | None = None) -> tuple[dict[str, Any], ...]:
-        self.process_time_events(now=now)
+    def list_reviews(
+        self,
+        *,
+        now: datetime | None = None,
+        reviews: tuple[dict[str, Any], ...] | list[dict[str, Any]] | None = None,
+        records_by_id: Mapping[str, DecisionAuditRecord] | None = None,
+        feedback_rows_by_decision: Mapping[str, tuple[Any, ...]] | None = None,
+        correction_decision_ids: set[str] | None = None,
+        max_notice_hours: int | None = None,
+    ) -> tuple[dict[str, Any], ...]:
+        updated_reviews = self.process_time_events(
+            now=now,
+            reviews=reviews,
+            records_by_id=records_by_id,
+            feedback_rows_by_decision=feedback_rows_by_decision,
+            correction_decision_ids=correction_decision_ids,
+            max_notice_hours=max_notice_hours,
+        )
+        if not updated_reviews:
+            return ()
+        resolved_records: dict[str, DecisionAuditRecord]
+        if records_by_id is not None:
+            resolved_records = dict(records_by_id)
+            missing_ids = [
+                review["decision_id"]
+                for review in updated_reviews
+                if review["decision_id"] not in resolved_records
+            ]
+            if missing_ids:
+                resolved_records.update(
+                    self.store.get_decisions_by_ids(missing_ids)
+                )
+        else:
+            resolved_records = self.store.get_decisions_by_ids(
+                [review["decision_id"] for review in updated_reviews]
+            )
+        resolved_rows: dict[str, tuple[Any, ...]]
+        if feedback_rows_by_decision is not None:
+            resolved_rows = dict(feedback_rows_by_decision)
+            missing_fb_ids = [
+                review["decision_id"]
+                for review in updated_reviews
+                if review["decision_id"] not in resolved_rows
+            ]
+            if missing_fb_ids:
+                _, extra_rows = self.store.feedback_bundle_by_decisions(
+                    missing_fb_ids
+                )
+                resolved_rows.update(extra_rows)
+        else:
+            _, resolved_rows = self.store.feedback_bundle_by_decisions(
+                [review["decision_id"] for review in updated_reviews]
+            )
         return tuple(
-            self._with_challenge_projection(review)
-            for review in self.store.list_reviews()
+            self._with_challenge_projection(
+                review,
+                decision=resolved_records.get(review["decision_id"]),
+                feedback_rows=resolved_rows.get(review["decision_id"], ()),
+            )
+            for review in updated_reviews
         )
 
     def assign(
@@ -662,8 +749,27 @@ class ReviewService:
             raise ReviewError("Review does not exist.")
         return self.store.list_review_events(decision_id)
 
-    def notifications(self, analyst_id: str) -> tuple[dict[str, Any], ...]:
-        return self.store.list_notifications(analyst_id)
+    def notifications(
+        self,
+        analyst_id: str,
+        *,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> tuple[dict[str, Any], ...]:
+        return self.store.list_notifications(
+            analyst_id, limit=limit, offset=offset
+        )
+
+    def notifications_page(
+        self,
+        analyst_id: str,
+        *,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> tuple[tuple[dict[str, Any], ...], int, int]:
+        return self.store.list_notifications_page(
+            analyst_id, limit=limit, offset=offset
+        )
 
     def mark_notification_read(
         self, notification_id: str, analyst_id: str, *, now: datetime | None = None
@@ -672,12 +778,82 @@ class ReviewService:
             notification_id, analyst_id, _stamp(_utc(now))
         )
 
-    def process_time_events(self, *, now: datetime | None = None) -> None:
+    def process_time_events(
+        self,
+        *,
+        now: datetime | None = None,
+        reviews: tuple[dict[str, Any], ...] | list[dict[str, Any]] | None = None,
+        records_by_id: Mapping[str, DecisionAuditRecord] | None = None,
+        feedback_rows_by_decision: Mapping[str, tuple[Any, ...]] | None = None,
+        correction_decision_ids: set[str] | None = None,
+        max_notice_hours: int | None = None,
+    ) -> tuple[dict[str, Any], ...]:
         now = _utc(now)
-        with self.store.transaction():
-            for review in self.store.list_reviews():
-                if review["required"] and review["status"] == ReviewState.RESOLVED.value:
-                    self._reconcile_reopened_review(review, now=now)
+        current_reviews = (
+            list(self.store.list_reviews()) if reviews is None else list(reviews)
+        )
+        if not current_reviews:
+            return ()
+
+        needs_write = False
+        manager_ids_cache: set[str] | None = None
+        candidate_dedupe_keys: list[str] = []
+
+        def _get_manager_ids() -> set[str]:
+            nonlocal manager_ids_cache
+            if manager_ids_cache is None:
+                manager_ids_cache = {
+                    item["analyst_id"]
+                    for item in self.store.list_analysts()
+                    if item["role"] in {"review_manager", "admin"}
+                }
+            return manager_ids_cache
+
+        def _review_contact_keys(review: dict[str, Any], dedupe_key: str) -> list[str]:
+            recipients = set(_get_manager_ids())
+            if review.get("assigned_analyst_id"):
+                recipients.add(review["assigned_analyst_id"])
+            return [f"{dedupe_key}:{recipient_id}" for recipient_id in recipients]
+
+        resolved_candidates = [
+            review
+            for review in current_reviews
+            if review["required"] and review["status"] == ReviewState.RESOLVED.value
+        ]
+        if resolved_candidates:
+            if correction_decision_ids is None:
+                if feedback_rows_by_decision is not None:
+                    correction_decision_ids = {
+                        dec_id
+                        for dec_id, fb_rows in feedback_rows_by_decision.items()
+                        if any(
+                            row["supersedes_feedback_id"] is not None
+                            for row in fb_rows
+                        )
+                    }
+                else:
+                    correction_decision_ids = self.store.list_correction_decision_ids()
+            for review in resolved_candidates:
+                did = review["decision_id"]
+                if did not in correction_decision_ids:
+                    continue
+                pre_decision = (
+                    records_by_id.get(did) if records_by_id is not None else None
+                )
+                pre_rows = (
+                    feedback_rows_by_decision.get(did)
+                    if feedback_rows_by_decision is not None
+                    else None
+                )
+                if self._reopen_plan(
+                    review, decision=pre_decision, feedback_rows=pre_rows
+                ) is not None:
+                    needs_write = True
+                    break
+
+        resolved_max_notice: int | None = max_notice_hours
+        if not needs_write:
+            for review in current_reviews:
                 if not review["required"] or review["status"] in {
                     ReviewState.NOT_REQUIRED.value,
                     ReviewState.RESOLVED.value,
@@ -686,76 +862,198 @@ class ReviewService:
                 due_at = _parse(review.get("due_at"))
                 expires_at = _parse(review.get("expires_at"))
                 if due_at and now >= due_at:
-                        self._notify_review_contacts(
-                            review, event="review_overdue",
-                            dedupe_key=f"review-overdue:{review['decision_id']}:{review.get('due_at')}",
-                            payload={"investigation_id": review["investigation_id"],
-                                     "due_at": review["due_at"]}, now=now,
+                    candidate_dedupe_keys.extend(
+                        _review_contact_keys(
+                            review,
+                            f"review-overdue:{review['decision_id']}:{review.get('due_at')}",
                         )
+                    )
+                if expires_at and now >= expires_at:
+                    if review["status"] != ReviewState.EXPIRED.value:
+                        needs_write = True
+                        break
+                    candidate_dedupe_keys.extend(
+                        _review_contact_keys(
+                            review,
+                            f"review-expired:{review['decision_id']}:{review.get('expires_at')}:notification",
+                        )
+                    )
+                elif expires_at:
+                    did = review["decision_id"]
+                    remaining = expires_at - now
+                    if records_by_id is not None and did in records_by_id:
+                        notice_hours = self._sla_for_record(records_by_id[did])[2]
+                        if remaining <= timedelta(hours=notice_hours):
+                            candidate_dedupe_keys.extend(
+                                _review_contact_keys(
+                                    review,
+                                    f"review-expiring:{did}:{review.get('expires_at')}",
+                                )
+                            )
+                    else:
+                        upper_bound = self.expiring_notice_hours
+                        if remaining > timedelta(hours=upper_bound):
+                            if resolved_max_notice is None:
+                                db_max = self.store.max_policy_expiring_notice_hours()
+                                resolved_max_notice = db_max if db_max is not None else 0
+                            upper_bound = max(upper_bound, resolved_max_notice)
+                        if remaining <= timedelta(hours=upper_bound):
+                            notice_hours = self._sla_for_decision(did)[2]
+                            if remaining <= timedelta(hours=notice_hours):
+                                candidate_dedupe_keys.extend(
+                                    _review_contact_keys(
+                                        review,
+                                        f"review-expiring:{did}:{review.get('expires_at')}",
+                                    )
+                                )
+
+        if not needs_write and candidate_dedupe_keys:
+            existing_keys = self.store.existing_notification_dedupe_keys(
+                candidate_dedupe_keys
+            )
+            if any(key not in existing_keys for key in candidate_dedupe_keys):
+                needs_write = True
+
+        if not needs_write:
+            return tuple(current_reviews)
+
+        with self.store.transaction():
+            fresh_reviews = list(self.store.list_reviews())
+            # Load manager/admin IDs at most once inside the write sweep (F-13).
+            sweep_manager_ids: set[str] | None = manager_ids_cache
+            def _sweep_managers() -> set[str]:
+                nonlocal sweep_manager_ids
+                if sweep_manager_ids is None:
+                    sweep_manager_ids = {
+                        item["analyst_id"]
+                        for item in self.store.list_analysts()
+                        if item["role"] in {"review_manager", "admin"}
+                    }
+                return sweep_manager_ids
+
+            for review in fresh_reviews:
+                did = review["decision_id"]
+                pre_decision = (
+                    records_by_id.get(did) if records_by_id is not None else None
+                )
+                pre_rows = (
+                    feedback_rows_by_decision.get(did)
+                    if feedback_rows_by_decision is not None
+                    else None
+                )
+                if review["required"] and review["status"] == ReviewState.RESOLVED.value:
+                    self._reconcile_reopened_review(
+                        review,
+                        now=now,
+                        decision=pre_decision,
+                        feedback_rows=pre_rows,
+                        manager_ids=_sweep_managers(),
+                    )
+                if not review["required"] or review["status"] in {
+                    ReviewState.NOT_REQUIRED.value,
+                    ReviewState.RESOLVED.value,
+                }:
+                    continue
+                due_at = _parse(review.get("due_at"))
+                expires_at = _parse(review.get("expires_at"))
+                if due_at and now >= due_at:
+                    self._notify_review_contacts(
+                        review,
+                        event="review_overdue",
+                        dedupe_key=f"review-overdue:{did}:{review.get('due_at')}",
+                        payload={
+                            "investigation_id": review["investigation_id"],
+                            "due_at": review["due_at"],
+                        },
+                        now=now,
+                        manager_ids=_sweep_managers(),
+                    )
                 if expires_at and now >= expires_at:
                     if review["status"] != ReviewState.EXPIRED.value:
                         self._transition(
-                            review, ReviewState.EXPIRED, actor_id=None,
+                            review,
+                            ReviewState.EXPIRED,
+                            actor_id=None,
                             event_type="review_expired",
-                            idempotency_key=f"review-expired:{review['decision_id']}:{review.get('expires_at')}",
-                            payload={"expires_at": review["expires_at"]}, now=now,
+                            idempotency_key=f"review-expired:{did}:{review.get('expires_at')}",
+                            payload={"expires_at": review["expires_at"]},
+                            now=now,
                         )
                     self._notify_review_contacts(
-                        review, event="review_expired",
-                        dedupe_key=f"review-expired:{review['decision_id']}:{review.get('expires_at')}:notification",
-                        payload={"investigation_id": review["investigation_id"],
-                                 "expires_at": review["expires_at"]}, now=now,
+                        review,
+                        event="review_expired",
+                        dedupe_key=f"review-expired:{did}:{review.get('expires_at')}:notification",
+                        payload={
+                            "investigation_id": review["investigation_id"],
+                            "expires_at": review["expires_at"],
+                        },
+                        now=now,
+                        manager_ids=_sweep_managers(),
                     )
                 else:
-                    _, _, expiring_notice_hours = self._sla_for_decision(
-                        review["decision_id"]
+                    expiring_notice_hours = (
+                        self._sla_for_record(pre_decision)[2]
+                        if pre_decision is not None
+                        else self._sla_for_decision(did)[2]
                     )
                     if (
                         expires_at
                         and expires_at - now <= timedelta(hours=expiring_notice_hours)
                     ):
                         self._notify_review_contacts(
-                            review, event="review_expiring",
-                            dedupe_key=f"review-expiring:{review['decision_id']}:{review.get('expires_at')}",
-                            payload={"investigation_id": review["investigation_id"],
-                                     "expires_at": review["expires_at"]}, now=now,
+                            review,
+                            event="review_expiring",
+                            dedupe_key=f"review-expiring:{did}:{review.get('expires_at')}",
+                            payload={
+                                "investigation_id": review["investigation_id"],
+                                "expires_at": review["expires_at"],
+                            },
+                            now=now,
+                            manager_ids=_sweep_managers(),
                         )
+            return tuple(fresh_reviews)
 
-    def _reconcile_reopened_review(
+    def _reopen_plan(
         self,
         review: dict[str, Any],
         *,
-        now: datetime,
-    ) -> bool:
+        decision: DecisionAuditRecord | None = None,
+        feedback_rows: tuple[Any, ...] | None = None,
+    ) -> tuple[DecisionAuditRecord, dict[str, Any], Any, str] | None:
         decision_id = review["decision_id"]
-        if self.store.get_decision(decision_id) is None:
-            return False
+        if decision is None:
+            decision = self.store.get_decision(decision_id)
+        if decision is None:
+            return None
+        if feedback_rows is None:
+            feedback_rows = self.store.feedback_rows(decision_id)
+        if not feedback_rows:
+            return None
         projection = FeedbackService(self.store).project_challenge_resolutions(
-            decision_id
+            decision_id,
+            decision=decision,
+            rows=feedback_rows,
         )
         if not (
             projection["reopened_challenge_ids"]
             and projection["blocking_challenge_ids"]
         ):
-            return False
+            return None
 
-        rows = self.store.feedback_rows(decision_id)
-        if not rows:
-            return False
-        index_by_id = {row["feedback_id"]: idx for idx, row in enumerate(rows)}
+        index_by_id = {row["feedback_id"]: idx for idx, row in enumerate(feedback_rows)}
         superseded_ids = {
             row["supersedes_feedback_id"]
-            for row in rows
+            for row in feedback_rows
             if row["supersedes_feedback_id"] is not None
         }
         reopening_rows = [
             row
-            for row in rows
+            for row in feedback_rows
             if row["feedback_id"] not in superseded_ids
             and row["supersedes_feedback_id"] is not None
         ]
         if not reopening_rows:
-            return False
+            return None
         trigger_row = reopening_rows[-1]
         latest_feedback_id = trigger_row["feedback_id"]
         trigger_idx = index_by_id[latest_feedback_id]
@@ -766,7 +1064,26 @@ class ReviewService:
             and review_fb_id in index_by_id
             and trigger_idx <= index_by_id[review_fb_id]
         ):
+            return None
+        return decision, projection, trigger_row, latest_feedback_id
+
+    def _reconcile_reopened_review(
+        self,
+        review: dict[str, Any],
+        *,
+        now: datetime,
+        decision: DecisionAuditRecord | None = None,
+        feedback_rows: tuple[Any, ...] | None = None,
+        manager_ids: set[str] | None = None,
+    ) -> bool:
+        decision_id = review["decision_id"]
+        plan = self._reopen_plan(
+            review, decision=decision, feedback_rows=feedback_rows
+        )
+        if plan is None:
             return False
+        resolved_decision, projection, trigger_row, latest_feedback_id = plan
+        review_fb_id = review.get("feedback_id")
 
         latest_event = AnalystFeedbackEvent.from_dict(
             json.loads(trigger_row["event_json"])
@@ -795,7 +1112,7 @@ class ReviewService:
         review["review_started_at"] = None
         review["resolved_at"] = None
         review["feedback_id"] = latest_feedback_id
-        due_hours, expiry_hours, _ = self._sla_for_decision(decision_id)
+        due_hours, expiry_hours, _ = self._sla_for_record(resolved_decision)
         review["due_at"] = _stamp(now + timedelta(hours=due_hours))
         review["expires_at"] = _stamp(now + timedelta(hours=expiry_hours))
         reasons = list(review.get("reasons", []))
@@ -829,6 +1146,7 @@ class ReviewService:
                 "reopened_challenge_ids": projection["reopened_challenge_ids"],
             },
             now=now,
+            manager_ids=manager_ids,
         )
         return True
 
@@ -855,14 +1173,24 @@ class ReviewService:
         ]
 
     def _with_challenge_projection(
-        self, review: dict[str, Any]
+        self,
+        review: dict[str, Any],
+        *,
+        decision: DecisionAuditRecord | None = None,
+        feedback_rows: tuple[Any, ...] | None = None,
     ) -> dict[str, Any]:
         enriched = dict(review)
-        decision = self.store.get_decision(review["decision_id"])
-        if decision is None:
+        resolved_decision = (
+            self.store.get_decision(review["decision_id"])
+            if decision is None
+            else decision
+        )
+        if resolved_decision is None:
             return enriched
         projection = FeedbackService(self.store).project_challenge_resolutions(
-            review["decision_id"]
+            review["decision_id"],
+            decision=resolved_decision,
+            rows=feedback_rows,
         )
         self._apply_projection_summary(enriched, projection)
         return enriched
@@ -971,14 +1299,18 @@ class ReviewService:
         dedupe_key: str,
         payload: dict[str, Any],
         now: datetime,
+        manager_ids: set[str] | None = None,
     ) -> None:
         recipients = set()
         if review["assigned_analyst_id"]:
             recipients.add(review["assigned_analyst_id"])
-        recipients.update(
-            item["analyst_id"] for item in self.store.list_analysts()
-            if item["role"] in {"review_manager", "admin"}
-        )
+        if manager_ids is not None:
+            recipients.update(manager_ids)
+        else:
+            recipients.update(
+                item["analyst_id"] for item in self.store.list_analysts()
+                if item["role"] in {"review_manager", "admin"}
+            )
         for recipient_id in recipients:
             self._notify(
                 recipient_id=recipient_id,

@@ -261,9 +261,12 @@ class FeedbackService:
                 )
 
             updated_agents = []
+            all_rows = self.store.feedback_rows()
             for agent_id in sorted(affected_agents):
                 old_state = self.store.get_projection(agent_id)
-                state = self._project_agent(agent_id, event.recorded_at)
+                state = self._project_agent(
+                    agent_id, event.recorded_at, rows=all_rows
+                )
                 self.store.set_projection(state)
                 self.store.record_reliability_update(
                     feedback_id=event.feedback_id,
@@ -511,9 +514,13 @@ class FeedbackService:
         return json.loads(row["event_outcomes_json"])
 
     def _project_agent(
-        self, agent_id: str, updated_at: datetime
+        self,
+        agent_id: str,
+        updated_at: datetime,
+        *,
+        rows: tuple[Any, ...] | None = None,
     ) -> ReliabilityState:
-        rows = self.store.feedback_rows()
+        rows = self.store.feedback_rows() if rows is None else rows
         child_ids = {
             row["supersedes_feedback_id"]
             for row in rows
@@ -611,8 +618,9 @@ class FeedbackService:
         rebuilt_at = timestamp or datetime.now(timezone.utc)
         states = {}
         with self.store.transaction():
+            all_rows = self.store.feedback_rows()
             for agent_id in self.store.agent_ids:
-                state = self._project_agent(agent_id, rebuilt_at)
+                state = self._project_agent(agent_id, rebuilt_at, rows=all_rows)
                 self.store.set_projection(state)
                 states[agent_id] = state
         return states
@@ -620,11 +628,14 @@ class FeedbackService:
     def get_reliability_profiles(
         self,
     ) -> dict[str, AgentReliabilityProfile]:
+        states_by_agent = {
+            state.agent_id: state for state in self.store.list_projections()
+        }
         profiles: dict[str, AgentReliabilityProfile] = {}
         for agent_id in self.store.agent_ids:
             if agent_id == "decision_intelligence":
                 continue
-            state = self.store.get_projection(agent_id)
+            state = states_by_agent.get(agent_id)
             profiles[agent_id] = AgentReliabilityProfile(
                 agent_id=agent_id,
                 tier=(
@@ -658,17 +669,28 @@ class FeedbackService:
         return self.store.list_reliability_updates(agent_id)
 
     def project_challenge_resolutions(
-        self, decision_id: str
+        self,
+        decision_id: str,
+        *,
+        decision: DecisionAuditRecord | None = None,
+        rows: tuple[Any, ...] | None = None,
     ) -> dict[str, Any]:
         """Compute the effective challenge-resolution projection from append-only history."""
-        decision = self.store.get_decision(decision_id)
+        if decision is None:
+            decision = self.store.get_decision(decision_id)
+        elif decision.decision_id != decision_id:
+            raise ValueError(
+                f"Preloaded decision {decision.decision_id!r} does not match "
+                f"requested decision_id {decision_id!r}."
+            )
         if decision is None:
             raise ValueError(
                 f"Decision {decision_id!r} must be recorded before projecting "
                 "challenge resolutions."
             )
         challenges = self._decision_challenges(decision)
-        rows = self.store.feedback_rows(decision_id)
+        if rows is None:
+            rows = self.store.feedback_rows(decision_id)
         child_ids = {
             row["supersedes_feedback_id"]
             for row in rows

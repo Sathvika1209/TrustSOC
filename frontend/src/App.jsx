@@ -9,7 +9,7 @@ import {
   getReliability,
   isValidIdentifier,
   listAnalysts,
-  listInvestigations,
+  listInvestigationsPage,
   listNotifications,
   listReviews,
   markNotificationRead,
@@ -298,6 +298,8 @@ function App() {
   const [reviewQueue, setReviewQueue] = useState([]);
   const [queueFilter, setQueueFilter] = useState("actionable");
   const [notifications, setNotifications] = useState([]);
+  const [unreadNotificationCount, setUnreadNotificationCount] = useState(0);
+  const [loadingMoreDecisions, setLoadingMoreDecisions] = useState(false);
   const [analysts, setAnalysts] = useState([]);
   const [total, setTotal] = useState(0);
   const [reliability, setReliability] = useState({});
@@ -320,6 +322,8 @@ function App() {
   const decisionReqRef = useRef(0);
   const selectedIdRef = useRef(selectedId);
   selectedIdRef.current = selectedId;
+  const decisionsRef = useRef(decisions);
+  decisionsRef.current = decisions;
 
   const refreshDashboard = useCallback(
     async (preferredId = "", { silent = false } = {}) => {
@@ -338,7 +342,7 @@ function App() {
         analystResult,
       ] = await Promise.allSettled([
         checkHealth(),
-        listInvestigations(),
+        listInvestigationsPage({ offset: 0 }),
         getReliability(),
         listReviews(false),
         listNotifications(),
@@ -361,19 +365,20 @@ function App() {
 
       if (listResult.status === "fulfilled") {
         const result = listResult.value;
-        const uniqueDecisions = deduplicateDecisions(result.decisions);
-        setDecisions(uniqueDecisions);
-        setTotal(result.total ?? uniqueDecisions.length);
+        const freshPage = deduplicateDecisions(result.decisions);
+        const mergedDecisions = deduplicateDecisions([...freshPage, ...decisionsRef.current]);
+        setDecisions(mergedDecisions);
+        setTotal(result.total ?? freshPage.length);
         setOverviewError("");
 
         const targetId = preferredId || selectedIdRef.current;
-        if (targetId && uniqueDecisions.some((item) => item.decision_id === targetId)) {
+        if (targetId && mergedDecisions.some((item) => item.decision_id === targetId)) {
           if (targetId !== selectedIdRef.current) {
             setSelectedId(targetId);
             persistSelectedDecisionId(targetId);
           }
-        } else if (uniqueDecisions[0]?.decision_id) {
-          const fallbackId = uniqueDecisions[0].decision_id;
+        } else if (freshPage[0]?.decision_id) {
+          const fallbackId = freshPage[0].decision_id;
           setSelectedId(fallbackId);
           persistSelectedDecisionId(fallbackId);
         } else {
@@ -402,7 +407,14 @@ function App() {
       }
 
       if (notificationResult.status === "fulfilled") {
-        setNotifications(notificationResult.value.notifications || []);
+        const loadedNotifications = notificationResult.value.notifications || [];
+        setNotifications(loadedNotifications);
+        const reportedUnread = notificationResult.value.unread_count;
+        setUnreadNotificationCount(
+          typeof reportedUnread === "number"
+            ? reportedUnread
+            : loadedNotifications.filter((item) => !item.read_at).length,
+        );
       }
 
       if (analystResult.status === "fulfilled") {
@@ -560,10 +572,30 @@ function App() {
     await refreshDashboard(notification.decision_id);
   }
 
+  async function handleLoadMoreInvestigations() {
+    if (loadingMoreDecisions || decisions.length >= total) return;
+    setLoadingMoreDecisions(true);
+    try {
+      const page = await listInvestigationsPage({ offset: decisions.length });
+      setDecisions((prev) => deduplicateDecisions([...prev, ...page.decisions]));
+      setTotal(page.total);
+      setOverviewError("");
+    } catch (error) {
+      setOverviewError(
+        error instanceof Error ? error.message : "Could not load more investigations.",
+      );
+    } finally {
+      setLoadingMoreDecisions(false);
+    }
+  }
+
   function handleAuthenticated(authenticatedAnalyst) {
+    decisionsRef.current = [];
     setDecisions([]);
     setReviewQueue([]);
     setNotifications([]);
+    setUnreadNotificationCount(0);
+    setLoadingMoreDecisions(false);
     setAnalysts([]);
     setReliability({});
     setTotal(0);
@@ -582,10 +614,13 @@ function App() {
 
   function signOut() {
     clearAnalystCredentials();
+    decisionsRef.current = [];
     setAnalyst(null);
     setDecisions([]);
     setReviewQueue([]);
     setNotifications([]);
+    setUnreadNotificationCount(0);
+    setLoadingMoreDecisions(false);
     setAnalysts([]);
     setReliability({});
     setTotal(0);
@@ -809,9 +844,9 @@ function App() {
             </button>
             <span
               className="notification-count"
-              aria-label={`${notifications.filter((item) => !item.read_at).length} unread notifications`}
+              aria-label={`${unreadNotificationCount} unread notifications`}
             >
-              ♢ {notifications.filter((item) => !item.read_at).length}
+              ♢ {unreadNotificationCount}
             </span>
             <button className="button button-primary" onClick={() => setShowNewAlert(true)}>
               ＋ <span>New investigation</span>
@@ -1000,7 +1035,7 @@ function App() {
               <h2>
                 Analyst notifications{" "}
                 <span className="subtle-count">
-                  {notifications.filter((item) => !item.read_at).length} unread
+                  {unreadNotificationCount} unread
                 </span>
               </h2>
             </div>
@@ -1174,6 +1209,21 @@ function App() {
                   })}
                 </tbody>
               </table>
+            </div>
+          )}
+          {!overviewError && decisions.length > 0 && decisions.length < total && (
+            <div className="admin-pagination-bar">
+              <span className="muted">
+                Showing {decisions.length} of {total}
+              </span>
+              <button
+                type="button"
+                className="button button-secondary compact"
+                onClick={handleLoadMoreInvestigations}
+                disabled={loadingMoreDecisions}
+              >
+                {loadingMoreDecisions ? "Loading…" : "Load more"}
+              </button>
             </div>
           )}
         </section>

@@ -253,6 +253,13 @@ class OrganizationScopedStore:
     def get_review(self, decision_id: str) -> dict[str, Any] | None:
         return self._store.get_review_for_org(self._organization_id, decision_id)
 
+    def get_reviews_by_ids(
+        self, decision_ids: list[str] | tuple[str, ...] | set[str]
+    ) -> dict[str, dict[str, Any]]:
+        return self._store.get_reviews_by_ids_for_org(
+            self._organization_id, decision_ids
+        )
+
     def update_review(self, decision_id: str, review: dict[str, Any]) -> None:
         self._store.update_review_for_org(
             self._organization_id, decision_id, review
@@ -279,9 +286,26 @@ class OrganizationScopedStore:
             self._organization_id, notification
         )
 
-    def list_notifications(self, recipient_id: str) -> tuple[dict[str, Any], ...]:
+    def list_notifications(
+        self,
+        recipient_id: str,
+        *,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> tuple[dict[str, Any], ...]:
         return self._store.list_notifications_for_org(
-            self._organization_id, recipient_id
+            self._organization_id, recipient_id, limit=limit, offset=offset
+        )
+
+    def list_notifications_page(
+        self,
+        recipient_id: str,
+        *,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> tuple[tuple[dict[str, Any], ...], int, int]:
+        return self._store.list_notifications_page_for_org(
+            self._organization_id, recipient_id, limit=limit, offset=offset
         )
 
     def mark_notification_read(
@@ -296,11 +320,35 @@ class OrganizationScopedStore:
             self._organization_id, notification_id
         )
 
+    def existing_notification_dedupe_keys(
+        self, dedupe_keys: list[str] | tuple[str, ...] | set[str]
+    ) -> set[str]:
+        return self._store.existing_notification_dedupe_keys_for_org(
+            self._organization_id, dedupe_keys
+        )
+
+    def max_policy_expiring_notice_hours(self) -> int | None:
+        return self._store.max_policy_expiring_notice_hours_for_org(
+            self._organization_id
+        )
+
+    def count_decisions_and_max_notice_hours(self) -> tuple[int, int | None]:
+        return self._store.count_decisions_and_max_notice_hours_for_org(
+            self._organization_id
+        )
+
     def record_decision(self, record: DecisionAuditRecord) -> bool:
         return self._store.record_decision_for_org(self._organization_id, record)
 
     def get_decision(self, decision_id: str) -> DecisionAuditRecord | None:
         return self._store.get_decision_for_org(self._organization_id, decision_id)
+
+    def get_decisions_by_ids(
+        self, decision_ids: list[str] | tuple[str, ...] | set[str]
+    ) -> dict[str, DecisionAuditRecord]:
+        return self._store.get_decisions_by_ids_for_org(
+            self._organization_id, decision_ids
+        )
 
     def list_decisions(
         self, *, limit: int = 100, offset: int = 0
@@ -308,6 +356,16 @@ class OrganizationScopedStore:
         return self._store.list_decisions_for_org(
             self._organization_id, limit=limit, offset=offset
         )
+
+    def list_decisions_page(
+        self, *, limit: int = 100, offset: int = 0
+    ) -> tuple[DecisionAuditRecord, ...]:
+        return self._store.list_decisions_page_for_org(
+            self._organization_id, limit=limit, offset=offset
+        )
+
+    def list_all_decisions(self) -> tuple[DecisionAuditRecord, ...]:
+        return self._store.list_all_decisions_for_org(self._organization_id)
 
     def find_decisions_by_investigation(
         self, investigation_id: str
@@ -340,6 +398,16 @@ class OrganizationScopedStore:
 
     def feedback_rows(self, decision_id: str | None = None) -> tuple[sqlite3.Row, ...]:
         return self._store.feedback_rows_for_org(self._organization_id, decision_id)
+
+    def list_correction_decision_ids(self) -> set[str]:
+        return self._store.list_correction_decision_ids_for_org(self._organization_id)
+
+    def feedback_bundle_by_decisions(
+        self, decision_ids: list[str] | tuple[str, ...] | set[str]
+    ) -> tuple[dict[str, tuple[dict[str, Any], ...]], dict[str, tuple[sqlite3.Row, ...]]]:
+        return self._store.feedback_bundle_by_decisions_for_org(
+            self._organization_id, decision_ids
+        )
 
     def set_projection(self, state: ReliabilityState) -> None:
         self._store.set_projection_for_org(self._organization_id, state)
@@ -2051,6 +2119,20 @@ class FeedbackStore:
         )
         return cursor.rowcount == 1
 
+    @staticmethod
+    def _chunk_ids(ids: list[str] | tuple[str, ...] | set[str], chunk_size: int = 900) -> list[list[str]]:
+        unique = list(dict.fromkeys(ids))
+        return [
+            unique[idx : idx + chunk_size]
+            for idx in range(0, len(unique), chunk_size)
+        ]
+
+    @staticmethod
+    def _deserialize_review_row(row: sqlite3.Row, decision_id: str) -> dict[str, Any]:
+        if _digest(row["review_json"]) != row["content_hash"]:
+            raise ValueError(f"Review integrity check failed for {decision_id}.")
+        return json.loads(row["review_json"])
+
     def get_review_for_org(
         self, organization_id: str, decision_id: str
     ) -> dict[str, Any] | None:
@@ -2062,9 +2144,29 @@ class FeedbackStore:
         ).fetchone()
         if row is None:
             return None
-        if _digest(row["review_json"]) != row["content_hash"]:
-            raise ValueError(f"Review integrity check failed for {decision_id}.")
-        return json.loads(row["review_json"])
+        return self._deserialize_review_row(row, decision_id)
+
+    def get_reviews_by_ids_for_org(
+        self,
+        organization_id: str,
+        decision_ids: list[str] | tuple[str, ...] | set[str],
+    ) -> dict[str, dict[str, Any]]:
+        org_id = _require_organization_id(organization_id)
+        if not decision_ids:
+            return {}
+        results: dict[str, dict[str, Any]] = {}
+        for chunk in self._chunk_ids(decision_ids):
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self._connection.execute(
+                "SELECT decision_id, review_json, content_hash FROM review_records "
+                f"WHERE organization_id = ? AND decision_id IN ({placeholders})",
+                (org_id, *chunk),
+            ).fetchall()
+            for row in rows:
+                results[row["decision_id"]] = self._deserialize_review_row(
+                    row, row["decision_id"]
+                )
+        return results
 
     def update_review_for_org(
         self, organization_id: str, decision_id: str, review: dict[str, Any]
@@ -2087,13 +2189,13 @@ class FeedbackStore:
     ) -> tuple[dict[str, Any], ...]:
         org_id = _require_organization_id(organization_id)
         rows = self._connection.execute(
-            "SELECT decision_id FROM review_records "
+            "SELECT decision_id, review_json, content_hash FROM review_records "
             "WHERE organization_id = ? ORDER BY decision_id",
             (org_id,),
         ).fetchall()
         return tuple(
-            review for row in rows
-            if (review := self.get_review_for_org(org_id, row["decision_id"])) is not None
+            self._deserialize_review_row(row, row["decision_id"])
+            for row in rows
         )
 
     def append_review_event_for_org(
@@ -2191,15 +2293,41 @@ class FeedbackStore:
         return cursor.rowcount == 1
 
     def list_notifications_for_org(
-        self, organization_id: str, recipient_id: str
+        self,
+        organization_id: str,
+        recipient_id: str,
+        *,
+        limit: int | None = None,
+        offset: int = 0,
     ) -> tuple[dict[str, Any], ...]:
         org_id = _require_organization_id(organization_id)
-        rows = self._connection.execute(
-            "SELECT * FROM notifications "
-            "WHERE organization_id = ? AND recipient_id = ? "
-            "ORDER BY created_at DESC, notification_id DESC",
-            (org_id, recipient_id),
-        ).fetchall()
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise ValueError("offset must be a non-negative integer.")
+        if limit is not None:
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+                raise ValueError("limit must be a positive integer.")
+            rows = self._connection.execute(
+                "SELECT * FROM notifications "
+                "WHERE organization_id = ? AND recipient_id = ? "
+                "ORDER BY created_at DESC, notification_id DESC "
+                "LIMIT ? OFFSET ?",
+                (org_id, recipient_id, limit, offset),
+            ).fetchall()
+        elif offset:
+            rows = self._connection.execute(
+                "SELECT * FROM notifications "
+                "WHERE organization_id = ? AND recipient_id = ? "
+                "ORDER BY created_at DESC, notification_id DESC "
+                "LIMIT -1 OFFSET ?",
+                (org_id, recipient_id, offset),
+            ).fetchall()
+        else:
+            rows = self._connection.execute(
+                "SELECT * FROM notifications "
+                "WHERE organization_id = ? AND recipient_id = ? "
+                "ORDER BY created_at DESC, notification_id DESC",
+                (org_id, recipient_id),
+            ).fetchall()
         return tuple({
             "organization_id": row["organization_id"],
             "notification_id": row["notification_id"],
@@ -2212,6 +2340,37 @@ class FeedbackStore:
             "delivery_error": row["delivery_error"],
             "read_at": row["read_at"],
         } for row in rows)
+
+    def list_notifications_page_for_org(
+        self,
+        organization_id: str,
+        recipient_id: str,
+        *,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> tuple[tuple[dict[str, Any], ...], int, int]:
+        org_id = _require_organization_id(organization_id)
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError("limit must be a positive integer.")
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise ValueError("offset must be a non-negative integer.")
+        counts = self._connection.execute(
+            "SELECT COUNT(*) AS total, "
+            "SUM(CASE WHEN read_at IS NULL THEN 1 ELSE 0 END) AS unread_count "
+            "FROM notifications "
+            "WHERE organization_id = ? AND recipient_id = ?",
+            (org_id, recipient_id),
+        ).fetchone()
+        total = int(counts["total"]) if counts is not None else 0
+        unread_count = (
+            int(counts["unread_count"])
+            if counts is not None and counts["unread_count"] is not None
+            else 0
+        )
+        items = self.list_notifications_for_org(
+            org_id, recipient_id, limit=limit, offset=offset
+        )
+        return items, total, unread_count
 
     def mark_notification_read_for_org(
         self,
@@ -2237,6 +2396,57 @@ class FeedbackStore:
             (org_id, notification_id),
         )
         return cursor.rowcount == 1
+
+    def existing_notification_dedupe_keys_for_org(
+        self,
+        organization_id: str,
+        dedupe_keys: list[str] | tuple[str, ...] | set[str],
+    ) -> set[str]:
+        org_id = _require_organization_id(organization_id)
+        if not dedupe_keys:
+            return set()
+        found: set[str] = set()
+        for chunk in self._chunk_ids(dedupe_keys):
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self._connection.execute(
+                "SELECT dedupe_key FROM notifications "
+                f"WHERE organization_id = ? AND dedupe_key IN ({placeholders})",
+                (org_id, *chunk),
+            ).fetchall()
+            found.update(row["dedupe_key"] for row in rows)
+        return found
+
+    def max_policy_expiring_notice_hours_for_org(
+        self, organization_id: str
+    ) -> int | None:
+        org_id = _require_organization_id(organization_id)
+        row = self._connection.execute(
+            "SELECT MAX(json_extract(policy_json, '$.review.expiring_notice_hours')) "
+            "FROM organization_policies WHERE organization_id = ?",
+            (org_id,),
+        ).fetchone()
+        if row is None or row[0] is None:
+            return None
+        return int(row[0])
+
+    def count_decisions_and_max_notice_hours_for_org(
+        self, organization_id: str
+    ) -> tuple[int, int | None]:
+        org_id = _require_organization_id(organization_id)
+        row = self._connection.execute(
+            "SELECT "
+            "(SELECT COUNT(*) FROM decision_audit WHERE organization_id = ?) AS total, "
+            "(SELECT MAX(json_extract(policy_json, '$.review.expiring_notice_hours')) "
+            " FROM organization_policies WHERE organization_id = ?) AS max_notice",
+            (org_id, org_id),
+        ).fetchone()
+        total = int(row["total"]) if row is not None else 0
+        max_notice = (
+            int(row["max_notice"])
+            if row is not None and row["max_notice"] is not None
+            else None
+        )
+        return total, max_notice
 
     # ------------------------------------------------------------------
     # Organization-scoped decision, feedback & reliability operations
@@ -2289,6 +2499,14 @@ class FeedbackStore:
             )
         return True
 
+    @staticmethod
+    def _deserialize_decision_row(
+        row: sqlite3.Row, decision_id: str
+    ) -> DecisionAuditRecord:
+        if _digest(row["record_json"]) != row["content_hash"]:
+            raise ValueError(f"Decision audit integrity check failed for {decision_id}.")
+        return DecisionAuditRecord.from_dict(json.loads(row["record_json"]))
+
     def get_decision_for_org(
         self, organization_id: str, decision_id: str
     ) -> DecisionAuditRecord | None:
@@ -2300,9 +2518,63 @@ class FeedbackStore:
         ).fetchone()
         if row is None:
             return None
-        if _digest(row["record_json"]) != row["content_hash"]:
-            raise ValueError(f"Decision audit integrity check failed for {decision_id}.")
-        return DecisionAuditRecord.from_dict(json.loads(row["record_json"]))
+        return self._deserialize_decision_row(row, decision_id)
+
+    def get_decisions_by_ids_for_org(
+        self,
+        organization_id: str,
+        decision_ids: list[str] | tuple[str, ...] | set[str],
+    ) -> dict[str, DecisionAuditRecord]:
+        org_id = _require_organization_id(organization_id)
+        if not decision_ids:
+            return {}
+        results: dict[str, DecisionAuditRecord] = {}
+        for chunk in self._chunk_ids(decision_ids):
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self._connection.execute(
+                "SELECT decision_id, record_json, content_hash FROM decision_audit "
+                f"WHERE organization_id = ? AND decision_id IN ({placeholders})",
+                (org_id, *chunk),
+            ).fetchall()
+            for row in rows:
+                results[row["decision_id"]] = self._deserialize_decision_row(
+                    row, row["decision_id"]
+                )
+        return results
+
+    def list_decisions_page_for_org(
+        self, organization_id: str, *, limit: int = 100, offset: int = 0
+    ) -> tuple[DecisionAuditRecord, ...]:
+        org_id = _require_organization_id(organization_id)
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError("limit must be a positive integer.")
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise ValueError("offset must be a non-negative integer.")
+        rows = self._connection.execute(
+            "SELECT decision_id, record_json, content_hash FROM decision_audit "
+            "WHERE organization_id = ? "
+            "ORDER BY created_at DESC, decision_id LIMIT ? OFFSET ?",
+            (org_id, limit, offset),
+        ).fetchall()
+        return tuple(
+            self._deserialize_decision_row(row, row["decision_id"])
+            for row in rows
+        )
+
+    def list_all_decisions_for_org(
+        self, organization_id: str
+    ) -> tuple[DecisionAuditRecord, ...]:
+        org_id = _require_organization_id(organization_id)
+        rows = self._connection.execute(
+            "SELECT decision_id, record_json, content_hash FROM decision_audit "
+            "WHERE organization_id = ? "
+            "ORDER BY created_at DESC, decision_id",
+            (org_id,),
+        ).fetchall()
+        return tuple(
+            self._deserialize_decision_row(row, row["decision_id"])
+            for row in rows
+        )
 
     def list_decisions_for_org(
         self, organization_id: str, *, limit: int = 100, offset: int = 0
@@ -2316,16 +2588,8 @@ class FeedbackStore:
             "SELECT COUNT(*) FROM decision_audit WHERE organization_id = ?",
             (org_id,),
         ).fetchone()[0]
-        rows = self._connection.execute(
-            "SELECT decision_id FROM decision_audit WHERE organization_id = ? "
-            "ORDER BY created_at DESC, decision_id LIMIT ? OFFSET ?",
-            (org_id, limit, offset),
-        ).fetchall()
-        records = tuple(
-            record
-            for row in rows
-            if (record := self.get_decision_for_org(org_id, row["decision_id"]))
-            is not None
+        records = self.list_decisions_page_for_org(
+            org_id, limit=limit, offset=offset
         )
         return records, total
 
@@ -2335,18 +2599,16 @@ class FeedbackStore:
         org_id = _require_organization_id(organization_id)
         if not isinstance(investigation_id, str) or not investigation_id.strip():
             raise ValueError("investigation_id must be a non-empty string.")
-        decision_ids = self._connection.execute(
-            "SELECT decision_id FROM decision_audit WHERE organization_id = ? "
+        rows = self._connection.execute(
+            "SELECT decision_id, record_json, content_hash FROM decision_audit "
+            "WHERE organization_id = ? "
             "ORDER BY created_at DESC, decision_id",
             (org_id,),
         ).fetchall()
         matches = []
-        for row in decision_ids:
-            record = self.get_decision_for_org(org_id, row["decision_id"])
-            if (
-                record is not None
-                and record.context.investigation_id == investigation_id
-            ):
+        for row in rows:
+            record = self._deserialize_decision_row(row, row["decision_id"])
+            if record.context.investigation_id == investigation_id:
                 matches.append(record)
         return tuple(matches)
 
@@ -2630,54 +2892,86 @@ class FeedbackStore:
             for row in rows
         )
 
+    def list_correction_decision_ids_for_org(
+        self, organization_id: str
+    ) -> set[str]:
+        org_id = _require_organization_id(organization_id)
+        rows = self._connection.execute(
+            "SELECT DISTINCT decision_id FROM feedback_events "
+            "WHERE organization_id = ? AND supersedes_feedback_id IS NOT NULL",
+            (org_id,),
+        ).fetchall()
+        return {row["decision_id"] for row in rows}
+
+    def feedback_bundle_by_decisions_for_org(
+        self,
+        organization_id: str,
+        decision_ids: list[str] | tuple[str, ...] | set[str],
+    ) -> tuple[dict[str, tuple[dict[str, Any], ...]], dict[str, tuple[sqlite3.Row, ...]]]:
+        org_id = _require_organization_id(organization_id)
+        if not decision_ids:
+            return {}, {}
+        events_grouped: dict[str, list[dict[str, Any]]] = {}
+        rows_grouped: dict[str, list[sqlite3.Row]] = {}
+        for chunk in self._chunk_ids(decision_ids):
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self._connection.execute(
+                f"""
+                SELECT child.feedback_id, child.event_json,
+                       child.event_outcomes_json, child.event_hash,
+                       child.idempotency_key, child.decision_id,
+                       child.created_at,
+                       child.supersedes_feedback_id,
+                       parent.feedback_id AS superseded_by_feedback_id,
+                       child.semantic_fingerprint
+                FROM feedback_events AS child
+                LEFT JOIN feedback_events AS parent
+                  ON parent.organization_id = child.organization_id
+                 AND parent.supersedes_feedback_id = child.feedback_id
+                WHERE child.organization_id = ? AND child.decision_id IN ({placeholders})
+                ORDER BY child.created_at, child.rowid
+                """,
+                (org_id, *chunk),
+            ).fetchall()
+            for row in rows:
+                event_obj = json.loads(row["event_json"])
+                outcomes_obj = json.loads(row["event_outcomes_json"])
+                payload = canonical_json({
+                    "feedback_id": row["feedback_id"],
+                    "idempotency_key": row["idempotency_key"],
+                    "decision_id": row["decision_id"],
+                    "supersedes_feedback_id": row["supersedes_feedback_id"],
+                    "created_at": row["created_at"],
+                    "event": event_obj,
+                    "event_outcomes": outcomes_obj,
+                })
+                if _digest(payload) != row["event_hash"]:
+                    raise ValueError(
+                        f"Feedback audit integrity check failed for {row['feedback_id']}."
+                    )
+                dec_id = row["decision_id"]
+                rows_grouped.setdefault(dec_id, []).append(row)
+                events_grouped.setdefault(dec_id, []).append(
+                    {
+                        **event_obj,
+                        "event_outcomes": outcomes_obj,
+                        "supersedes_feedback_id": row["supersedes_feedback_id"],
+                        "superseded_by_feedback_id": row["superseded_by_feedback_id"],
+                        "semantic_fingerprint": row["semantic_fingerprint"],
+                    }
+                )
+        return (
+            {dec_id: tuple(items) for dec_id, items in events_grouped.items()},
+            {dec_id: tuple(items) for dec_id, items in rows_grouped.items()},
+        )
+
     def list_feedback_events_for_org(
         self, organization_id: str, decision_id: str
     ) -> tuple[dict[str, Any], ...]:
-        org_id = _require_organization_id(organization_id)
-        rows = self._connection.execute(
-            """
-            SELECT child.feedback_id, child.event_json,
-                   child.event_outcomes_json, child.event_hash,
-                   child.idempotency_key, child.decision_id,
-                   child.created_at,
-                   child.supersedes_feedback_id,
-                   parent.feedback_id AS superseded_by_feedback_id,
-                   child.semantic_fingerprint
-            FROM feedback_events AS child
-            LEFT JOIN feedback_events AS parent
-              ON parent.organization_id = child.organization_id
-             AND parent.supersedes_feedback_id = child.feedback_id
-            WHERE child.organization_id = ? AND child.decision_id = ?
-            ORDER BY child.created_at, child.rowid
-            """,
-            (org_id, decision_id),
-        ).fetchall()
-        result = []
-        for row in rows:
-            event_json = row["event_json"]
-            payload = canonical_json({
-                "feedback_id": row["feedback_id"],
-                "idempotency_key": row["idempotency_key"],
-                "decision_id": row["decision_id"],
-                "supersedes_feedback_id": row["supersedes_feedback_id"],
-                "created_at": row["created_at"],
-                "event": json.loads(event_json),
-                "event_outcomes": json.loads(row["event_outcomes_json"]),
-            })
-            if _digest(payload) != row["event_hash"]:
-                raise ValueError(
-                    f"Feedback audit integrity check failed for {row['feedback_id']}."
-                )
-            result.append(
-                {
-                    **json.loads(event_json),
-                    "event_outcomes": json.loads(row["event_outcomes_json"]),
-                    "supersedes_feedback_id": row["supersedes_feedback_id"],
-                    "superseded_by_feedback_id": row["superseded_by_feedback_id"],
-                    "semantic_fingerprint": row["semantic_fingerprint"],
-                }
-            )
-        return tuple(result)
+        events_by_dec, _ = self.feedback_bundle_by_decisions_for_org(
+            organization_id, (decision_id,)
+        )
+        return events_by_dec.get(decision_id, ())
 
     # ------------------------------------------------------------------
     # Explicit compatibility wrappers scoped strictly to compatibility_organization_id
@@ -2733,6 +3027,11 @@ class FeedbackStore:
     def get_review(self, decision_id: str) -> dict[str, Any] | None:
         return self.get_review_for_org(self._legacy_org_id(), decision_id)
 
+    def get_reviews_by_ids(
+        self, decision_ids: list[str] | tuple[str, ...] | set[str]
+    ) -> dict[str, dict[str, Any]]:
+        return self.get_reviews_by_ids_for_org(self._legacy_org_id(), decision_ids)
+
     def update_review(self, decision_id: str, review: dict[str, Any]) -> None:
         self.update_review_for_org(self._legacy_org_id(), decision_id, review)
 
@@ -2751,14 +3050,48 @@ class FeedbackStore:
     def add_notification(self, notification: dict[str, Any]) -> bool:
         return self.add_notification_for_org(self._legacy_org_id(), notification)
 
-    def list_notifications(self, recipient_id: str) -> tuple[dict[str, Any], ...]:
-        return self.list_notifications_for_org(self._legacy_org_id(), recipient_id)
+    def list_notifications(
+        self,
+        recipient_id: str,
+        *,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> tuple[dict[str, Any], ...]:
+        return self.list_notifications_for_org(
+            self._legacy_org_id(), recipient_id, limit=limit, offset=offset
+        )
+
+    def list_notifications_page(
+        self,
+        recipient_id: str,
+        *,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> tuple[tuple[dict[str, Any], ...], int, int]:
+        return self.list_notifications_page_for_org(
+            self._legacy_org_id(), recipient_id, limit=limit, offset=offset
+        )
 
     def mark_notification_read(
         self, notification_id: str, recipient_id: str, read_at: str
     ) -> bool:
         return self.mark_notification_read_for_org(
             self._legacy_org_id(), notification_id, recipient_id, read_at
+        )
+
+    def existing_notification_dedupe_keys(
+        self, dedupe_keys: list[str] | tuple[str, ...] | set[str]
+    ) -> set[str]:
+        return self.existing_notification_dedupe_keys_for_org(
+            self._legacy_org_id(), dedupe_keys
+        )
+
+    def max_policy_expiring_notice_hours(self) -> int | None:
+        return self.max_policy_expiring_notice_hours_for_org(self._legacy_org_id())
+
+    def count_decisions_and_max_notice_hours(self) -> tuple[int, int | None]:
+        return self.count_decisions_and_max_notice_hours_for_org(
+            self._legacy_org_id()
         )
 
     def __enter__(self) -> "FeedbackStore":
@@ -2782,12 +3115,27 @@ class FeedbackStore:
     def get_decision(self, decision_id: str) -> DecisionAuditRecord | None:
         return self.get_decision_for_org(self._legacy_org_id(), decision_id)
 
+    def get_decisions_by_ids(
+        self, decision_ids: list[str] | tuple[str, ...] | set[str]
+    ) -> dict[str, DecisionAuditRecord]:
+        return self.get_decisions_by_ids_for_org(self._legacy_org_id(), decision_ids)
+
     def list_decisions(
         self, *, limit: int = 100, offset: int = 0
     ) -> tuple[tuple[DecisionAuditRecord, ...], int]:
         return self.list_decisions_for_org(
             self._legacy_org_id(), limit=limit, offset=offset
         )
+
+    def list_decisions_page(
+        self, *, limit: int = 100, offset: int = 0
+    ) -> tuple[DecisionAuditRecord, ...]:
+        return self.list_decisions_page_for_org(
+            self._legacy_org_id(), limit=limit, offset=offset
+        )
+
+    def list_all_decisions(self) -> tuple[DecisionAuditRecord, ...]:
+        return self.list_all_decisions_for_org(self._legacy_org_id())
 
     def find_decisions_by_investigation(
         self, investigation_id: str
@@ -2819,11 +3167,24 @@ class FeedbackStore:
     def feedback_rows(self, decision_id: str | None = None) -> tuple[sqlite3.Row, ...]:
         return self.feedback_rows_for_org(self._legacy_org_id(), decision_id)
 
+    def list_correction_decision_ids(self) -> set[str]:
+        return self.list_correction_decision_ids_for_org(self._legacy_org_id())
+
+    def feedback_bundle_by_decisions(
+        self, decision_ids: list[str] | tuple[str, ...] | set[str]
+    ) -> tuple[dict[str, tuple[dict[str, Any], ...]], dict[str, tuple[sqlite3.Row, ...]]]:
+        return self.feedback_bundle_by_decisions_for_org(
+            self._legacy_org_id(), decision_ids
+        )
+
     def set_projection(self, state: ReliabilityState) -> None:
         self.set_projection_for_org(self._legacy_org_id(), state)
 
     def get_projection(self, agent_id: str) -> ReliabilityState | None:
         return self.get_projection_for_org(self._legacy_org_id(), agent_id)
+
+    def list_projections(self) -> tuple[ReliabilityState, ...]:
+        return self.list_projections_for_org(self._legacy_org_id())
 
     def record_reliability_update(
         self,

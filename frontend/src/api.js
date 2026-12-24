@@ -184,10 +184,20 @@ export function clearAnalystCredentials() {
   analystOrganization = "";
 }
 
-export const listReviews = (includeResolved = false) =>
-  request(`/reviews?include_resolved=${includeResolved}`);
+export const listReviews = (includeResolved = false, { limit, offset } = {}) => {
+  const params = new URLSearchParams({ include_resolved: String(Boolean(includeResolved)) });
+  if (limit !== undefined) params.set("limit", String(limit));
+  if (offset !== undefined) params.set("offset", String(offset));
+  return request(`/reviews?${params.toString()}`);
+};
 
-export const listNotifications = () => request("/notifications");
+export const listNotifications = ({ limit, offset } = {}) => {
+  const params = new URLSearchParams();
+  if (limit !== undefined) params.set("limit", String(limit));
+  if (offset !== undefined) params.set("offset", String(offset));
+  const query = params.toString();
+  return request(query ? `/notifications?${query}` : "/notifications");
+};
 
 export const listAnalysts = () => request("/analysts");
 
@@ -220,21 +230,41 @@ export const markNotificationRead = (notificationId) =>
     method: "POST",
   });
 
-export async function listInvestigations() {
+export async function listInvestigationsPage({ limit = PAGE_SIZE, offset = 0 } = {}) {
+  const page = await request(`/decisions?limit=${limit}&offset=${offset}`);
+  const decisions = Array.isArray(page.decisions) ? page.decisions : [];
+  const total = page.total ?? decisions.length;
+  const pageLimit = page.limit ?? limit;
+  const pageOffset = page.offset ?? offset;
+  return {
+    decisions,
+    total,
+    limit: pageLimit,
+    offset: pageOffset,
+    hasMore: pageOffset + decisions.length < total,
+  };
+}
+
+export async function listInvestigations({ limit = PAGE_SIZE, offset = 0, maxPages = 10 } = {}) {
   const decisions = [];
-  let offset = 0;
+  let nextOffset = offset;
   let total = 0;
+  let pagesFetched = 0;
 
   do {
     const page = await request(
-      `/decisions?limit=${PAGE_SIZE}&offset=${offset}`,
+      `/decisions?limit=${limit}&offset=${nextOffset}`,
     );
-    decisions.push(...page.decisions);
-    total = page.total;
-    offset += page.limit;
-  } while (offset < total);
+    const items = Array.isArray(page.decisions) ? page.decisions : [];
+    decisions.push(...items);
+    total = page.total ?? decisions.length;
+    const step = page.limit || limit;
+    nextOffset += step;
+    pagesFetched += 1;
+    if (items.length === 0) break;
+  } while (nextOffset < total && pagesFetched < maxPages);
 
-  return { decisions, total };
+  return { decisions, total, hasMore: nextOffset < total };
 }
 
 // ------------------------------------------------------------------
