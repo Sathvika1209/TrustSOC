@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   formatInspectableContent,
   isExpandedModalCloseKey,
@@ -153,16 +153,45 @@ export function CollapsibleJsonBlock({
 }
 
 export function ExpandedViewerModal({ payload, onClose }) {
+  const modalRef = useRef(null);
+  const previousFocusRef = useRef(null);
+
   useEffect(() => {
     if (!payload) return undefined;
+    previousFocusRef.current = globalThis?.document?.activeElement || null;
+    const modalEl = modalRef.current;
+    const closeBtn = modalEl?.querySelector?.("button");
+    closeBtn?.focus?.();
+
     function onKeyDown(event) {
       if (isExpandedModalCloseKey(event)) {
         event.preventDefault();
         onClose();
+        return;
+      }
+      if (event.key === "Tab" && modalEl) {
+        const focusable = Array.from(
+          modalEl.querySelectorAll(
+            'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          ),
+        );
+        if (focusable.length === 0) return;
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (event.shiftKey && globalThis.document.activeElement === first) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && globalThis.document.activeElement === last) {
+          event.preventDefault();
+          first.focus();
+        }
       }
     }
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      previousFocusRef.current?.focus?.();
+    };
   }, [payload, onClose]);
 
   if (!payload) {
@@ -180,6 +209,7 @@ export function ExpandedViewerModal({ payload, onClose }) {
       }}
     >
       <section
+        ref={modalRef}
         className="expanded-viewer-modal"
         role="dialog"
         aria-modal="true"

@@ -957,6 +957,269 @@ class GenericEDRJSONAdapter:
         )
 
 
+_WAZUH_MAX_STRING_FIELD_LEN = 8192
+
+
+def _wazuh_level_to_severity(level: Any) -> tuple[NormalizedSeverity | None, Any, bool]:
+    """Map Wazuh numeric rule.level (0-15+) without inventing missing severity.
+
+    Returns (normalized_severity, original_value, is_invalid).
+    """
+    if level in (None, ""):
+        return None, None, False
+    if isinstance(level, bool):
+        return NormalizedSeverity.UNKNOWN, level, True
+    parsed: int | None = None
+    if isinstance(level, int):
+        parsed = level
+    elif isinstance(level, str) and level.strip().isdigit():
+        parsed = int(level.strip())
+    if parsed is None or parsed < 0 or parsed > 16:
+        return NormalizedSeverity.UNKNOWN, level, True
+    if parsed <= 3:
+        return NormalizedSeverity.INFORMATIONAL, parsed, False
+    if parsed <= 6:
+        return NormalizedSeverity.LOW, parsed, False
+    if parsed <= 11:
+        return NormalizedSeverity.MEDIUM, parsed, False
+    if parsed <= 14:
+        return NormalizedSeverity.HIGH, parsed, False
+    return NormalizedSeverity.CRITICAL, parsed, False
+
+
+def _as_str_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        cleaned = value.strip()
+        return [cleaned] if cleaned else []
+    if isinstance(value, (list, tuple)):
+        items: list[str] = []
+        for entry in value:
+            if isinstance(entry, str) and entry.strip():
+                items.append(entry.strip())
+        return list(dict.fromkeys(items))
+    return []
+
+
+def _bound_wazuh_payload(data: Mapping[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """Keep a bounded representation of oversized Wazuh text fields for diagnostics."""
+    bounded = dict(data)
+    truncated: list[str] = []
+    for key in ("full_log", "previous_log"):
+        raw = bounded.get(key)
+        if isinstance(raw, str) and len(raw) > _WAZUH_MAX_STRING_FIELD_LEN:
+            bounded[key] = raw[:_WAZUH_MAX_STRING_FIELD_LEN]
+            truncated.append(key)
+    return bounded, truncated
+
+
+class WazuhAlertAdapter:
+    """Normalize Wazuh alert JSON while preserving rule.mitre.* as candidate metadata only."""
+
+    source_type = "wazuh"
+
+    def normalize(self, payload: Any) -> CanonicalSOCAlert:
+        data = _raw_mapping(payload)
+        rule = data.get("rule") if isinstance(data.get("rule"), Mapping) else {}
+        agent = data.get("agent") if isinstance(data.get("agent"), Mapping) else {}
+        manager = data.get("manager") if isinstance(data.get("manager"), Mapping) else {}
+        decoder = data.get("decoder") if isinstance(data.get("decoder"), Mapping) else {}
+        event_data = data.get("data") if isinstance(data.get("data"), Mapping) else {}
+
+        wazuh_markers = ("rule", "agent", "manager", "decoder", "location", "full_log", "predecoder")
+        if not any(isinstance(data.get(k), (Mapping, str)) and data.get(k) for k in wazuh_markers):
+            raise AdapterError(
+                "JSON object does not contain recognizable Wazuh alert fields.",
+                code="unsupported_payload",
+            )
+
+        bounded_raw, truncated_fields = _bound_wazuh_payload(data)
+
+        event_id = data.get("id") or data.get("event_id")
+        if event_id is not None and not isinstance(event_id, (str, int)):
+            event_id = None
+        timestamp = data.get("timestamp") or data.get("@timestamp")
+
+        norm_sev, orig_sev, sev_invalid = _wazuh_level_to_severity(rule.get("level"))
+
+        # Map agent metadata safely without inventing values.
+        host: dict[str, Any] = {}
+        if isinstance(agent.get("name"), str) and agent["name"].strip():
+            host["name"] = agent["name"].strip()
+        if isinstance(agent.get("id"), str) and agent["id"].strip():
+            host["agent_id"] = agent["id"].strip()
+        agent_ip = agent.get("ip") if isinstance(agent.get("ip"), str) and agent["ip"].strip() else None
+        if agent_ip is not None:
+            try:
+                host["ip"] = str(ipaddress.ip_address(agent_ip.strip()))
+            except ValueError:
+                pass
+
+        # Network fields from Wazuh data.* (when valid/present).
+        src_ip = event_data.get("srcip") or event_data.get("src_ip") or event_data.get("source_ip")
+        dst_ip = event_data.get("dstip") or event_data.get("dst_ip") or event_data.get("destination_ip")
+        src_port = event_data.get("srcport") or event_data.get("src_port") or event_data.get("source_port")
+        dst_port = event_data.get("dstport") or event_data.get("dst_port") or event_data.get("destination_port")
+        protocol = event_data.get("protocol") or event_data.get("proto")
+
+        # Optional user context from Wazuh data.* (without fabricating identities).
+        user: dict[str, Any] = {}
+        src_user = event_data.get("srcuser") or event_data.get("src_user") or event_data.get("username")
+        dst_user = event_data.get("dstuser") or event_data.get("dst_user")
+        if isinstance(src_user, str) and src_user.strip():
+            user["username"] = src_user.strip()
+        if isinstance(dst_user, str) and dst_user.strip():
+            user["target_username"] = dst_user.strip()
+
+        # Preserve safe endpoint/decoder/location metadata.
+        endpoint: dict[str, Any] = {}
+        if isinstance(agent.get("id"), str) and agent["id"].strip():
+            endpoint["agent_id"] = agent["id"].strip()
+        if isinstance(agent.get("name"), str) and agent["name"].strip():
+            endpoint["hostname"] = agent["name"].strip()
+
+        endpoint_telemetry: dict[str, Any] = {}
+        if isinstance(data.get("location"), str) and data["location"].strip():
+            endpoint_telemetry["log_location"] = data["location"].strip()
+        if isinstance(decoder.get("name"), str) and decoder["name"].strip():
+            endpoint_telemetry["decoder"] = decoder["name"].strip()
+
+        rule_id = str(rule["id"]).strip() if rule.get("id") not in (None, "") else None
+        rule_description = (
+            rule["description"].strip()
+            if isinstance(rule.get("description"), str) and rule["description"].strip()
+            else None
+        )
+        rule_groups = _as_str_list(rule.get("groups"))
+
+        # CRITICAL PROVENANCE RULE:
+        # Wazuh rule.mitre.* fields are candidate/reference metadata ONLY.
+        # Keep them strictly under source_metadata with explicit non-factual markers
+        # so they are never promoted into observed factual evidence or corroboration.
+        raw_mitre = rule.get("mitre") if isinstance(rule.get("mitre"), Mapping) else {}
+        mitre_ids = _as_str_list(raw_mitre.get("id"))
+        mitre_tactics = _as_str_list(raw_mitre.get("tactic"))
+        mitre_techniques = _as_str_list(raw_mitre.get("technique"))
+        has_mitre_candidates = bool(mitre_ids or mitre_tactics or mitre_techniques)
+
+        manager_name = (
+            manager["name"].strip()
+            if isinstance(manager.get("name"), str) and manager["name"].strip()
+            else None
+        )
+        source_system = f"wazuh:{manager_name}" if manager_name else "wazuh"
+
+        source_fields: dict[str, str | None] = {}
+        if event_id not in (None, ""):
+            source_fields["event_id"] = "id" if data.get("id") is not None else "event_id"
+        if timestamp not in (None, ""):
+            source_fields["event_timestamp"] = "timestamp" if data.get("timestamp") is not None else "@timestamp"
+        if orig_sev is not None:
+            source_fields["severity"] = "rule.level"
+        if rule_id is not None:
+            source_fields["rule_id"] = "rule.id"
+        if rule_description is not None:
+            source_fields["description"] = "rule.description"
+            source_fields["detection_name"] = "rule.description"
+        if src_ip not in (None, ""):
+            source_fields["source_ip"] = "data.srcip"
+        if dst_ip not in (None, ""):
+            source_fields["destination_ip"] = "data.dstip"
+        if src_port not in (None, ""):
+            source_fields["source_port"] = "data.srcport"
+        if dst_port not in (None, ""):
+            source_fields["destination_port"] = "data.dstport"
+        if protocol not in (None, ""):
+            source_fields["protocol"] = "data.protocol"
+
+        result = _base_normalize(
+            bounded_raw,
+            source_type=self.source_type,
+            source_system=source_system,
+            event_id=event_id,
+            timestamp=timestamp,
+            timestamp_field=source_fields.get("event_timestamp") or "timestamp",
+            category=rule_groups[0] if rule_groups else "security_alert",
+            event_type=decoder.get("name") if isinstance(decoder.get("name"), str) and decoder["name"].strip() else None,
+            severity=orig_sev,
+            normalized_severity_override=norm_sev,
+            source_ip=src_ip,
+            destination_ip=dst_ip,
+            source_port=src_port,
+            destination_port=dst_port,
+            protocol=protocol,
+            host=host,
+            endpoint=endpoint,
+            user=user,
+            endpoint_telemetry=endpoint_telemetry,
+            detection_name=rule_description,
+            signature=rule_id,
+            rule_id=rule_id,
+            description=rule_description,
+            evidence_references=(),
+            source_fields=source_fields,
+            known_fields={
+                "id", "event_id", "timestamp", "@timestamp", "rule", "agent",
+                "manager", "decoder", "location", "data", "full_log",
+                "previous_log", "predecoder", "syscheck", "cluster", "input",
+            },
+        )
+
+        # Attach Wazuh-specific provenance & candidate MITRE metadata without
+        # promoting rule.mitre.* into observed evidence or factual corroboration.
+        metadata = dict(result.source_metadata)
+        metadata["source_integration"] = "wazuh"
+        if manager_name:
+            metadata["manager_name"] = manager_name
+        if decoder.get("name"):
+            metadata["decoder_name"] = str(decoder["name"]).strip()
+        if data.get("location"):
+            metadata["location"] = str(data["location"]).strip()
+        if rule_groups:
+            metadata["rule_groups"] = rule_groups
+        if truncated_fields:
+            metadata["truncated_fields"] = truncated_fields
+        if has_mitre_candidates:
+            metadata["mitre_candidates"] = {
+                "ids": mitre_ids,
+                "tactics": mitre_tactics,
+                "techniques": mitre_techniques,
+                "kind": "retrieved_reference",
+                "source_attribution": "wazuh_rule_mitre_candidate",
+                "treat_as_factual_evidence": False,
+                "note": (
+                    "Candidate ATT&CK tags emitted by Wazuh rule metadata. "
+                    "Reference intelligence only; never independently establishes observed attacker behavior."
+                ),
+            }
+        object.__setattr__(result, "source_metadata", metadata)
+
+        if sev_invalid:
+            warnings = result.quality_warnings + (
+                NormalizationIssue(
+                    "invalid_wazuh_rule_level",
+                    "rule.level",
+                    "Wazuh rule.level must be an integer between 0 and 16.",
+                ),
+            )
+            object.__setattr__(result, "quality_warnings", warnings)
+            invalid_fields = tuple(dict.fromkeys((*result.invalid_fields, "severity")))
+            object.__setattr__(result, "invalid_fields", invalid_fields)
+
+        if agent_ip is not None and "ip" not in host:
+            warnings = result.quality_warnings + (
+                NormalizationIssue(
+                    "invalid_agent_ip",
+                    "agent.ip",
+                    "Wazuh agent.ip failed IP address validation and was excluded.",
+                ),
+            )
+            object.__setattr__(result, "quality_warnings", warnings)
+
+        return result
+
+
 _ADAPTERS: dict[str, SourceAdapter] = {
     "generic_siem_json": GenericSIEMJSONAdapter(),
     "siem_json": GenericSIEMJSONAdapter(),
@@ -967,6 +1230,7 @@ _ADAPTERS: dict[str, SourceAdapter] = {
     "edr_json": GenericEDRJSONAdapter(),
     "cicids2017": CICIDS2017Adapter(),
     "cicids": CICIDS2017Adapter(),
+    "wazuh": WazuhAlertAdapter(),
 }
 
 

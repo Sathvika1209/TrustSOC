@@ -55,9 +55,18 @@ _TENANT_TABLES = (
     "notifications",
 )
 _VALID_ORGANIZATION_STATUSES = frozenset({"active", "suspended", "archived"})
+_VALID_INGESTION_JOB_STATUSES = frozenset({
+    "queued",
+    "processing",
+    "retrying",
+    "completed",
+    "failed",
+    "dead_letter",
+})
 _ADMIN_AUDIT_REDACT_KEYS = frozenset({"password", "password_hash", "password_salt", "secret", "token"})
 _UNSET = object()
-CURRENT_SCHEMA_VERSION = 5
+CURRENT_SCHEMA_VERSION = 6
+_MAX_JOB_ERROR_LEN = 512
 
 
 def _digest(serialized: str) -> str:
@@ -448,6 +457,67 @@ class OrganizationScopedStore:
             self._organization_id, decision_id
         )
 
+    def enqueue_ingestion_job(
+        self,
+        *,
+        job_id: str,
+        source_type: str,
+        integration_name: str,
+        idempotency_key: str,
+        event_id: str | None,
+        payload_fingerprint: str,
+        canonical_event_json: str,
+        top_k: int = 5,
+        max_attempts: int = 5,
+        received_at: str | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        return self._store.enqueue_ingestion_job_for_org(
+            self._organization_id,
+            job_id=job_id,
+            source_type=source_type,
+            integration_name=integration_name,
+            idempotency_key=idempotency_key,
+            event_id=event_id,
+            payload_fingerprint=payload_fingerprint,
+            canonical_event_json=canonical_event_json,
+            top_k=top_k,
+            max_attempts=max_attempts,
+            received_at=received_at,
+        )
+
+    def get_ingestion_job(
+        self, job_id: str, *, include_payload: bool = False
+    ) -> dict[str, Any] | None:
+        return self._store.get_ingestion_job_for_org(
+            self._organization_id, job_id, include_payload=include_payload
+        )
+
+    def list_ingestion_jobs(
+        self,
+        *,
+        status: str | None = None,
+        source_type: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[tuple[dict[str, Any], ...], int]:
+        return self._store.list_ingestion_jobs_for_org(
+            self._organization_id,
+            status=status,
+            source_type=source_type,
+            limit=limit,
+            offset=offset,
+        )
+
+    def requeue_ingestion_job(self, job_id: str) -> dict[str, Any] | None:
+        return self._store.requeue_ingestion_job_for_org(
+            self._organization_id, job_id
+        )
+
+    def ingestion_job_counts(self, *, source_type: str | None = None) -> dict[str, int]:
+        return self._store.ingestion_job_counts_for_org(
+            self._organization_id, source_type=source_type
+        )
+
 
 def database_file_identity(path: str | Path) -> tuple[str, int, int] | None:
     """Return `(resolved_path, st_dev, st_ino)` for a non-empty SQLite file."""
@@ -562,6 +632,7 @@ class FeedbackStore:
                 self._ensure_v4_policy_schema(connection)
                 self._seed_default_policy(connection)
                 self._ensure_v5_admin_schema(connection)
+                self._ensure_v6_ingestion_jobs_schema(connection)
             else:
                 if locked_version < 3:
                     self._ensure_legacy_v2_tables(connection)
@@ -571,6 +642,8 @@ class FeedbackStore:
                     self._seed_default_policy(connection)
                 if locked_version < 5:
                     self._ensure_v5_admin_schema(connection)
+                if locked_version < 6:
+                    self._ensure_v6_ingestion_jobs_schema(connection)
                 fk_violations = connection.execute("PRAGMA foreign_key_check").fetchall()
                 if fk_violations:
                     raise sqlite3.IntegrityError(
@@ -3213,6 +3286,437 @@ class FeedbackStore:
         self, decision_id: str
     ) -> tuple[dict[str, Any], ...]:
         return self.list_feedback_events_for_org(self._legacy_org_id(), decision_id)
+
+    @staticmethod
+    def _ensure_v6_ingestion_jobs_schema(connection: sqlite3.Connection) -> None:
+        """Additive, backward-compatible v6 schema for durable ingestion job processing."""
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS ingestion_jobs (
+                job_id TEXT NOT NULL PRIMARY KEY,
+                organization_id TEXT NOT NULL
+                    REFERENCES organizations(organization_id),
+                source_type TEXT NOT NULL,
+                integration_name TEXT NOT NULL,
+                idempotency_key TEXT NOT NULL,
+                event_id TEXT,
+                payload_fingerprint TEXT NOT NULL,
+                canonical_event_json TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'queued'
+                    CHECK (status IN (
+                        'queued', 'processing', 'retrying',
+                        'completed', 'failed', 'dead_letter'
+                    )),
+                attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+                max_attempts INTEGER NOT NULL DEFAULT 5 CHECK (max_attempts >= 1),
+                next_attempt_at TEXT,
+                locked_by TEXT,
+                locked_at TEXT,
+                lease_expires_at TEXT,
+                decision_id TEXT,
+                investigation_id TEXT,
+                failure_category TEXT,
+                error_message TEXT,
+                top_k INTEGER NOT NULL DEFAULT 5 CHECK (top_k >= 1 AND top_k <= 50),
+                received_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                completed_at TEXT,
+                UNIQUE (organization_id, source_type, idempotency_key)
+            )
+        """)
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS ingestion_jobs_claim_idx
+            ON ingestion_jobs(status, next_attempt_at, received_at)
+        """)
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS ingestion_jobs_org_status_idx
+            ON ingestion_jobs(organization_id, status, received_at DESC)
+        """)
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS ingestion_jobs_lease_idx
+            ON ingestion_jobs(status, lease_expires_at)
+        """)
+
+    @staticmethod
+    def _row_to_ingestion_job(
+        row: sqlite3.Row, *, include_payload: bool = False
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "job_id": row["job_id"],
+            "organization_id": row["organization_id"],
+            "source_type": row["source_type"],
+            "integration_name": row["integration_name"],
+            "idempotency_key": row["idempotency_key"],
+            "event_id": row["event_id"],
+            "payload_fingerprint": row["payload_fingerprint"],
+            "status": row["status"],
+            "attempt_count": int(row["attempt_count"]),
+            "max_attempts": int(row["max_attempts"]),
+            "next_attempt_at": row["next_attempt_at"],
+            "locked_by": row["locked_by"],
+            "locked_at": row["locked_at"],
+            "lease_expires_at": row["lease_expires_at"],
+            "decision_id": row["decision_id"],
+            "investigation_id": row["investigation_id"],
+            "failure_category": row["failure_category"],
+            "error_message": row["error_message"],
+            "top_k": int(row["top_k"]),
+            "received_at": row["received_at"],
+            "updated_at": row["updated_at"],
+            "completed_at": row["completed_at"],
+        }
+        if include_payload:
+            payload["canonical_event_json"] = row["canonical_event_json"]
+        return payload
+
+    def enqueue_ingestion_job_for_org(
+        self,
+        organization_id: str,
+        *,
+        job_id: str,
+        source_type: str,
+        integration_name: str,
+        idempotency_key: str,
+        event_id: str | None,
+        payload_fingerprint: str,
+        canonical_event_json: str,
+        top_k: int = 5,
+        max_attempts: int = 5,
+        received_at: str | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        org_id = _require_organization_id(organization_id)
+        if not isinstance(job_id, str) or not job_id.strip():
+            raise ValueError("job_id must be a non-empty string.")
+        if not isinstance(source_type, str) or not source_type.strip():
+            raise ValueError("source_type must be a non-empty string.")
+        if not isinstance(idempotency_key, str) or not idempotency_key.strip():
+            raise ValueError("idempotency_key must be a non-empty string.")
+        if max_attempts < 1:
+            raise ValueError("max_attempts must be at least 1.")
+        if top_k < 1 or top_k > 50:
+            raise ValueError("top_k must be between 1 and 50.")
+        now_iso = received_at or _utc_now_iso()
+        clean_source = source_type.strip().casefold()
+        clean_integration = (integration_name or clean_source).strip()
+        with self.transaction() as connection:
+            cursor = connection.execute(
+                """
+                INSERT INTO ingestion_jobs (
+                    job_id, organization_id, source_type, integration_name,
+                    idempotency_key, event_id, payload_fingerprint,
+                    canonical_event_json, status, attempt_count, max_attempts,
+                    top_k, received_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?, ?, ?)
+                ON CONFLICT(organization_id, source_type, idempotency_key) DO NOTHING
+                """,
+                (
+                    job_id.strip(),
+                    org_id,
+                    clean_source,
+                    clean_integration,
+                    idempotency_key.strip(),
+                    event_id.strip() if isinstance(event_id, str) and event_id.strip() else None,
+                    payload_fingerprint,
+                    canonical_event_json,
+                    int(max_attempts),
+                    int(top_k),
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            newly_created = cursor.rowcount == 1
+            row = connection.execute(
+                """
+                SELECT * FROM ingestion_jobs
+                WHERE organization_id = ? AND source_type = ? AND idempotency_key = ?
+                """,
+                (org_id, clean_source, idempotency_key.strip()),
+            ).fetchone()
+        if row is None:
+            raise sqlite3.IntegrityError("Ingestion job failed to persist.")
+        return self._row_to_ingestion_job(row, include_payload=False), newly_created
+
+    def claim_next_ingestion_job(
+        self,
+        worker_id: str,
+        *,
+        now_iso: str | None = None,
+        lease_expires_iso: str,
+        source_type: str | None = None,
+    ) -> dict[str, Any] | None:
+        if not isinstance(worker_id, str) or not worker_id.strip():
+            raise ValueError("worker_id must be a non-empty string.")
+        now = now_iso or _utc_now_iso()
+        source_filter = source_type.strip().casefold() if source_type else None
+        with self.transaction() as connection:
+            if source_filter:
+                candidate = connection.execute(
+                    """
+                    SELECT job_id, status FROM ingestion_jobs
+                    WHERE source_type = ?
+                      AND (
+                        (status IN ('queued', 'retrying') AND (next_attempt_at IS NULL OR next_attempt_at <= ?))
+                        OR (status = 'processing' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
+                      )
+                    ORDER BY received_at ASC, rowid ASC
+                    LIMIT 1
+                    """,
+                    (source_filter, now, now),
+                ).fetchone()
+            else:
+                candidate = connection.execute(
+                    """
+                    SELECT job_id, status FROM ingestion_jobs
+                    WHERE (
+                        (status IN ('queued', 'retrying') AND (next_attempt_at IS NULL OR next_attempt_at <= ?))
+                        OR (status = 'processing' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
+                    )
+                    ORDER BY received_at ASC, rowid ASC
+                    LIMIT 1
+                    """,
+                    (now, now),
+                ).fetchone()
+            if candidate is None:
+                return None
+            cursor = connection.execute(
+                """
+                UPDATE ingestion_jobs
+                SET status = 'processing',
+                    attempt_count = attempt_count + 1,
+                    locked_by = ?,
+                    locked_at = ?,
+                    lease_expires_at = ?,
+                    updated_at = ?
+                WHERE job_id = ? AND status = ?
+                """,
+                (worker_id.strip(), now, lease_expires_iso, now, candidate["job_id"], candidate["status"]),
+            )
+            if cursor.rowcount != 1:
+                return None
+            row = connection.execute(
+                "SELECT * FROM ingestion_jobs WHERE job_id = ?",
+                (candidate["job_id"],),
+            ).fetchone()
+        return self._row_to_ingestion_job(row, include_payload=True) if row is not None else None
+
+    def complete_ingestion_job(
+        self,
+        job_id: str,
+        *,
+        worker_id: str,
+        decision_id: str,
+        investigation_id: str,
+        completed_at: str | None = None,
+    ) -> bool:
+        now = completed_at or _utc_now_iso()
+        with self.transaction() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE ingestion_jobs
+                SET status = 'completed',
+                    decision_id = ?,
+                    investigation_id = ?,
+                    failure_category = NULL,
+                    error_message = NULL,
+                    next_attempt_at = NULL,
+                    locked_by = NULL,
+                    locked_at = NULL,
+                    lease_expires_at = NULL,
+                    updated_at = ?,
+                    completed_at = ?
+                WHERE job_id = ? AND status = 'processing' AND locked_by = ?
+                """,
+                (decision_id, investigation_id, now, now, job_id, worker_id.strip()),
+            )
+            return cursor.rowcount == 1
+
+    def fail_or_retry_ingestion_job(
+        self,
+        job_id: str,
+        *,
+        worker_id: str,
+        new_status: str,
+        failure_category: str,
+        error_message: str,
+        next_attempt_at: str | None = None,
+        updated_at: str | None = None,
+    ) -> bool:
+        if new_status not in {"retrying", "failed", "dead_letter"}:
+            raise ValueError(f"Unsupported terminal/retry job status: {new_status!r}.")
+        now = updated_at or _utc_now_iso()
+        bounded_error = str(error_message or "Processing error.").replace("\r", " ").replace("\n", " ").strip()
+        if len(bounded_error) > _MAX_JOB_ERROR_LEN:
+            bounded_error = bounded_error[: _MAX_JOB_ERROR_LEN - 3] + "..."
+        with self.transaction() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE ingestion_jobs
+                SET status = ?,
+                    failure_category = ?,
+                    error_message = ?,
+                    next_attempt_at = ?,
+                    locked_by = NULL,
+                    locked_at = NULL,
+                    lease_expires_at = NULL,
+                    updated_at = ?
+                WHERE job_id = ? AND status = 'processing' AND locked_by = ?
+                """,
+                (
+                    new_status,
+                    str(failure_category or "processing_error")[:64],
+                    bounded_error,
+                    next_attempt_at if new_status == "retrying" else None,
+                    now,
+                    job_id,
+                    worker_id.strip(),
+                ),
+            )
+            return cursor.rowcount == 1
+
+    def release_ingestion_job(
+        self,
+        job_id: str,
+        *,
+        worker_id: str,
+        updated_at: str | None = None,
+    ) -> bool:
+        """Return an unfinished job to queued on graceful shutdown without burning an attempt."""
+        now = updated_at or _utc_now_iso()
+        with self.transaction() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE ingestion_jobs
+                SET status = 'queued',
+                    attempt_count = CASE WHEN attempt_count > 0 THEN attempt_count - 1 ELSE 0 END,
+                    locked_by = NULL,
+                    locked_at = NULL,
+                    lease_expires_at = NULL,
+                    updated_at = ?
+                WHERE job_id = ? AND status = 'processing' AND locked_by = ?
+                """,
+                (now, job_id, worker_id.strip()),
+            )
+            return cursor.rowcount == 1
+
+    def get_ingestion_job_for_org(
+        self,
+        organization_id: str,
+        job_id: str,
+        *,
+        include_payload: bool = False,
+    ) -> dict[str, Any] | None:
+        org_id = _require_organization_id(organization_id)
+        row = self._connection.execute(
+            """
+            SELECT * FROM ingestion_jobs
+            WHERE organization_id = ? AND job_id = ?
+            """,
+            (org_id, job_id),
+        ).fetchone()
+        return self._row_to_ingestion_job(row, include_payload=include_payload) if row is not None else None
+
+    def list_ingestion_jobs_for_org(
+        self,
+        organization_id: str,
+        *,
+        status: str | None = None,
+        source_type: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[tuple[dict[str, Any], ...], int]:
+        org_id = _require_organization_id(organization_id)
+        if status is not None and status not in _VALID_INGESTION_JOB_STATUSES:
+            raise ValueError(f"Unsupported ingestion job status filter: {status!r}.")
+        safe_limit = max(1, min(int(limit), 200))
+        safe_offset = max(0, int(offset))
+        clauses = ["organization_id = ?"]
+        params: list[Any] = [org_id]
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        if source_type is not None:
+            clauses.append("source_type = ?")
+            params.append(source_type.strip().casefold())
+        where_sql = " AND ".join(clauses)
+        total = int(
+            self._connection.execute(
+                f"SELECT COUNT(*) FROM ingestion_jobs WHERE {where_sql}",
+                tuple(params),
+            ).fetchone()[0]
+        )
+        rows = self._connection.execute(
+            f"""
+            SELECT * FROM ingestion_jobs
+            WHERE {where_sql}
+            ORDER BY received_at DESC, rowid DESC
+            LIMIT ? OFFSET ?
+            """,
+            (*params, safe_limit, safe_offset),
+        ).fetchall()
+        return tuple(self._row_to_ingestion_job(row, include_payload=False) for row in rows), total
+
+    def requeue_ingestion_job_for_org(
+        self,
+        organization_id: str,
+        job_id: str,
+        *,
+        updated_at: str | None = None,
+    ) -> dict[str, Any] | None:
+        org_id = _require_organization_id(organization_id)
+        now = updated_at or _utc_now_iso()
+        with self.transaction() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE ingestion_jobs
+                SET status = 'queued',
+                    attempt_count = 0,
+                    next_attempt_at = NULL,
+                    failure_category = NULL,
+                    error_message = NULL,
+                    locked_by = NULL,
+                    locked_at = NULL,
+                    lease_expires_at = NULL,
+                    updated_at = ?
+                WHERE organization_id = ? AND job_id = ? AND status IN ('failed', 'dead_letter')
+                """,
+                (now, org_id, job_id),
+            )
+            if cursor.rowcount != 1:
+                return None
+            row = connection.execute(
+                "SELECT * FROM ingestion_jobs WHERE organization_id = ? AND job_id = ?",
+                (org_id, job_id),
+            ).fetchone()
+        return self._row_to_ingestion_job(row, include_payload=False) if row is not None else None
+
+    def ingestion_job_counts_for_org(
+        self,
+        organization_id: str,
+        *,
+        source_type: str | None = None,
+    ) -> dict[str, int]:
+        org_id = _require_organization_id(organization_id)
+        counts = {status_name: 0 for status_name in sorted(_VALID_INGESTION_JOB_STATUSES)}
+        if source_type is not None:
+            rows = self._connection.execute(
+                """
+                SELECT status, COUNT(*) AS cnt FROM ingestion_jobs
+                WHERE organization_id = ? AND source_type = ?
+                GROUP BY status
+                """,
+                (org_id, source_type.strip().casefold()),
+            ).fetchall()
+        else:
+            rows = self._connection.execute(
+                """
+                SELECT status, COUNT(*) AS cnt FROM ingestion_jobs
+                WHERE organization_id = ?
+                GROUP BY status
+                """,
+                (org_id,),
+            ).fetchall()
+        for row in rows:
+            counts[row["status"]] = int(row["cnt"])
+        return counts
 
     @property
     def agent_ids(self) -> tuple[str, ...]:

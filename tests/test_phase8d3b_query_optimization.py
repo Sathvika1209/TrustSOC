@@ -269,11 +269,11 @@ class TestStoreBatchingAndIsolation(unittest.TestCase):
                     self.assertEqual(scoped.existing_notification_dedupe_keys(()), set())
                 self.assertEqual(tracer.statements, [])
 
-    def test_schema_version_remains_five(self) -> None:
+    def test_schema_version_matches_current(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             with FeedbackStore(Path(tmp) / "ver.sqlite3") as store:
                 version = store._connection.execute("PRAGMA user_version").fetchone()[0]
-                self.assertEqual(version, 5)
+                self.assertEqual(version, 6)
 
 
 class TestReviewAndFeedbackOptimizations(unittest.TestCase):

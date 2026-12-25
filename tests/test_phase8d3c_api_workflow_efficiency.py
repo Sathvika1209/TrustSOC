@@ -268,11 +268,11 @@ class TestNotificationPaginationAndStoreReuse(unittest.TestCase):
             with FeedbackStore(db_path, initialize=False) as check_store:
                 self.assertEqual(len(check_store.list_all_decisions()), 4)
 
-    def test_schema_version_remains_five(self) -> None:
+    def test_schema_version_matches_current(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             with FeedbackStore(Path(tmp) / "ver.sqlite3") as store:
                 self.assertEqual(
-                    store._connection.execute("PRAGMA user_version").fetchone()[0], 5
+                    store._connection.execute("PRAGMA user_version").fetchone()[0], 6
                 )
 
 

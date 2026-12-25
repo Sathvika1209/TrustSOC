@@ -9,6 +9,8 @@ import { mergeReviewQueuePage, partitionReviewQueue } from "../src/dashboardStat
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_JSX_PATH = path.resolve(__dirname, "../src/App.jsx");
+const REVIEW_QUEUE_PAGE_PATH = path.resolve(__dirname, "../src/pages/ReviewQueuePage.jsx");
+const PAGINATION_BAR_PATH = path.resolve(__dirname, "../src/components/ui/PaginationBar.jsx");
 
 function makeReview(id, status = "PENDING") {
   return {
@@ -96,13 +98,17 @@ test("F-8D4-03: listReviews fetches bounded subsequent pages accurately", async 
 
 test("F-8D4-03: App.jsx wires bounded review polling, total count, Load more, and resets", () => {
   const source = fs.readFileSync(APP_JSX_PATH, "utf8");
+  const reviewQueuePage = fs.readFileSync(REVIEW_QUEUE_PAGE_PATH, "utf8");
+  const paginationBar = fs.readFileSync(PAGINATION_BAR_PATH, "utf8");
   assert.ok(source.includes("const REVIEW_PAGE_SIZE = 100;"));
   assert.ok(source.includes("listReviews(false, { limit: REVIEW_PAGE_SIZE, offset: 0 })"));
   assert.ok(source.includes("mergeReviewQueuePage("));
   assert.ok(source.includes("reviewQueueTotal"));
   assert.ok(source.includes("handleLoadMoreReviews"));
-  assert.ok(source.includes("Showing {reviewQueue.length} of {reviewQueueTotal} open reviews"));
-  assert.ok(source.includes("Loaded ${reviewQueue.length} of ${reviewQueueTotal} open reviews"));
+  assert.ok(reviewQueuePage.includes("activeSource.length < activeTotal"));
+  assert.ok(reviewQueuePage.includes("<PaginationBar"));
+  assert.ok(reviewQueuePage.includes("onLoadMore={activeOnLoadMore}"));
+  assert.ok(paginationBar.includes("Load more"));
   // Reset occurs on both sign-in and sign-out.
   assert.equal((source.match(/reviewQueueRef\.current = \[\];/g) || []).length, 2);
   assert.equal((source.match(/setReviewQueueTotal\(0\);/g) || []).length, 2);

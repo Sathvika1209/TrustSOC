@@ -176,12 +176,12 @@ class TestStaleSnapshotReopenAndSchema(unittest.TestCase):
                 history = scoped.list_review_events(rec_b.decision_id)
                 self.assertEqual(history[-1]["event"], "review_reopened")
 
-    def test_schema_version_remains_five(self) -> None:
+    def test_schema_version_matches_current(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             with FeedbackStore(Path(tmp) / "ver.sqlite3") as store:
                 self.assertEqual(
                     store._connection.execute("PRAGMA user_version").fetchone()[0],
-                    5,
+                    6,
                 )
 
 

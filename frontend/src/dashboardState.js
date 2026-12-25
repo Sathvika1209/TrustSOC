@@ -26,6 +26,7 @@ export function getVisibleNavSections(analyst = null) {
 }
 
 const SIDEBAR_STORAGE_KEY = "trustsoc-sidebar-collapsed";
+const SIDEBAR_PINNED_STORAGE_KEY = "trustsoc-sidebar-pinned";
 const SECTION_STORAGE_KEY = "trustsoc-active-section";
 const SELECTED_DECISION_KEY = "trustsoc-selected-decision";
 const ACTIVE_TAB_KEY = "trustsoc-active-tab";
@@ -58,6 +59,14 @@ export function resolveSidebarCollapsed(storage = globalThis?.localStorage) {
 
 export function persistSidebarCollapsed(collapsed, storage = globalThis?.localStorage) {
   writeUiPreference(SIDEBAR_STORAGE_KEY, collapsed ? "true" : "false", storage);
+}
+
+export function resolveSidebarPinned(storage = globalThis?.localStorage) {
+  return readUiPreference(SIDEBAR_PINNED_STORAGE_KEY, "true", storage) === "true";
+}
+
+export function persistSidebarPinned(pinned, storage = globalThis?.localStorage) {
+  writeUiPreference(SIDEBAR_PINNED_STORAGE_KEY, pinned ? "true" : "false", storage);
 }
 
 export function resolveActiveSection(

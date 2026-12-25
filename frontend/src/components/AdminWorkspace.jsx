@@ -21,12 +21,21 @@ const ADMIN_TABS = [
   ["audit", "Audit log"],
 ];
 
-export default function AdminWorkspace({ actor, onInspect, onSignOut }) {
+export default function AdminWorkspace({
+  actor,
+  onInspect,
+  onSignOut,
+  activeTab: controlledTab,
+  onTabChange,
+}) {
   const isAdmin = isAdminActor(actor);
   const platformAdmin = canManageOrganizationLifecycle(actor);
   const actorOrgId = resolveActorOrganizationId(actor);
 
-  const [activeTab, setActiveTab] = useState(() => resolveAdminTab("organizations"));
+  const [internalTab, setInternalTab] = useState(() => resolveAdminTab("organizations"));
+  const activeTab = controlledTab && ADMIN_TABS.some(([id]) => id === controlledTab)
+    ? controlledTab
+    : internalTab;
   const [organizations, setOrganizations] = useState([]);
   const [statusFilter, setStatusFilter] = useState("");
   const [selectedOrgId, setSelectedOrgId] = useState(actorOrgId);
@@ -175,7 +184,11 @@ export default function AdminWorkspace({ actor, onInspect, onSignOut }) {
   }
 
   function selectTab(tabId) {
-    setActiveTab(tabId);
+    if (onTabChange) {
+      onTabChange(tabId);
+    } else {
+      setInternalTab(tabId);
+    }
     persistAdminTab(tabId);
   }
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import inspect
 import json
@@ -25,9 +26,11 @@ from agents.risk_assessment import RiskAssessmentAgent
 from api.security import (
     AuthConcurrencyLimiter,
     AuthFailureRateLimiter,
+    IntegrationTokenAuthenticator,
     RequestGuardrailMiddleware,
     SecurityEventLogger,
     build_error_response_parts,
+    extract_integration_token,
     parse_bool_env,
     parse_max_request_body_bytes,
     parse_trusted_proxies,
@@ -67,6 +70,12 @@ from feedback.store import (
     database_file_identity,
 )
 from ingestion.adapters import AdapterError, normalize_event
+from ingestion.jobs import (
+    IngestionWorker,
+    IngestionWorkerConfig,
+    build_public_job_payload,
+    enqueue_canonical_alert_job,
+)
 from ingestion.models import CanonicalSOCAlert
 from policy.conflicts import PolicyConflictError
 from policy.loader import PolicyLoadError
@@ -197,17 +206,102 @@ def _raise_admin_http_error(error: Exception) -> None:
     raise error
 
 
+class _SerializedThreatIntelProxy:
+    """Narrow lock around ThreatIntelAgent retrieval only (FAISS/model thread-safety)."""
+
+    def __init__(self, agent: ThreatIntelAgent) -> None:
+        self._agent = agent
+        self._lock = Lock()
+
+    def load_alert(self, *args: Any, **kwargs: Any) -> Any:
+        with self._lock:
+            return self._agent.load_alert(*args, **kwargs)
+
+    def analyze_alert(self, *args: Any, **kwargs: Any) -> Any:
+        with self._lock:
+            return self._agent.analyze_alert(*args, **kwargs)
+
+
 class LocalWorkflowRunner:
-    """Reuse one set of agents across sequential local API requests."""
+    """Reuse initialized agents while allowing independent investigations to run concurrently.
+
+    - Lazy one-time initialization is serialized by `_init_lock`.
+    - Only ThreatIntelAgent retrieval (FAISS/embedding model) uses a narrow lock.
+    - Same `(organization_id, investigation_id)` calls are serialized via ref-counted
+      per-investigation locks so independent alerts never block each other.
+    """
 
     def __init__(self) -> None:
-        self._lock = Lock()
+        self._init_lock = Lock()
+        self._inv_locks_guard = Lock()
+        self._inv_locks: dict[tuple[str, str], list[Any]] = {}
         self._agents: tuple[
-            ThreatIntelAgent,
+            _SerializedThreatIntelProxy,
             ContextAnalysisAgent,
             RiskAssessmentAgent,
             DecisionIntelligenceAgent,
         ] | None = None
+
+    def _get_agents(
+        self,
+    ) -> tuple[
+        _SerializedThreatIntelProxy,
+        ContextAnalysisAgent,
+        RiskAssessmentAgent,
+        DecisionIntelligenceAgent,
+    ]:
+        if self._agents is None:
+            with self._init_lock:
+                if self._agents is None:
+                    self._agents = (
+                        _SerializedThreatIntelProxy(ThreatIntelAgent()),
+                        ContextAnalysisAgent(),
+                        RiskAssessmentAgent(),
+                        DecisionIntelligenceAgent(),
+                    )
+        return self._agents
+
+    def _acquire_investigation_lock(self, key: tuple[str, str]) -> Lock:
+        with self._inv_locks_guard:
+            entry = self._inv_locks.get(key)
+            if entry is None:
+                entry = [Lock(), 0]
+                self._inv_locks[key] = entry
+            entry[1] += 1
+            lock: Lock = entry[0]
+        lock.acquire()
+        return lock
+
+    def _release_investigation_lock(self, key: tuple[str, str], lock: Lock) -> None:
+        try:
+            lock.release()
+        finally:
+            with self._inv_locks_guard:
+                entry = self._inv_locks.get(key)
+                if entry is not None:
+                    entry[1] -= 1
+                    if entry[1] <= 0:
+                        self._inv_locks.pop(key, None)
+
+    @staticmethod
+    def _investigation_key(
+        alert: CanonicalSOCAlert | Mapping[str, Any],
+        organization_id: str | None,
+    ) -> tuple[str, str]:
+        org = organization_id or DEFAULT_ORG_ID
+        if isinstance(alert, CanonicalSOCAlert):
+            inv_id = alert.event_id or alert.ingestion_id
+        elif isinstance(alert, Mapping):
+            inv_id = str(
+                alert.get("investigation_id")
+                or alert.get("event_id")
+                or alert.get("id")
+                or alert.get("alert_id")
+                or id(alert)
+            )
+        else:
+            inv_id = str(id(alert))
+        return (org, str(inv_id))
 
     def __call__(
         self,
@@ -218,15 +312,10 @@ class LocalWorkflowRunner:
         organization_id: str | None = None,
         store: FeedbackStore | OrganizationScopedStore | None = None,
     ) -> Mapping[str, Any]:
-        with self._lock:
-            if self._agents is None:
-                self._agents = (
-                    ThreatIntelAgent(),
-                    ContextAnalysisAgent(),
-                    RiskAssessmentAgent(),
-                    DecisionIntelligenceAgent(),
-                )
-            threat_agent, context_agent, risk_agent, decision_agent = self._agents
+        threat_agent, context_agent, risk_agent, decision_agent = self._get_agents()
+        key = self._investigation_key(alert, organization_id)
+        inv_lock = self._acquire_investigation_lock(key)
+        try:
             return run_full_workflow(
                 top_k=top_k,
                 alert=alert,
@@ -238,6 +327,8 @@ class LocalWorkflowRunner:
                 risk_agent=risk_agent,
                 decision_agent=decision_agent,
             )
+        finally:
+            self._release_investigation_lock(key, inv_lock)
 
 
 def _challenge_projection_fields(
@@ -586,6 +677,9 @@ def create_app(
     auth_rate_limiter: AuthFailureRateLimiter | None = None,
     auth_concurrency_limiter: AuthConcurrencyLimiter | None = None,
     security_event_logger: SecurityEventLogger | None = None,
+    wazuh_token_config: Mapping[str, Any] | None = None,
+    ingestion_worker_config: IngestionWorkerConfig | None = None,
+    integration_auth_rate_limiter: AuthFailureRateLimiter | None = None,
 ) -> FastAPI:
     configured_database = database_path or os.environ.get(
         "TRUSTSOC_FEEDBACK_DB",
@@ -600,6 +694,26 @@ def create_app(
     trusted_proxies = parse_trusted_proxies(
         os.environ.get("TRUSTSOC_TRUSTED_PROXIES")
     )
+    resolved_worker_config = (
+        ingestion_worker_config
+        if ingestion_worker_config is not None
+        else IngestionWorkerConfig.from_env()
+    )
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI):
+        worker: IngestionWorker | None = getattr(application.state, "ingestion_worker", None)
+        if worker is not None and worker.config.enabled:
+            # Ensure schema is initialized before worker threads begin polling.
+            init_store = _open_store()
+            init_store.close()
+            worker.start()
+        try:
+            yield
+        finally:
+            if worker is not None:
+                worker.stop(timeout=10.0)
+
     app = FastAPI(
         title="TrustSOC API",
         description="Local analyst workflow for TrustSOC alert investigations.",
@@ -607,6 +721,7 @@ def create_app(
         docs_url="/docs" if enable_docs else None,
         redoc_url="/redoc" if enable_docs else None,
         openapi_url="/openapi.json" if enable_docs else None,
+        lifespan=lifespan,
     )
     app.add_middleware(
         RequestGuardrailMiddleware,
@@ -701,6 +816,19 @@ def create_app(
         if workflow_runner is not None
         else LocalWorkflowRunner()
     )
+    app.state.wazuh_authenticator = (
+        IntegrationTokenAuthenticator(wazuh_token_config)
+        if wazuh_token_config is not None
+        else IntegrationTokenAuthenticator.from_env(
+            os.environ.get("TRUSTSOC_WAZUH_TOKENS")
+        )
+    )
+    app.state.integration_auth_rate_limiter = (
+        integration_auth_rate_limiter
+        if integration_auth_rate_limiter is not None
+        else AuthFailureRateLimiter()
+    )
+    app.state.ingestion_worker_config = resolved_worker_config
     if analyst_config is None:
         raw_analysts = os.environ.get("TRUSTSOC_ANALYSTS")
         if raw_analysts is None or raw_analysts == "":
@@ -746,6 +874,98 @@ def create_app(
             bootstrap_default_org_analysts(bootstrap_store, analyst_config)
         finally:
             bootstrap_store.close()
+
+    app.state.ingestion_worker = IngestionWorker(
+        app.state.database_path,
+        app.state.workflow_runner,
+        config=app.state.ingestion_worker_config,
+        review_settings=app.state.review_settings,
+        high_impact_actions=app.state.high_impact_actions,
+        store_opener=lambda: _open_store(check_same_thread=True),
+    )
+
+    def authenticated_wazuh_integration(
+        request: Request,
+        x_trustsoc_organization: str | None = Header(
+            default=None, alias="X-TrustSOC-Organization"
+        ),
+    ) -> tuple[str, str]:
+        authenticator: IntegrationTokenAuthenticator = app.state.wazuh_authenticator
+        limiter: AuthFailureRateLimiter = app.state.integration_auth_rate_limiter
+        sec_log: SecurityEventLogger = app.state.security_logger
+        request_id = getattr(request.state, "request_id", None) or sanitize_request_id(
+            request.headers.get("x-request-id")
+        )
+        client_ip = getattr(request.state, "client_ip", None)
+        if not client_ip:
+            direct_ip = request.client.host if request.client is not None else None
+            client_ip = resolve_client_ip(
+                direct_ip, request.headers, app.state.trusted_proxies
+            )
+
+        if not authenticator.configured:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Wazuh ingestion integration is not configured on this server.",
+            )
+
+        blocked = limiter.check(client_ip, "wazuh-integration")
+        if blocked is not None:
+            retry_after, scope = blocked
+            sec_log.log_event(
+                "integration_auth_rate_limited",
+                client_ip=client_ip,
+                request_id=request_id,
+                scope=scope,
+                retry_after_seconds=retry_after,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many authentication attempts. Please retry later.",
+                headers={"Retry-After": str(retry_after)},
+            )
+
+        presented = extract_integration_token(
+            {k.lower(): v for k, v in request.headers.items()}
+        )
+        matched = authenticator.authenticate(presented)
+        if matched is None:
+            newly_blocked = limiter.record_failure(client_ip, "wazuh-integration")
+            sec_log.log_event(
+                "integration_auth_failure",
+                client_ip=client_ip,
+                request_id=request_id,
+                scope="wazuh",
+            )
+            if newly_blocked is not None:
+                retry_after, _ = newly_blocked
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Too many authentication attempts. Please retry later.",
+                    headers={"Retry-After": str(retry_after)},
+                )
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Valid Wazuh integration credentials are required.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        org_id, integration_name = matched
+        if x_trustsoc_organization and x_trustsoc_organization.strip() != org_id:
+            sec_log.log_event(
+                "integration_org_mismatch",
+                client_ip=client_ip,
+                request_id=request_id,
+                scope="wazuh",
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Integration credential is not authorized for the requested organization.",
+            )
+        limiter.record_success(client_ip, "wazuh-integration")
+        return org_id, integration_name
+
+    wazuh_access = Depends(authenticated_wazuh_integration)
 
     basic_auth = HTTPBasic(auto_error=False)
 
@@ -2012,6 +2232,169 @@ def create_app(
             AdminValidationError,
         ) as error:
             _raise_admin_http_error(error)
+
+    @app.post("/integrations/wazuh/alerts", status_code=status.HTTP_202_ACCEPTED)
+    async def ingest_wazuh_alert(
+        request: Request,
+        integration_ctx: tuple[str, str] = wazuh_access,
+        store_provider: _RequestStoreProvider = store_access,
+        top_k: int = Query(default=5, ge=1, le=50),
+    ) -> JSONResponse:
+        content_type = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+        if content_type != "application/json":
+            raise HTTPException(
+                status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                detail="Content-Type must be application/json.",
+            )
+        try:
+            raw_payload = await request.json()
+        except Exception as error:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Request body must be valid JSON.",
+            ) from error
+        if not isinstance(raw_payload, Mapping):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Wazuh alert payload must be a JSON object.",
+            )
+
+        org_id, integration_name = integration_ctx
+        if "organization_id" in raw_payload and str(raw_payload.get("organization_id") or "").strip() not in {"", org_id}:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Payload organization_id does not match the authenticated integration credential.",
+            )
+
+        try:
+            canonical_event = normalize_event(raw_payload, source_type="wazuh")
+        except AdapterError as error:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=error.to_dict(),
+            ) from error
+        except (TypeError, ValueError) as error:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail={"code": "invalid_canonical_event", "message": str(error)},
+            ) from error
+
+        store = store_provider.get()
+        org = store.get_organization(org_id)
+        if org is None or org["status"] != "active":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "organization_not_active",
+                    "organization_id": org_id,
+                    "status": org["status"] if org is not None else "missing",
+                    "message": "Suspended or inactive organizations cannot accept new ingestion jobs.",
+                },
+            )
+
+        scoped = store.for_organization(org_id)
+        try:
+            job, newly_created = enqueue_canonical_alert_job(
+                scoped,
+                canonical_event,
+                integration_name=integration_name,
+                top_k=top_k,
+                max_attempts=app.state.ingestion_worker_config.max_attempts,
+            )
+        except sqlite3.Error as error:
+            logger.exception("Failed to durably enqueue Wazuh ingestion job.")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Unable to durably record ingestion job; please retry.",
+            ) from error
+
+        if newly_created:
+            worker: IngestionWorker | None = getattr(app.state, "ingestion_worker", None)
+            if worker is not None and worker.is_running:
+                worker.wake()
+            return JSONResponse(
+                status_code=status.HTTP_202_ACCEPTED,
+                content=build_public_job_payload(job, duplicate=False),
+            )
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content=build_public_job_payload(job, duplicate=True),
+        )
+
+    @app.get("/integrations/wazuh/jobs")
+    def list_wazuh_jobs(
+        status_filter: str | None = Query(default=None, alias="status"),
+        limit: int = Query(default=50, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+        actor: dict[str, Any] = analyst_access,
+        store_provider: _RequestStoreProvider = store_access,
+    ) -> dict[str, Any]:
+        store = store_provider.get()
+        scoped = store.for_organization(actor["organization_id"])
+        try:
+            jobs, total = scoped.list_ingestion_jobs(
+                status=status_filter,
+                source_type="wazuh",
+                limit=limit,
+                offset=offset,
+            )
+            counts = scoped.ingestion_job_counts(source_type="wazuh")
+        except ValueError as error:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=str(error),
+            ) from error
+        return {
+            "jobs": [build_public_job_payload(job) for job in jobs],
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "counts": counts,
+        }
+
+    @app.get("/integrations/wazuh/jobs/{job_id}")
+    def get_wazuh_job(
+        job_id: str,
+        actor: dict[str, Any] = analyst_access,
+        store_provider: _RequestStoreProvider = store_access,
+    ) -> dict[str, Any]:
+        store = store_provider.get()
+        scoped = store.for_organization(actor["organization_id"])
+        job = scoped.get_ingestion_job(job_id, include_payload=False)
+        if job is None or job.get("source_type") != "wazuh":
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Ingestion job not found.",
+            )
+        return build_public_job_payload(job)
+
+    @app.post("/integrations/wazuh/jobs/{job_id}/requeue")
+    def requeue_wazuh_job(
+        job_id: str,
+        actor: dict[str, Any] = manager_access,
+        store_provider: _RequestStoreProvider = store_access,
+    ) -> dict[str, Any]:
+        store = store_provider.get()
+        scoped = store.for_organization(actor["organization_id"])
+        existing = scoped.get_ingestion_job(job_id, include_payload=False)
+        if existing is None or existing.get("source_type") != "wazuh":
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Ingestion job not found.",
+            )
+        updated = scoped.requeue_ingestion_job(job_id)
+        if updated is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Only failed or dead_letter jobs can be requeued "
+                    f"(current status: {existing['status']})."
+                ),
+            )
+        worker: IngestionWorker | None = getattr(app.state, "ingestion_worker", None)
+        if worker is not None and worker.is_running:
+            worker.wake()
+        return build_public_job_payload(updated)
 
     return app
 

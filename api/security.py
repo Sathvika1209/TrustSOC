@@ -11,6 +11,7 @@ from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timezone
 import hashlib
+import hmac
 import ipaddress
 import json
 import logging
@@ -579,3 +580,104 @@ class RequestGuardrailMiddleware:
                     f"Request body exceeds maximum allowed size ({self.max_body_bytes} bytes).",
                     request_id=request_id,
                 )
+
+
+def _token_digest(token: str) -> bytes:
+    return hashlib.sha256(token.encode("utf-8")).digest()
+
+
+class IntegrationTokenAuthenticator:
+    """Constant-time multi-token authenticator for machine-to-machine ingestion.
+
+    Configured independently of analyst Basic Auth via a mapping of:
+        { "<organization_id>": ["<token1>", "<token2>"] }
+    or:
+        { "<organization_id>": { "tokens": ["<token1>"], "integration_name": "wazuh-prod" } }
+
+    Multiple tokens per organization enable zero-downtime secret rotation.
+    Raw token values are hashed immediately on load and never logged or retained.
+    """
+
+    _MIN_TOKEN_LEN = 16
+
+    def __init__(self, entries: Mapping[str, Any] | None = None) -> None:
+        self._records: list[tuple[bytes, str, str]] = []
+        if not entries:
+            return
+        if not isinstance(entries, Mapping):
+            raise ValueError("Integration token configuration must be a JSON object.")
+        for org_id, spec in entries.items():
+            clean_org = str(org_id or "").strip()
+            if not clean_org:
+                raise ValueError("Integration token organization_id must not be empty.")
+            integration_name = "wazuh"
+            if isinstance(spec, list):
+                raw_tokens = spec
+            elif isinstance(spec, Mapping):
+                raw_tokens = spec.get("tokens")
+                if not isinstance(raw_tokens, list):
+                    raise ValueError(
+                        f"Integration config for {clean_org!r} must include a 'tokens' list."
+                    )
+                if spec.get("integration_name"):
+                    integration_name = str(spec["integration_name"]).strip() or "wazuh"
+            elif isinstance(spec, str):
+                raw_tokens = [spec]
+            else:
+                raise ValueError(
+                    f"Invalid integration token entry for organization {clean_org!r}."
+                )
+            for token in raw_tokens:
+                if not isinstance(token, str) or not token.strip():
+                    raise ValueError(
+                        f"Integration token for {clean_org!r} must be a non-empty string."
+                    )
+                clean_token = token.strip()
+                if len(clean_token) < self._MIN_TOKEN_LEN:
+                    raise ValueError(
+                        f"Integration token for {clean_org!r} must be at least "
+                        f"{self._MIN_TOKEN_LEN} characters long."
+                    )
+                self._records.append((_token_digest(clean_token), clean_org, integration_name))
+
+    @classmethod
+    def from_env(cls, raw_value: str | None) -> "IntegrationTokenAuthenticator":
+        if raw_value is None or raw_value.strip() == "":
+            return cls({})
+        try:
+            parsed = json.loads(raw_value)
+        except json.JSONDecodeError as error:
+            raise ValueError("TRUSTSOC_WAZUH_TOKENS must contain a valid JSON object.") from error
+        return cls(parsed)
+
+    @property
+    def configured(self) -> bool:
+        return bool(self._records)
+
+    def authenticate(self, presented_token: str | None) -> tuple[str, str] | None:
+        """Return `(organization_id, integration_name)` on match, else `None`."""
+        if not isinstance(presented_token, str):
+            return None
+        candidate = presented_token.strip()
+        if not candidate or not self._records:
+            return None
+        candidate_digest = _token_digest(candidate)
+        matched: tuple[str, str] | None = None
+        # Compare against every digest without early exit to reduce timing signal.
+        for stored_digest, org_id, integration_name in self._records:
+            if hmac.compare_digest(candidate_digest, stored_digest):
+                matched = (org_id, integration_name)
+        return matched
+
+
+def extract_integration_token(headers: Mapping[str, str]) -> str | None:
+    """Extract an integration credential from X-TrustSOC-Token or Bearer Authorization."""
+    direct = headers.get("x-trustsoc-token")
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip()
+    auth_header = headers.get("authorization")
+    if isinstance(auth_header, str):
+        parts = auth_header.strip().split(None, 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer" and parts[1].strip():
+            return parts[1].strip()
+    return None

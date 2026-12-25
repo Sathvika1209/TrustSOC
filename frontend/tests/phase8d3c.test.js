@@ -13,6 +13,8 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_JSX_PATH = path.resolve(__dirname, "../src/App.jsx");
+const INVESTIGATIONS_PAGE_PATH = path.resolve(__dirname, "../src/pages/InvestigationsPage.jsx");
+const PAGINATION_BAR_PATH = path.resolve(__dirname, "../src/components/ui/PaginationBar.jsx");
 
 test("listInvestigationsPage fetches exactly one bounded page", async () => {
   const seenUrls = [];
@@ -97,10 +99,14 @@ test("listReviews and listNotifications encode optional pagination params", asyn
 
 test("App.jsx uses bounded polling, SQL unread_count, and explicit Load more", () => {
   const source = fs.readFileSync(APP_JSX_PATH, "utf8");
+  const investigationsPage = fs.readFileSync(INVESTIGATIONS_PAGE_PATH, "utf8");
+  const paginationBar = fs.readFileSync(PAGINATION_BAR_PATH, "utf8");
   assert.ok(source.includes("listInvestigationsPage({ offset: 0 })"));
   assert.ok(!source.includes("listInvestigations()"));
   assert.ok(source.includes("unreadNotificationCount"));
   assert.ok(source.includes("notificationResult.value.unread_count"));
   assert.ok(source.includes("handleLoadMoreInvestigations"));
-  assert.ok(source.includes("Load more"));
+  assert.ok(investigationsPage.includes("<PaginationBar"));
+  assert.ok(investigationsPage.includes("onLoadMore={onLoadMoreDecisions}"));
+  assert.ok(paginationBar.includes("Load more"));
 });
