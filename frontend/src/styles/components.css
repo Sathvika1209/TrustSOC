@@ -874,3 +874,258 @@ a.kpi-card:hover {
     width: 100%;
   }
 }
+
+/* Phase 8E.5B Wazuh Integration Management */
+.wazuh-section {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.wazuh-overview-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.wazuh-summary-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-panel);
+}
+
+.wazuh-summary-strip dt {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  margin-bottom: 3px;
+}
+
+.wazuh-summary-strip dd {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.wazuh-status-counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.wazuh-count-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.wazuh-count-chip:hover {
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.wazuh-count-chip.active {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--text-primary);
+}
+
+.wazuh-count-chip.tone-danger strong {
+  color: var(--status-danger-fg);
+}
+
+.wazuh-count-chip.tone-warn strong {
+  color: var(--status-warn-fg);
+}
+
+.wazuh-count-chip.tone-ok strong {
+  color: var(--status-ok-fg);
+}
+
+.wazuh-config-notice {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-panel);
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.wazuh-table-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.wazuh-table-title h3 {
+  margin: 0;
+  font-size: 14.5px;
+}
+
+.wazuh-filter-select {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.wazuh-filter-select select {
+  width: auto;
+  min-width: 150px;
+  padding: 5px 8px;
+  font-size: 12.5px;
+}
+
+.wazuh-investigation-link {
+  color: var(--accent-text);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  text-decoration: none;
+}
+
+.wazuh-investigation-link:hover {
+  text-decoration: underline;
+}
+
+.wazuh-failure-cell {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wazuh-detail-panel:focus {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.wazuh-detail-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+
+.wazuh-detail-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.wazuh-wrap-id {
+  word-break: break-all;
+}
+
+.wazuh-detail-content {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.wazuh-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px 14px;
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-panel);
+}
+
+.wazuh-meta-grid dt {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  margin-bottom: 2px;
+}
+
+.wazuh-meta-grid dd {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+
+.wazuh-error-box {
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--status-danger-border);
+  background: var(--status-danger-bg);
+  color: var(--status-danger-fg);
+}
+
+.wazuh-error-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 4px;
+}
+
+.wazuh-error-head .mini-label {
+  color: var(--status-danger-fg);
+}
+
+.wazuh-error-message {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.wazuh-requeue-section {
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.wazuh-requeue-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 1100px) {
+  .wazuh-summary-strip,
+  .wazuh-meta-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 760px) {
+  .wazuh-summary-strip,
+  .wazuh-meta-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .wazuh-filter-select {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .wazuh-filter-select select {
+    flex: 1;
+  }
+}

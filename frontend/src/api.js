@@ -389,3 +389,26 @@ export const listOrgAuditEvents = (
   request(
     `/admin/organizations/${encodeURIComponent(organizationId)}/audit-events?limit=${encodeURIComponent(limit)}&offset=${encodeURIComponent(offset)}`,
   );
+
+// ------------------------------------------------------------------
+// Phase 8E.5B Wazuh Integration Job APIs (read + manager requeue)
+// ------------------------------------------------------------------
+
+export const listWazuhJobs = ({ status = "", limit = 25, offset = 0 } = {}) => {
+  const params = new URLSearchParams({
+    limit: String(limit),
+    offset: String(offset),
+  });
+  if (status && status !== "all") {
+    params.set("status", status);
+  }
+  return request(`/integrations/wazuh/jobs?${params.toString()}`);
+};
+
+export const getWazuhJob = (jobId) =>
+  request(`/integrations/wazuh/jobs/${encodeURIComponent(jobId)}`);
+
+export const requeueWazuhJob = (jobId) =>
+  request(`/integrations/wazuh/jobs/${encodeURIComponent(jobId)}/requeue`, {
+    method: "POST",
+  });

@@ -1,3 +1,4 @@
+import WazuhIntegrationSection from "../components/integrations/WazuhIntegrationSection.jsx";
 import Badge from "../components/ui/Badge.jsx";
 import { PlusIcon } from "../components/ui/Icons.jsx";
 import PageHeader from "../components/ui/PageHeader.jsx";
@@ -35,13 +36,18 @@ const SUPPORTED_ADAPTERS = [
   },
 ];
 
-export default function IntegrationsPage({ health, onOpenNewAlertWithFormat }) {
+export default function IntegrationsPage({
+  actor,
+  health,
+  refreshTick = 0,
+  onOpenNewAlertWithFormat,
+}) {
   return (
     <>
       <PageHeader
-        eyebrow="Alert Ingestion & Readiness"
+        eyebrow="Alert Ingestion & Operations"
         title="Integrations"
-        description="Active input adapters currently supported by POST /alerts and planned external connectors."
+        description="Manage Wazuh durable alert ingestion jobs and inspect active POST /alerts input adapters."
         meta={
           <Badge
             value={health === "online" ? "ok" : health === "checking" ? "warn" : "danger"}
@@ -50,25 +56,16 @@ export default function IntegrationsPage({ health, onOpenNewAlertWithFormat }) {
         }
       />
 
-      <section className="surface-panel">
-        <div className="surface-panel-header">
-          <div className="surface-panel-title-group">
-            <span className="eyebrow">Planned · Phase 8E.5</span>
-            <h2>Wazuh SIEM / XDR Integration</h2>
-          </div>
-          <Badge value="unassessed" label="Planned (not active)" />
-        </div>
-        <div className="surface-panel-body">
-          <p className="type-body" style={{ margin: 0 }}>
-            Automated Wazuh webhook ingestion, dedicated Wazuh alert normalization, duplicate alert deduplication, and bounded asynchronous background queue processing are scheduled for <strong>Phase 8E.5</strong>. No live Wazuh connection is currently configured or simulated.
-          </p>
-        </div>
-      </section>
+      <WazuhIntegrationSection
+        actor={actor}
+        health={health}
+        refreshTick={refreshTick}
+      />
 
       <section>
         <div style={{ marginBottom: 12 }}>
-          <span className="eyebrow">Active Adapters</span>
-          <h2 style={{ marginTop: 4 }}>Supported ingestion formats</h2>
+          <span className="eyebrow">Active Adapters · Manual Submission</span>
+          <h2 style={{ marginTop: 4 }}>Supported POST /alerts formats</h2>
         </div>
         <div className="adapter-grid">
           {SUPPORTED_ADAPTERS.map((adapter) => (

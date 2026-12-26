@@ -149,8 +149,9 @@ test("dedicated pages maintain honest data contracts without mock data or trunca
   assert.ok(notificationsPage.includes("listNotifications({ limit: PAGE_SIZE"));
 
   const integrationsPage = readRel("src/pages/IntegrationsPage.jsx");
+  const wazuhSection = readRel("src/components/integrations/WazuhIntegrationSection.jsx");
   assert.ok(integrationsPage.includes("Wazuh"));
-  assert.ok(integrationsPage.includes("8E.5"));
+  assert.ok(wazuhSection.includes("8E.5"));
 
   const detailPage = readRel("src/pages/InvestigationDetailPage.jsx");
   assert.ok(detailPage.includes("DecisionDetails"));

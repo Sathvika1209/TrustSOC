@@ -583,7 +583,9 @@ function App() {
                       path={ROUTES.INTEGRATIONS}
                       element={
                         <IntegrationsPage
+                          actor={analyst}
                           health={health}
+                          refreshTick={refreshTick}
                           onOpenNewAlertWithFormat={(format) => handleOpenNewAlert(format)}
                         />
                       }
